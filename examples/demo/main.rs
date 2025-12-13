@@ -1058,7 +1058,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
     let max_triangles = if uniform { 64 } else { 124 };
 
     // note: should be set to 0 unless cone culling is used at runtime!
-    const CONE_WEIGHT: f32 = 0.5;
+    const CONE_WEIGHT: f32 = 0.25;
 
     // note: input mesh is assumed to be optimized for vertex cache and vertex fetch
     let start = Instant::now();
