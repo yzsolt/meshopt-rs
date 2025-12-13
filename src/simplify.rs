@@ -551,8 +551,8 @@ impl CollapseUnion {
         Self { data: bidi }
     }
 
-    pub fn bidi(&self) -> u32 {
-        self.data
+    pub fn bidi(&self) -> bool {
+        self.data != 0
     }
 
     pub fn error(&self) -> f32 {
@@ -1146,6 +1146,10 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
     attribute_quadrics: &[Quadric],
     attribute_gradients: &[[QuadricGrad; ATTR_COUNT]],
     remap: &[u32],
+    wedge: &[u32],
+    vertex_kind: &[VertexKind],
+    loop_: &[u32],
+    loopback: &[u32],
 ) {
     for c in collapses {
         let i0 = c.v0;
@@ -1153,8 +1157,8 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
 
         // most edges are bidirectional which means we need to evaluate errors for two collapses
         // to keep this code branchless we just use the same edge for unidirectional edges
-        let j0 = if c.u.bidi() != 0 { i1 } else { i0 };
-        let j1 = if c.u.bidi() != 0 { i0 } else { i1 };
+        let j0 = if c.u.bidi() { i1 } else { i0 };
+        let j1 = if c.u.bidi() { i0 } else { i1 };
 
         let ri0 = remap[i0 as usize] as usize;
         let rj0 = remap[j0 as usize] as usize;
@@ -1163,7 +1167,11 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
         let qj = vertex_quadrics[rj0];
 
         let mut ei = qi.error(&vertex_positions[i1 as usize]);
-        let mut ej = qj.error(&vertex_positions[j1 as usize]);
+        let mut ej = if c.u.bidi() {
+            qj.error(&vertex_positions[j1 as usize])
+        } else {
+            f32::MAX
+        };
 
         if ATTR_COUNT > 0 {
             let agi = attribute_quadrics[i0 as usize];
@@ -1175,11 +1183,49 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                 &vertex_positions[i1 as usize],
                 &vertex_attributes[i1 as usize],
             );
-            ej += agj.error_grad(
-                &attribute_gradients[j0 as usize],
-                &vertex_positions[j1 as usize],
-                &vertex_attributes[j1 as usize],
-            );
+            ej += if c.u.bidi() {
+                agj.error_grad(
+                    &attribute_gradients[j0 as usize],
+                    &vertex_positions[j1 as usize],
+                    &vertex_attributes[j1 as usize],
+                )
+            } else {
+                0.0
+            };
+
+            // note: seam edges need to aggregate attribute errors between primary and secondary edges, as attribute quadrics are separate
+            if vertex_kind[i0 as usize] == VertexKind::Seam {
+                // for seam collapses we need to find the seam pair; this is a bit tricky since we need to rely on edge loops as target vertex may be locked (and thus have more than two wedges)
+                let s0 = wedge[i0 as usize];
+                let mut s1 = if loop_[i0 as usize] == i1 {
+                    loopback[s0 as usize]
+                } else {
+                    loop_[s0 as usize]
+                };
+
+                assert!(s0 != i0 && wedge[s0 as usize] == i0);
+                assert!(s1 != INVALID_INDEX && remap[s1 as usize] == remap[i1 as usize]);
+
+                // note: this should never happen due to the assertion above, but when disabled if we ever hit this case we'll get a memory safety issue; for now play it safe
+                if s1 == INVALID_INDEX {
+                    s1 = wedge[i1 as usize];
+                }
+
+                ei += attribute_quadrics[s0 as usize].error_grad(
+                    &attribute_gradients[s0 as usize],
+                    &vertex_positions[s1 as usize],
+                    &vertex_attributes[s1 as usize],
+                );
+                ej += if c.u.bidi() {
+                    attribute_quadrics[s1 as usize].error_grad(
+                        &attribute_gradients[s1 as usize],
+                        &vertex_positions[s0 as usize],
+                        &vertex_attributes[s0 as usize],
+                    )
+                } else {
+                    0.0
+                };
+            }
         }
 
         // pick edge direction with minimal error
@@ -1322,7 +1368,7 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
                 }
             }
             VertexKind::Seam => {
-                // for seam collapses we need to move the seam pair together; this is a bit tricky to compute since we need to rely on edge loops as target vertex may be locked (and thus have more than two wedges)
+                // for seam collapses we need to move the seam pair together; this is a bit tricky since we need to rely on edge loops as target vertex may be locked (and thus have more than two wedges)
                 let s0 = wedge[i0] as usize;
                 let mut s1 = if loop_[i0] as usize == i1 {
                     loopback[s0]
@@ -2182,6 +2228,10 @@ where
             &attribute_quadrics,
             &attribute_gradients,
             &remap,
+            &wedge,
+            &vertex_kind,
+            &loop_,
+            &loopback,
         );
 
         sort_edge_collapses(&mut collapse_order, &edge_collapses[0..edge_collapse_count]);
@@ -3557,6 +3607,80 @@ mod test {
             simplify(&mut dest, &ib, &vb, 0, 1.0, SimplificationOptions::empty(), None),
             6
         );
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_simplify_seam_attr() {
+        use experimental::*;
+
+        // xyz+attr
+        #[rustfmt::skip]
+        let vb = vba_from_slice(&[
+            0.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 2.0, 0.0, 0.0,
+            1.0, 0.0, 0.0, 1.0,
+            1.0, 1.0, 0.0, 1.0,
+            1.0, 1.0, 0.0, 1.0,
+            1.0, 2.0, 0.0, 1.0,
+            4.0, 0.0, 0.0, 2.0,
+            4.0, 1.0, 0.0, 2.0,
+            4.0, 1.0, 0.0, 2.0,
+            4.0, 2.0, 0.0, 2.0,
+        ]);
+
+        // 0   1-2   3
+        // 4   5-6   7
+        // 8   9-10 11
+
+        #[rustfmt::skip]
+        let ib = [
+            0, 1, 4,
+            4, 1, 5,
+            2, 3, 6,
+            6, 3, 7,
+            4, 5, 8,
+            8, 5, 9,
+            6, 7, 10,
+            10, 7, 11,
+        ];
+
+        // note: vertices 1-2 and 9-10 are classified as locked, because they are on a seam & a border
+        // 0   1-2   3
+        // 4         7
+        // 8   9-10 11
+        #[rustfmt::skip]
+        let expected = [
+            0, 1, 4,
+            2, 3, 7,
+            4, 1, 8,
+            8, 1, 9,
+            2, 7, 10,
+            10, 7, 11,
+        ];
+
+        let mut actual = ib;
+        let mut error = 0.0;
+
+        let aw = [1.0];
+        assert_eq!(
+            simplify_with_attributes::<_, _>(
+                &mut actual,
+                &ib,
+                &vb,
+                &aw,
+                None,
+                12,
+                2.0,
+                SimplificationOptions::SimplifyLockBorder,
+                Some(&mut error)
+            ),
+            expected.len()
+        );
+        assert_eq!(actual[0..expected.len()], expected);
+        assert!((error - 0.35).abs() < 0.01);
     }
 
     #[test]
