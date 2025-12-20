@@ -1138,6 +1138,7 @@ fn pick_edge_collapses(
     collapse_count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rank_edge_collapses<const ATTR_COUNT: usize>(
     collapses: &mut [Collapse],
     vertex_positions: &[Vector3],

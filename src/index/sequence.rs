@@ -113,7 +113,7 @@ where
         return Err(DecodeError::UnsupportedVersion);
     }
 
-    let mut last: [u32; 2] = Default::default();
+    let mut last = [0u32; 2];
 
     for i in destination {
         let mut v = decode_v_byte(&mut data);

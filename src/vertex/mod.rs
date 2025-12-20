@@ -17,12 +17,31 @@ pub enum VertexEncodingVersion {
     /// Decodable by all versions
     #[default]
     V0,
+
+    /// Experimental, the binary format is not finalized; this should not be used in production!
+    #[cfg(feature = "experimental")]
+    VE,
 }
 
 impl From<VertexEncodingVersion> for u8 {
     fn from(value: VertexEncodingVersion) -> Self {
         match value {
             VertexEncodingVersion::V0 => 0,
+            #[cfg(feature = "experimental")]
+            VertexEncodingVersion::VE => 0xE,
+        }
+    }
+}
+
+impl TryFrom<u8> for VertexEncodingVersion {
+    type Error = DecodeError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::V0),
+            #[cfg(feature = "experimental")]
+            0xE => Ok(Self::VE),
+            _ => Err(DecodeError::UnsupportedVersion),
         }
     }
 }

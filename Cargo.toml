@@ -26,6 +26,7 @@ bitflags = "2.10.0"
 
 [dev-dependencies]
 miniz_oxide = "0.8.9"
+rstest = "0.26.1"
 tobj = "4.0.3"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies.criterion]

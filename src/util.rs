@@ -16,9 +16,9 @@ pub(crate) fn as_mut_bytes<T>(data: &mut [T]) -> &mut [u8] {
 }
 
 pub(crate) fn read_byte<R: Read>(data: &mut R) -> u8 {
-    let mut byte = [0];
-    data.read_exact(&mut byte).unwrap();
-    byte[0]
+    let mut byte = 0u8;
+    data.read_exact(std::slice::from_mut(&mut byte)).unwrap(); // SAFETY: caller ensures that (in-memory slice backed) `data` contains at least 1 byte
+    byte
 }
 
 pub(crate) fn write_byte<W: Write>(data: &mut W, byte: u8) -> usize {

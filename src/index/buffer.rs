@@ -365,7 +365,6 @@ where
     T: Copy + From<u32>,
 {
     assert!(destination.len().is_multiple_of(3));
-    //assert!(index_size == 2 || index_size == 4);
 
     // the minimum valid encoding is header, 1 byte per triangle and a 16-byte codeaux table
     if buffer.len() < 1 + destination.len() / 3 + 16 {
