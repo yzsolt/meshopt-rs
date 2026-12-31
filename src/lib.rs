@@ -2,7 +2,7 @@
 //!
 //! # Features
 //!
-//! * `experimental`: Enables experimental APIs which have unstable interface and might have implementation that's not fully tested or optimized
+//! * `experimental`: Enables experimental APIs which have unstable interface and might have implementation that's not fully tested or optimized (there are no such APIs currently)
 
 #![allow(clippy::identity_op)]
 #![allow(clippy::erasing_op)]

@@ -4,9 +4,10 @@
 //!
 //! Mainly useful in combination with the `EXT_meshopt_compression` glTF extension.
 
-#[cfg(feature = "experimental")]
-use crate::quantize::quantize_unorm;
-use crate::{quantize::quantize_snorm, util::zero_inverse};
+use crate::{
+    quantize::{quantize_snorm, quantize_unorm},
+    util::zero_inverse,
+};
 
 macro_rules! decode_filter_oct_scalar_impl {
     ($dest:ty, $signed_dest:ty, $data:expr) => {
@@ -96,7 +97,6 @@ fn decode_filter_exp_scalar<'a>(data: impl Iterator<Item = &'a mut u32>) {
     }
 }
 
-#[cfg(feature = "experimental")]
 macro_rules! decode_filter_color_scalar_impl {
     ($dest:ty, $signed_dest:ty, $data:expr) => {
         const MAX: f32 = ((1 << (std::mem::size_of::<$dest>() * 8)) - 1) as f32;
@@ -163,18 +163,16 @@ pub fn decode_filter_exp<'a>(data: impl Iterator<Item = &'a mut u32>) {
     decode_filter_exp_scalar(data);
 }
 
-/// Experimental: Decodes YCoCg (+A) color encoding where RGB is converted to YCoCg space with variable bit quantization.
+/// Decodes YCoCg (+A) color encoding where RGB is converted to YCoCg space with variable bit quantization.
 ///
 /// Each component is stored as an 8-bit normalized integer.
-#[cfg(feature = "experimental")]
 pub fn decode_filter_color_8<'a>(data: impl Iterator<Item = &'a mut [u8; 4]>) {
     decode_filter_color_scalar_impl!(u8, i8, data);
 }
 
-/// Experimental: Decodes YCoCg (+A) color encoding where RGB is converted to YCoCg space with variable bit quantization.
+/// Decodes YCoCg (+A) color encoding where RGB is converted to YCoCg space with variable bit quantization.
 ///
 /// Each component is stored as a 16-bit normalized integer.
-#[cfg(feature = "experimental")]
 pub fn decode_filter_color_16<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
     decode_filter_color_scalar_impl!(u16, i16, data);
 }
@@ -375,7 +373,6 @@ pub fn encode_filter_exp<'a, const N: usize>(
     }
 }
 
-#[cfg(feature = "experimental")]
 macro_rules! encode_filter_color_scalar_impl {
     ($data_type:ty, $bits: expr, $data:expr, $dest:expr) => {
         assert!((2..=16).contains(&$bits));
@@ -405,10 +402,9 @@ macro_rules! encode_filter_color_scalar_impl {
     };
 }
 
-/// Experimental: Encodes RGBA color data by converting RGB to YCoCg color space with variable bit quantization (2 <= K <= 16).
+/// Encodes RGBA color data by converting RGB to YCoCg color space with variable bit quantization (2 <= K <= 16).
 ///
 /// Each component is stored as an 8-bit integer.
-#[cfg(feature = "experimental")]
 pub fn encode_filter_color_8<'a>(
     destination: impl Iterator<Item = &'a mut [u8; 4]>,
     bits: u32,
@@ -417,10 +413,9 @@ pub fn encode_filter_color_8<'a>(
     encode_filter_color_scalar_impl!(u8, bits, data, destination);
 }
 
-/// Experimental: Encodes RGBA color data by converting RGB to YCoCg color space with variable bit quantization (2 <= K <= 16).
+/// Encodes RGBA color data by converting RGB to YCoCg color space with variable bit quantization (2 <= K <= 16).
 ///
 /// Each component is stored as a 16-bit integer.
-#[cfg(feature = "experimental")]
 pub fn encode_filter_color_16<'a>(
     destination: impl Iterator<Item = &'a mut [u16; 4]>,
     bits: u32,
@@ -727,7 +722,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_encode_filter_color_8() {
         const DATA: [[f32; 4]; 4] = [
             [1.0, 0.0, 0.0, 1.0],
@@ -760,7 +754,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_encode_filter_color_12() {
         const DATA: [[f32; 4]; 4] = [
             [1.0, 0.0, 0.0, 1.0],
