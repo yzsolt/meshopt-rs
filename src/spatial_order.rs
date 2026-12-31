@@ -2,51 +2,53 @@
 
 #[cfg(feature = "experimental")]
 use crate::Vector3;
-use crate::util::zero_inverse;
 use crate::vertex::{Vertex, calc_pos_extents};
 
-// "Insert" two 0 bits after each of the 10 low bits of x
+// "Insert" two 0 bits after each of the 20 low bits of x
 #[inline(always)]
-fn part_1_by_2(mut x: u32) -> u32 {
-    x &= 0x000003ff; // x = ---- ---- ---- ---- ---- --98 7654 3210
-    x = (x ^ (x << 16)) & 0xff0000ff; // x = ---- --98 ---- ---- ---- ---- 7654 3210
-    x = (x ^ (x << 8)) & 0x0300f00f; // x = ---- --98 ---- ---- 7654 ---- ---- 3210
-    x = (x ^ (x << 4)) & 0x030c30c3; // x = ---- --98 ---- 76-- --54 ---- 32-- --10
-    x = (x ^ (x << 2)) & 0x09249249; // x = ---- 9--8 --7- -6-- 5--4 --3- -2-- 1--0
+#[rustfmt::skip]
+fn part_1_by_2(mut x: u64) -> u64 {
+    x &= 0x000fffff;                          // x = ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- jihg fedc ba98 7654 3210
+    x = (x ^ (x << 32)) & 0x000f00000000ffff; // x = ---- ---- ---- jihg ---- ---- ---- ---- ---- ---- ---- ---- fedc ba98 7654 3210
+    x = (x ^ (x << 16)) & 0x000f0000ff0000ff; // x = ---- ---- ---- jihg ---- ---- ---- ---- fedc ba98 ---- ---- ---- ---- 7654 3210
+    x = (x ^ (x << 8)) & 0x000f00f00f00f00f;  // x = ---- ---- ---- jihg ---- ---- fedc ---- ---- ba98 ---- ---- 7654 ---- ---- 3210
+    x = (x ^ (x << 4)) & 0x00c30c30c30c30c3;  // x = ---- ---- ji-- --hg ---- fe-- --dc ---- ba-- --98 ---- 76-- --54 ---- 32-- --10
+    x = (x ^ (x << 2)) & 0x0249249249249249;  // x = ---- --j- -i-- h--g --f- -e-- d--c --b- -a-- 9--8 --7- -6-- 5--4 --3- -2-- 1--0
     x
 }
 
-fn compute_order<V>(result: &mut [u32], vertices: &[V])
+fn compute_order<V>(result: &mut [u64], vertices: &[V])
 where
     V: Vertex,
 {
     let (minv, extent) = calc_pos_extents(vertices.iter().map(|v| v.pos()));
 
-    let scale = zero_inverse(extent);
+    // rescale each axis to 16 bits to get 48-bit Morton codes
+    let scale = if extent == 0.0 { 0.0 } else { 65535.0 / extent };
 
     // generate Morton order based on the position inside a unit cube
     for (i, vertex) in vertices.iter().enumerate() {
         let v = vertex.pos();
 
-        let x = ((v[0] - minv[0]) * scale * 1023.0 + 0.5) as i32;
-        let y = ((v[1] - minv[1]) * scale * 1023.0 + 0.5) as i32;
-        let z = ((v[2] - minv[2]) * scale * 1023.0 + 0.5) as i32;
+        let x = ((v[0] - minv[0]) * scale + 0.5) as i32;
+        let y = ((v[1] - minv[1]) * scale + 0.5) as i32;
+        let z = ((v[2] - minv[2]) * scale + 0.5) as i32;
 
-        result[i] = part_1_by_2(x as u32) | (part_1_by_2(y as u32) << 1) | (part_1_by_2(z as u32) << 2);
+        result[i] = part_1_by_2(x as u64) | (part_1_by_2(y as u64) << 1) | (part_1_by_2(z as u64) << 2);
     }
 }
 
-fn compute_histogram(hist: &mut [[u32; 3]; 1024], data: &[u32]) {
-    // compute 3 10-bit histograms in parallel
+fn compute_histogram(hist: &mut [[u32; 5]; 1024], data: &[u64]) {
+    // compute 5 10-bit histograms in parallel
     for id in data {
-        let id = *id as usize;
-
-        hist[(id >> 0) & 1023][0] += 1;
-        hist[(id >> 10) & 1023][1] += 1;
-        hist[(id >> 20) & 1023][2] += 1;
+        hist[((id >> 0) & 1023) as usize][0] += 1;
+        hist[((id >> 10) & 1023) as usize][1] += 1;
+        hist[((id >> 20) & 1023) as usize][2] += 1;
+        hist[((id >> 30) & 1023) as usize][3] += 1;
+        hist[((id >> 40) & 1023) as usize][4] += 1;
     }
 
-    let mut sum = [0; 3];
+    let mut sum = [0; 5];
 
     // replace histogram data with prefix histogram sums in-place
     for h in hist {
@@ -54,15 +56,15 @@ fn compute_histogram(hist: &mut [[u32; 3]; 1024], data: &[u32]) {
 
         h.copy_from_slice(&sum);
 
-        sum[0] += sav[0];
-        sum[1] += sav[1];
-        sum[2] += sav[2];
+        for (s, h) in sum.iter_mut().zip(sav) {
+            *s += h;
+        }
     }
 
     assert!(sum.iter().all(|s| *s as usize == data.len()));
 }
 
-fn radix_pass(destination: &mut [u32], source: &[u32], keys: &[u32], hist: &mut [[u32; 3]; 1024], pass: i32) {
+fn radix_pass(destination: &mut [u32], source: &[u32], keys: &[u64], hist: &mut [[u32; 5]; 1024], pass: i32) {
     let bitoff = pass * 10;
 
     for s in source {
@@ -88,7 +90,7 @@ where
     let mut keys = vec![0; vertices.len()];
     compute_order(&mut keys, vertices);
 
-    let mut hist = [[0u32; 3]; 1024];
+    let mut hist = [[0u32; 5]; 1024];
     compute_histogram(&mut hist, &keys);
 
     let mut scratch = vec![0; vertices.len()];
@@ -97,10 +99,12 @@ where
         *d = i as u32;
     }
 
-    // 3-pass radix sort computes the resulting order into scratch
+    // 5-pass radix sort computes the resulting order into scratch
     radix_pass(&mut scratch, destination, &keys, &mut hist, 0);
     radix_pass(destination, &scratch, &keys, &mut hist, 1);
     radix_pass(&mut scratch, destination, &keys, &mut hist, 2);
+    radix_pass(destination, &scratch, &keys, &mut hist, 3);
+    radix_pass(&mut scratch, destination, &keys, &mut hist, 4);
 
     // since our remap table is mapping old=>new, we need to reverse it
     for (i, s) in scratch.iter().enumerate() {
