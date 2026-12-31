@@ -5,6 +5,9 @@
 
 use crate::vertex::Vertex;
 
+// To avoid excessive recursion for malformed inputs, we switch to bisection after some depth
+const MERGE_DEPTH_CUTOFF: i32 = 40;
+
 #[derive(Default)]
 struct ClusterAdjacency {
     offsets: Vec<u32>,
@@ -451,6 +454,7 @@ fn merge_spatial(
     target_partition_size: usize,
     max_partition_size: usize,
     leaf_size: usize,
+    depth: i32,
 ) {
     let count = order.len();
 
@@ -495,14 +499,30 @@ fn merge_spatial(
     let mut middle = merge_partition(order, groups, axis, split);
 
     // enforce balance for degenerate partitions
-    if middle <= leaf_size / 2 || count - middle <= leaf_size / 2 {
+    // this also ensures recursion depth is bounded on pathological inputs
+    if middle <= leaf_size / 2 || count - middle <= leaf_size / 2 || depth >= MERGE_DEPTH_CUTOFF {
         middle = count / 2;
     }
 
     let (left, right) = order.split_at_mut(middle);
 
-    merge_spatial(groups, left, target_partition_size, max_partition_size, leaf_size);
-    merge_spatial(groups, right, target_partition_size, max_partition_size, leaf_size);
+    // recursion depth is logarithmic and bounded due to max depth check above
+    merge_spatial(
+        groups,
+        left,
+        target_partition_size,
+        max_partition_size,
+        leaf_size,
+        depth + 1,
+    );
+    merge_spatial(
+        groups,
+        right,
+        target_partition_size,
+        max_partition_size,
+        leaf_size,
+        depth + 1,
+    );
 }
 
 /// Partitions clusters into groups of similar size, prioritizing grouping clusters that share vertices or are close to each other.
@@ -680,6 +700,7 @@ where
             target_partition_size,
             max_partition_size,
             /* leaf_size= */ 8,
+            0,
         );
     }
 

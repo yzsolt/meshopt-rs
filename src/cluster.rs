@@ -507,6 +507,7 @@ fn kd_tree_build<Point>(
     points: &[Point],
     indices: &mut [u32],
     leaf_size: usize,
+    depth: i32,
 ) -> usize
 where
     Point: Vertex,
@@ -549,7 +550,8 @@ where
     let middle = kd_tree_partition(indices, points, axis, split);
 
     // when the partition is degenerate simply consolidate the points into a single node
-    if middle <= leaf_size / 2 || middle >= indices.len() - leaf_size / 2 {
+    // this also ensures recursion depth is bounded on pathological inputs
+    if middle <= leaf_size / 2 || middle >= indices.len() - leaf_size / 2 || depth >= MESHLET_MAX_TREE_DEPTH {
         return kd_tree_build_leaf(offset, nodes, indices);
     }
 
@@ -562,7 +564,7 @@ where
     }
 
     // left subtree is right after our node
-    let next_offset = kd_tree_build(offset + 1, nodes, points, &mut indices[0..middle], leaf_size);
+    let next_offset = kd_tree_build(offset + 1, nodes, points, &mut indices[0..middle], leaf_size, depth + 1);
 
     // distance to the right subtree is represented explicitly
     assert!(next_offset - offset > 1);
@@ -571,7 +573,7 @@ where
         result.children = (next_offset - offset - 1) as u32;
     }
 
-    kd_tree_build(next_offset, nodes, points, &mut indices[middle..], leaf_size)
+    kd_tree_build(next_offset, nodes, points, &mut indices[middle..], leaf_size, depth + 1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -638,6 +640,7 @@ fn kd_tree_nearest<Point>(
                 nodes[root as usize].children = 0;
             }
 
+            // recursion depth is bounded by tree depth (which is limited by construction)
             kd_tree_nearest(nodes, root + 1 + first, points, emitted_flags, position, result, limit);
 
             // only process the other node if it can have a match based on closest distance so far
@@ -952,10 +955,6 @@ fn bvh_split(
 ) {
     let count = axes[0].len();
 
-    if depth >= MESHLET_MAX_TREE_DEPTH {
-        return bvh_pack_tail(boundary, axes[0], used, indices, max_vertices, max_triangles);
-    }
-
     if count <= max_triangles && bvh_count_vertices(axes[0], used, indices, None) <= max_vertices {
         return bvh_pack_leaf(boundary);
     }
@@ -1015,8 +1014,8 @@ fn bvh_split(
         }
     }
 
-    // this may happen if SAH costs along the admissible splits are NaN
-    let Some(bestk) = bestk else {
+    // this may happen if SAH costs along the admissible splits are NaN, or due to imbalanced splits on pathological inputs
+    let Some(bestk) = bestk.filter(|_| depth < MESHLET_MAX_TREE_DEPTH) else {
         return bvh_pack_tail(boundary, axes[0], used, indices, max_vertices, max_triangles);
     };
 
@@ -1046,6 +1045,7 @@ fn bvh_split(
     let (orderzl, orderzr) = orderz.split_at_mut(bestsplit);
     let (boundaryl, boundaryr) = boundary.split_at_mut(bestsplit);
 
+    // recursion depth is bounded due to max depth check above
     bvh_split(
         boxes,
         [orderxl, orderyl, orderzl],
@@ -1432,7 +1432,7 @@ where
     let mut kdindices: Vec<u32> = (0..face_count).map(|c| c as u32).collect();
 
     let mut nodes = vec![KdNode::default(); face_count * 2];
-    kd_tree_build(0, &mut nodes, &triangles, &mut kdindices, /* leaf_size= */ 8);
+    kd_tree_build(0, &mut nodes, &triangles, &mut kdindices, /* leaf_size= */ 8, 0);
 
     // find a specific corner of the mesh to use as a starting point for meshlet flow
     let mut corner = [f32::MAX; 3];
