@@ -264,29 +264,6 @@ fn heap_pop(heap: &mut [GroupOrder], mut size: usize) -> GroupOrder {
     top
 }
 
-fn count_shared(groups: &[ClusterGroup], group1: i32, group2: i32, adjacency: &ClusterAdjacency) -> u32 {
-    let mut total = 0;
-
-    let mut i1 = group1;
-    while i1 >= 0 {
-        let mut i2 = group2;
-        while i2 >= 0 {
-            for adj in adjacency.offsets[i1 as usize]..adjacency.offsets[i1 as usize + 1] {
-                if adjacency.clusters[adj as usize] == i2 as u32 {
-                    total += adjacency.shared[adj as usize];
-                    break;
-                }
-            }
-
-            i2 = groups[i2 as usize].next;
-        }
-
-        i1 = groups[i1 as usize].next;
-    }
-
-    total
-}
-
 fn merge_bounds(target: &mut ClusterGroup, source: &ClusterGroup) {
     let r1 = target.radius;
     let r2 = source.radius;
@@ -336,7 +313,8 @@ fn pick_group_to_merge(
     adjacency: &ClusterAdjacency,
     max_partition_size: usize,
     use_bounds: bool,
-) -> Option<i32> {
+    shared_acc: &mut [u32],
+) -> Option<(i32, u32)> {
     assert!(groups[id as usize].size > 0);
 
     let group_rsqrt = 1.0 / (groups[id as usize].vertices as i32 as f32).sqrt();
@@ -344,20 +322,38 @@ fn pick_group_to_merge(
     let mut best_group = None;
     let mut best_score = 0.0;
 
+    // compute shared count based on underlying clusters for every adjacent group
+    // note: we assume shared_acc only contains zeros on input
     let mut ci = id;
     while ci >= 0 {
         for adj in adjacency.offsets[ci as usize]..adjacency.offsets[ci as usize + 1] {
             let other = groups[adjacency.clusters[adj as usize] as usize].group;
-            if other < 0 {
+            if other >= 0 {
+                shared_acc[other as usize] += adjacency.shared[adj as usize];
+            }
+        }
+
+        ci = groups[ci as usize].next;
+    }
+
+    // score each adjacent group and pick the best one; resets shared_acc in the process
+    let mut ci = id;
+    while ci >= 0 {
+        for adj in adjacency.offsets[ci as usize]..adjacency.offsets[ci as usize + 1] {
+            let other = groups[adjacency.clusters[adj as usize] as usize].group;
+            if other < 0 || shared_acc[other as usize] == 0 {
                 continue;
             }
+
+            // note: we reset shared_acc here to make sure the next invocation sees zero inputs; it's important that this is done before any early outs
+            let shared = shared_acc[other as usize];
+            shared_acc[other as usize] = 0;
 
             assert!(groups[other as usize].size > 0);
             if (groups[id as usize].size + groups[other as usize].size) as usize > max_partition_size {
                 continue;
             }
 
-            let shared = count_shared(groups, id, other, adjacency);
             let other_rsqrt = 1.0 / (groups[other as usize].vertices as i32 as f32).sqrt();
 
             // normalize shared count by the expected boundary of each group (+ keeps scoring symmetric)
@@ -369,7 +365,7 @@ fn pick_group_to_merge(
             }
 
             if score > best_score {
-                best_group = Some(other);
+                best_group = Some((other, shared));
                 best_score = score;
             }
         }
@@ -578,6 +574,8 @@ where
     let mut order = vec![GroupOrder::default(); cluster_count];
     let mut pending = 0;
 
+    let mut shared_acc = vec![0u32; cluster_count];
+
     // create a singleton group for each cluster and order them by priority
     for i in 0..cluster_count {
         groups[i].group = i as i32;
@@ -636,15 +634,13 @@ where
             &adjacency,
             max_partition_size,
             /* use_bounds= */ vertices.is_some(),
+            &mut shared_acc,
         );
 
         // we can't grow the group any more, emit as is
-        let Some(best_group) = best_group else {
+        let Some((best_group, best_shared)) = best_group else {
             continue;
         };
-
-        // compute shared vertices to adjust the total vertices estimate after merging
-        let shared = count_shared(&groups, id as i32, best_group, &adjacency);
 
         // combine groups by linking them together
         let mut tail = id;
@@ -659,8 +655,8 @@ where
 
         groups[id].size += groups[best_group].size;
         groups[id].vertices += groups[best_group].vertices;
-        groups[id].vertices = if groups[id].vertices > shared {
-            groups[id].vertices - shared
+        groups[id].vertices = if groups[id].vertices > best_shared {
+            groups[id].vertices - best_shared
         } else {
             1
         };
