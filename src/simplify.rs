@@ -1682,7 +1682,7 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
 
         // on average, each collapse is expected to lock 6 other collapses; to avoid degenerate passes on meshes with odd
         // topology, we only abort if we got over 1/6 collapses accordingly.
-        if c.u.error() > error_goal && triangle_collapses > triangle_collapse_goal / 6 {
+        if error > error_goal && error > *result_error && triangle_collapses > triangle_collapse_goal / 6 {
             break;
         }
 
@@ -3735,6 +3735,24 @@ mod test {
         ];
 
         assert_eq!(perform_test_collapses(&collapses, 2, 8, 0.0), 2);
+    }
+
+    #[test]
+    fn test_perform_edge_collapses_error_goal() {
+        // 0->2, 0->3 and 0->4 are skipped as 0 is already moved; the last two collapses exceed the error goal based on the first ones
+        let collapses = [
+            (0, 1, 1.0),
+            (0, 2, 1.0),
+            (0, 3, 1.0),
+            (0, 4, 1.0),
+            (5, 6, 2.0),
+            (7, 8, 2.0),
+        ];
+
+        assert_eq!(perform_test_collapses(&collapses, collapses.len(), 6, 0.0), 1);
+
+        // the pass shouldn't be terminated early if these collapses don't increase the resulting error
+        assert_eq!(perform_test_collapses(&collapses, collapses.len(), 6, 2.0), 3);
     }
 
     #[test]
