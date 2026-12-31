@@ -51,12 +51,18 @@ pub struct ClodConfig {
     // amplify the error of clusters that go through sloppy simplification to account for appearance degradation
     pub simplify_error_factor_sloppy: f32,
 
+    // experimental: limit error by edge length, aiming to remove subpixel triangles even if the attribute error is high
+    pub simplify_error_edge_limit: f32,
+
     // use permissive simplification instead of regular simplification (make sure to use attribute_protect_mask if this is set!)
     pub simplify_permissive: bool,
 
     // use permissive or sloppy simplification but only if regular simplification gets stuck
     pub simplify_fallback_permissive: bool,
     pub simplify_fallback_sloppy: bool,
+
+    // use regularization during simplification to make triangle density more uniform, at some cost to overall triangle count; recommended for deformable objects
+    pub simplify_regularize: bool,
 
     // should ClodCluster::bounds be computed based on the geometry of each cluster
     pub optimize_bounds: bool,
@@ -418,6 +424,7 @@ where
 
     let mut options = SimplificationOptions::SimplifySparse | SimplificationOptions::SimplifyErrorAbsolute;
     options.set(SimplificationOptions::SimplifyPermissive, config.simplify_permissive);
+    options.set(SimplificationOptions::SimplifyRegularize, config.simplify_regularize);
 
     let size = simplify_with_attributes::<V, ATTR_COUNT>(
         &mut lod,
@@ -452,6 +459,37 @@ where
     if lod.len() > target_count && config.simplify_fallback_sloppy {
         lod = simplify_fallback(mesh.vertices, indices, locks, target_count, error);
         *error *= config.simplify_error_factor_sloppy; // scale error up to account for appearance degradation
+    }
+
+    // optionally limit error by edge length, aiming to remove subpixel triangles even if the attribute error is high
+    if config.simplify_error_edge_limit > 0.0 {
+        let mut max_edge_sq = 0f32;
+
+        for abc in indices.chunks_exact(3) {
+            let va = Vertex::<0>::pos(&mesh.vertices[abc[0] as usize]);
+            let vb = Vertex::<0>::pos(&mesh.vertices[abc[1] as usize]);
+            let vc = Vertex::<0>::pos(&mesh.vertices[abc[2] as usize]);
+
+            // compute squared edge lengths
+            let eab = (va[0] - vb[0]) * (va[0] - vb[0])
+                + (va[1] - vb[1]) * (va[1] - vb[1])
+                + (va[2] - vb[2]) * (va[2] - vb[2]);
+            let eac = (va[0] - vc[0]) * (va[0] - vc[0])
+                + (va[1] - vc[1]) * (va[1] - vc[1])
+                + (va[2] - vc[2]) * (va[2] - vc[2]);
+            let ebc = (vb[0] - vc[0]) * (vb[0] - vc[0])
+                + (vb[1] - vc[1]) * (vb[1] - vc[1])
+                + (vb[2] - vc[2]) * (vb[2] - vc[2]);
+
+            let emax = eab.max(eac).max(ebc);
+            let emin = eab.min(eac).min(ebc);
+
+            // we prefer using min edge length to reduce the number of triangles <1px thick, but need some stopgap for thin and long triangles like wires
+            max_edge_sq = max_edge_sq.max(emin.max(emax / 4.0));
+        }
+
+        // adjust the error to limit it for dense clusters based on edge lengths
+        *error = error.min(max_edge_sq.sqrt() * config.simplify_error_edge_limit);
     }
 
     lod
