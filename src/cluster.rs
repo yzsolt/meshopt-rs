@@ -1503,7 +1503,7 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
             // note: the distance is computed using unsigned 8-bit values, so cache timestamp overflow is handled gracefully
             let sum = abc
                 .iter()
-                .map(|i| ((cache_last - cache[*i as usize]) < CACHE_CUTOFF) as i32)
+                .map(|i| (cache_last.wrapping_sub(cache[*i as usize]) < CACHE_CUTOFF) as i32)
                 .sum();
 
             if sum > next_match {
@@ -1533,7 +1533,7 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
         indices[i * 3 + 2] = c;
 
         // cache timestamp is the same between all vertices of each triangle to reduce overflow
-        cache_last += 1;
+        cache_last = cache_last.wrapping_add(1);
         cache[a as usize] = cache_last;
         cache[b as usize] = cache_last;
         cache[c as usize] = cache_last;
@@ -1559,7 +1559,7 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
     }
 
     assert!(vertex_offset <= vertex_count);
-    vertices.copy_from_slice(&order[0..vertex_offset]);
+    vertices[0..vertex_offset].copy_from_slice(&order[0..vertex_offset]);
 }
 
 #[cfg(test)]
@@ -1781,5 +1781,29 @@ mod test {
                 assert_eq!(m.vertex_count as usize, 8 / count);
             }
         }
+    }
+
+    #[test]
+    fn test_optimize_meshlet_large() {
+        // triangle strip that's long enough for the internal 8-bit timestamps to overflow
+        let mut mv: Vec<u32> = (0..202).collect();
+        let mut mt: Vec<u8> = (0..200).flat_map(|i| [i, i + 1, i + 2]).collect();
+
+        optimize_meshlet(&mut mv, &mut mt);
+
+        // the strip is already in optimal order
+        assert!(mv.iter().copied().eq(0..202));
+        assert!(mt.iter().copied().eq((0..200).flat_map(|i| [i, i + 1, i + 2])));
+    }
+
+    #[test]
+    fn test_optimize_meshlet_unused_vertices() {
+        let mut mv = [10, 11, 12, 13];
+        let mut mt = [3, 1, 2];
+
+        optimize_meshlet(&mut mv, &mut mt);
+
+        assert_eq!(mv[..3], [13, 11, 12]);
+        assert_eq!(mt, [0, 1, 2]);
     }
 }
