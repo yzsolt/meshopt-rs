@@ -8,7 +8,10 @@ use std::f32::consts::PI;
 
 use meshopt_rs::{
     Stream,
-    cluster::{Meshlet, build_meshlets_bound, build_meshlets_flex, compute_cluster_bounds, optimize_meshlet},
+    cluster::{
+        Meshlet, build_meshlets_bound, build_meshlets_flex, compute_cluster_bounds, compute_sphere_bounds,
+        optimize_meshlet,
+    },
     index::generator::generate_vertex_remap_multi,
     partition::partition_clusters,
     simplify::{SimplificationOptions, simplify, simplify_with_attributes},
@@ -48,37 +51,18 @@ fn bounds(vertices: &[impl Vertex], indices: &[u32], error: f32) -> LodBounds {
 }
 
 fn bounds_merge(clusters: &[Cluster], group: &[i32]) -> LodBounds {
-    let mut result = LodBounds::default();
+    let centers: Vec<_> = group.iter().map(|g| clusters[*g as usize].self_.center).collect();
+    let radii: Vec<_> = group.iter().map(|g| clusters[*g as usize].self_.radius).collect();
 
-    // we approximate merged bounds center as weighted average of cluster centers
-    // (could also use bounds() center, but we can't use bounds() radius so might as well just merge manually)
-    let mut weight = 0.0;
-    for g in group.iter().map(|g| *g as usize) {
-        result.center[0] += clusters[g].self_.center[0] * clusters[g].self_.radius;
-        result.center[1] += clusters[g].self_.center[1] * clusters[g].self_.radius;
-        result.center[2] += clusters[g].self_.center[2] * clusters[g].self_.radius;
-        weight += clusters[g].self_.radius;
-    }
+    let merged = compute_sphere_bounds(&centers, Some(&radii));
 
-    if weight > 0.0 {
-        result.center[0] /= weight;
-        result.center[1] /= weight;
-        result.center[2] /= weight;
-    }
-
-    // merged bounds must strictly contain all cluster bounds
-    result.radius = 0.0;
-    for g in group.iter().map(|g| *g as usize) {
-        let dx = clusters[g].self_.center[0] - result.center[0];
-        let dy = clusters[g].self_.center[1] - result.center[1];
-        let dz = clusters[g].self_.center[2] - result.center[2];
-        result.radius = result
-            .radius
-            .max(clusters[g].self_.radius + (dx * dx + dy * dy + dz * dz).sqrt());
-    }
+    let mut result = LodBounds {
+        center: merged.center,
+        radius: merged.radius,
+        error: 0.0,
+    };
 
     // merged bounds error must be conservative wrt cluster errors
-    result.error = 0.0;
     for g in group.iter().map(|g| *g as usize) {
         result.error = result.error.max(clusters[g].self_.error);
     }

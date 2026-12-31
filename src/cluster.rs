@@ -146,68 +146,94 @@ fn build_triangle_adjacency_sparse(adjacency: &mut TriangleAdjacency, indices: &
     }
 }
 
-fn compute_bounding_sphere(points: &[[f32; 3]]) -> [f32; 4] {
+fn compute_bounding_sphere<Point>(points: &[Point], radii: Option<&[f32]>) -> [f32; 4]
+where
+    Point: Vertex,
+{
     assert!(!points.is_empty());
 
-    // find extremum points along all 3 axes; for each axis we get a pair of points with min/max coordinates
-    let mut pmin = [[f32::MAX; 3]; 3];
-    let mut pmax = [[f32::MIN; 3]; 3];
+    let radius_at = |i: usize| radii.map_or(0.0, |radii| radii[i]);
 
-    for p in points {
+    // find extremum points along all 3 axes; for each axis we get a pair of points with min/max coordinates
+    let mut pmin = [0usize; 3];
+    let mut pmax = [0usize; 3];
+
+    for (i, p) in points.iter().enumerate() {
+        let p = p.pos();
+        let r = radius_at(i);
+
         for axis in 0..3 {
-            if p[axis] < pmin[axis][axis] {
-                pmin[axis] = *p;
+            let bmin = points[pmin[axis]].pos()[axis] - radius_at(pmin[axis]);
+            let bmax = points[pmax[axis]].pos()[axis] + radius_at(pmax[axis]);
+
+            if p[axis] - r < bmin {
+                pmin[axis] = i;
             }
-            if p[axis] > pmax[axis][axis] {
-                pmax[axis] = *p;
+            if p[axis] + r > bmax {
+                pmax[axis] = i;
             }
         }
     }
 
     // find the pair of points with largest distance
-    let mut paxisd2 = 0.0;
     let mut paxis = 0;
+    let mut paxisdr = 0.0;
 
     for axis in 0..3 {
-        let p1 = pmin[axis];
-        let p2 = pmax[axis];
+        let p1 = points[pmin[axis]].pos();
+        let p2 = points[pmax[axis]].pos();
+        let r1 = radius_at(pmin[axis]);
+        let r2 = radius_at(pmax[axis]);
 
         let d2 =
             (p2[0] - p1[0]) * (p2[0] - p1[0]) + (p2[1] - p1[1]) * (p2[1] - p1[1]) + (p2[2] - p1[2]) * (p2[2] - p1[2]);
+        let dr = d2.sqrt() + r1 + r2;
 
-        if d2 > paxisd2 {
-            paxisd2 = d2;
+        if dr > paxisdr {
+            paxisdr = dr;
             paxis = axis;
         }
     }
 
     // use the longest segment as the initial sphere diameter
-    let p1 = pmin[paxis];
-    let p2 = pmax[paxis];
+    let p1 = points[pmin[paxis]].pos();
+    let p2 = points[pmax[paxis]].pos();
+    let r1 = radius_at(pmin[paxis]);
+    let r2 = radius_at(pmax[paxis]);
+
+    let paxisd =
+        ((p2[0] - p1[0]) * (p2[0] - p1[0]) + (p2[1] - p1[1]) * (p2[1] - p1[1]) + (p2[2] - p1[2]) * (p2[2] - p1[2]))
+            .sqrt();
+    let paxisk = if paxisd > 0.0 {
+        (paxisd + r2 - r1) / (2.0 * paxisd)
+    } else {
+        0.0
+    };
 
     let mut center: [f32; 3] = [
-        (p1[0] + p2[0]) / 2.0,
-        (p1[1] + p2[1]) / 2.0,
-        (p1[2] + p2[2]) / 2.0,
+        p1[0] + (p2[0] - p1[0]) * paxisk,
+        p1[1] + (p2[1] - p1[1]) * paxisk,
+        p1[2] + (p2[2] - p1[2]) * paxisk,
     ];
-    let mut radius = paxisd2.sqrt() / 2.0;
+    let mut radius = paxisdr / 2.0;
 
     // iteratively adjust the sphere up until all points fit
-    for p in points {
+    for (i, p) in points.iter().enumerate() {
+        let p = p.pos();
+        let r = radius_at(i);
+
         let d2 = (p[0] - center[0]) * (p[0] - center[0])
             + (p[1] - center[1]) * (p[1] - center[1])
             + (p[2] - center[2]) * (p[2] - center[2]);
+        let d = d2.sqrt();
 
-        if d2 > radius * radius {
-            let d = d2.sqrt();
-            assert!(d > 0.0);
+        if d + r > radius {
+            let k = if d > 0.0 { (d + r - radius) / (2.0 * d) } else { 0.0 };
 
-            let k = 0.5 + (radius / d) / 2.0;
-
-            center[0] = center[0] * k + p[0] * (1.0 - k);
-            center[1] = center[1] * k + p[1] * (1.0 - k);
-            center[2] = center[2] * k + p[2] * (1.0 - k);
-            radius = (radius + d) / 2.0;
+            center[0] += k * (p[0] - center[0]);
+            center[1] += k * (p[1] - center[1]);
+            center[2] += k * (p[2] - center[2]);
+            radius = (radius + d + r) / 2.0;
         }
     }
 
@@ -1296,15 +1322,12 @@ where
     }
 
     // compute cluster bounding sphere; we'll use the center to determine normal cone apex as well
-    let psphere = compute_bounding_sphere(unsafe {
-        let x: &[[f32; 3]] = std::mem::transmute(&corners[0..triangles]);
-        std::slice::from_raw_parts(x.as_ptr(), triangles * 3)
-    });
+    let psphere = compute_bounding_sphere(corners[0..triangles].as_flattened(), None);
 
     let center = [psphere[0], psphere[1], psphere[2]];
 
     // treating triangle normals as points, find the bounding sphere - the sphere center determines the optimal cone axis
-    let nsphere = compute_bounding_sphere(&normals[0..triangles]);
+    let nsphere = compute_bounding_sphere(&normals[0..triangles], None);
 
     let mut axis = [nsphere[0], nsphere[1], nsphere[2]];
     let axislength = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
@@ -1417,6 +1440,33 @@ where
     }
 
     compute_cluster_bounds(&indices[0..meshlet_triangles.len()], vertices)
+}
+
+/// Creates bounding sphere around a set of points or a set of spheres; returns the center and radius of the sphere, with other fields of the result set to 0.
+///
+/// # Arguments
+///
+/// * `positions`: sphere centers (or points, if `radii` is `None`)
+/// * `radii`: when it's not `None`, it should have a non-negative radius for each element of `positions`
+#[cfg(feature = "experimental")]
+pub fn compute_sphere_bounds<V>(positions: &[V], radii: Option<&[f32]>) -> Bounds
+where
+    V: Vertex,
+{
+    assert!(radii.is_none_or(|radii| radii.len() == positions.len()));
+
+    let mut bounds = Bounds::default();
+
+    if positions.is_empty() {
+        return bounds;
+    }
+
+    let psphere = compute_bounding_sphere(positions, radii);
+
+    bounds.center = [psphere[0], psphere[1], psphere[2]];
+    bounds.radius = psphere[3];
+
+    bounds
 }
 
 /// Reorders meshlet vertices and triangles to maximize locality to improve rasterizer throughput
@@ -1570,6 +1620,38 @@ mod test {
         assert!(bounds2.center[0] - bounds2.radius <= 0.0 && bounds2.center[0] + bounds2.radius >= 1.0);
         assert!(bounds2.center[1] - bounds2.radius <= 0.0 && bounds2.center[1] + bounds2.radius >= 1.0);
         assert!(bounds2.center[2] - bounds2.radius <= 0.0 && bounds2.center[2] + bounds2.radius >= 1.0);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_sphere_bounds() {
+        let vb = [
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+        ];
+        let vbr = [0.0, 1.0, 2.0, 3.0];
+
+        // without the radius, the center is somewhere inside the tetrahedron
+        // note that we currently compute a somewhat suboptimal sphere here due to the tetrahedron being perfecly axis aligned
+        let bounds = compute_sphere_bounds(&vb, None);
+        assert!(bounds.radius < 0.97);
+
+        // forcing a better initial guess for the center by using different radii produces a close to optimal sphere
+        let eps = [1e-3, 2e-3, 3e-3, 4e-3];
+        let bounds = compute_sphere_bounds(&vb, Some(&eps));
+        assert!((bounds.center[0] - 0.5).abs() < 1e-2);
+        assert!((bounds.center[1] - 0.5).abs() < 1e-2);
+        assert!((bounds.center[2] - 0.5).abs() < 1e-2);
+        assert!(bounds.radius < 0.87);
+
+        // when using the radius, the last sphere envelops the entire set
+        let bounds = compute_sphere_bounds(&vb, Some(&vbr));
+        assert!((bounds.center[0] - 1.0).abs() < 1e-2);
+        assert!((bounds.center[1] - 0.0).abs() < 1e-2);
+        assert!((bounds.center[2] - 1.0).abs() < 1e-2);
+        assert!((bounds.radius - 3.0).abs() < 1e-2);
     }
 
     #[test]
