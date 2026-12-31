@@ -2477,7 +2477,7 @@ bitflags! {
         /// Remove disconnected parts of the mesh during simplification incrementally, regardless of the topological restrictions inside components.
         const SimplifyPrune = 1 << 3;
 
-        /// Experimental: Produce more regular triangle sizes and shapes during simplification, at some cost to geometric quality.
+        /// Produce more regular triangle sizes and shapes during simplification, at some cost to geometric quality.
         const SimplifyRegularize = 1 << 4;
 
         /// Experimental: Allow collapses across attribute discontinuities, except for vertices that are tagged with [`SimplificationVertexFlags::SimplifyVertexProtect`] in `vertex_lock`.
