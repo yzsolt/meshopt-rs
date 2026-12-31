@@ -453,26 +453,31 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
 
     for i in 0..triangle_count {
         let mut next = -1;
-        let mut next_match = -1;
+        let mut next_score = -1;
 
-        for (j, abc) in indices[i * 3..].as_chunks::<3>().0.iter().enumerate() {
-            assert!(abc.iter().all(|e| (*e as usize) < vertices.len()));
+        for j in i..triangle_count {
+            let a = indices[j * 3 + 0] as usize;
+            let b = indices[j * 3 + 1] as usize;
+            let c = indices[j * 3 + 2] as usize;
+            assert!(a < vertex_count && b < vertex_count && c < vertex_count);
 
-            // score each triangle by how many vertices are in cache
-            // note: the distance is computed using unsigned 8-bit values, so cache timestamp overflow is handled gracefully
-            let sum = abc
-                .iter()
-                .map(|i| (cache_last.wrapping_sub(cache[*i as usize]) < CACHE_CUTOFF) as i32)
-                .sum();
+            // compute cache distance using unsigned 8-bit subtraction, so cache timestamp overflow is handled gracefully
+            let ad = cache_last.wrapping_sub(cache[a]);
+            let bd = cache_last.wrapping_sub(cache[b]);
+            let cd = cache_last.wrapping_sub(cache[c]);
 
-            if sum > next_match {
-                next = (i + j) as i32;
-                next_match = sum;
+            // we currently score purely by how many vertices are in the cache window
+            // future heuristics for compressibility could include minimizing distance (ad+bd+cd)
+            // however, that requires scanning the entire candidate set, making the early out below impossible
+            let match_ = (ad < CACHE_CUTOFF) as i32 + (bd < CACHE_CUTOFF) as i32 + (cd < CACHE_CUTOFF) as i32;
+            let score = match_;
 
-                // note that we could end up with all 3 vertices in the cache, but 2 is enough for ~strip traversal
-                if next_match >= 2 {
-                    break;
-                }
+            next = if score > next_score { j as i32 } else { next };
+            next_score = if score > next_score { score } else { next_score };
+
+            // for now we settle for a first edge match, which makes the function ~linear in practice
+            if match_ >= 2 {
+                break;
             }
         }
 
@@ -519,7 +524,7 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
             let mut needbc = false;
             let mut needca = false;
 
-            for j in (i + 1)..triangle_count.min(i + CACHE_CUTOFF as usize + 1) {
+            for j in (i + 1)..triangle_count.min(i + 4) {
                 let oa = indices[j * 3 + 0];
                 let ob = indices[j * 3 + 1];
                 let oc = indices[j * 3 + 2];
