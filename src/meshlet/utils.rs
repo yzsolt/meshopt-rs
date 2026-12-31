@@ -621,14 +621,13 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
     optimize_meshlet_inner(meshlet_vertices, meshlet_triangles, 0);
 }
 
-/// Experimental: Reorders meshlet vertices and triangles to maximize locality, with higher levels resulting in smaller compressed size at the cost of optimization time.
+/// Reorders meshlet vertices and triangles to maximize locality, with higher levels resulting in smaller compressed size at the cost of optimization time.
 ///
 /// At level 0 the result is equivalent to [optimize_meshlet]; levels >= 1 may rotate triangle corners to improve compression (which can change provoking vertex and affect opacity micromap data).
 ///
 /// # Arguments
 ///
 /// * `level`: should be in the range `0..=9` with 0 equivalent to [optimize_meshlet] and 9 being the slowest; the sweet spot for compression ratio is around 3
-#[cfg(feature = "experimental")]
 pub fn optimize_meshlet_level(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u8], level: u32) {
     optimize_meshlet_inner(meshlet_vertices, meshlet_triangles, level);
 }

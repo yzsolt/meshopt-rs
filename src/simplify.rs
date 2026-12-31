@@ -2566,7 +2566,7 @@ bitflags! {
         /// Experimental: Allow collapses across attribute discontinuities, except for vertices that are tagged with [`SimplificationVertexFlags::SimplifyVertexProtect`] in `vertex_lock`.
         const SimplifyPermissive = 1 << 5;
 
-        /// Experimental: Produce more regular triangle sizes and shapes during simplification, at a small cost to geometric and attribute quality.
+        /// Produce more regular triangle sizes and shapes during simplification, at a small cost to geometric and attribute quality.
         const SimplifyRegularizeLight = 1 << 6;
     }
 }
@@ -2581,7 +2581,7 @@ bitflags! {
         /// Protect attribute discontinuity at this vertex; must be used together with [`SimplificationOptions::SimplifyPermissive`] option.
         const SimplifyVertexProtect = 1 << 1;
 
-        /// Experimental: Increase priority for this vertex, making it more likely that it's preserved during simplification.
+        /// Increase priority for this vertex, making it more likely that it's preserved during simplification.
         const SimplifyVertexPriority = 1 << 2;
     }
 }
