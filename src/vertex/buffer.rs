@@ -1347,6 +1347,33 @@ mod test {
         assert_eq!(decoded, data);
     }
 
+    #[test]
+    fn test_decode_vertex_bit_group_sentinel_count() {
+        #[rustfmt::skip]
+        const EXPECTED: [[u8; 4]; 13] = [
+            [0xff, 0, 0, 0], [0xfe, 0, 0, 0], [0xfd, 0, 0, 0], [0xfd, 0, 0, 0],
+            [0xfd, 0, 0, 0], [0xfc, 0, 0, 0], [0xfb, 0, 0, 0], [0xfb, 0, 0, 0],
+            [0xfa, 0, 0, 0], [0xfa, 0, 0, 0], [0xf9, 0, 0, 0], [0xf9, 0, 0, 0],
+            [0xf8, 0, 0, 0],
+        ];
+
+        // encodes several 2-bit sentinels including lane 12; lane 3 is clear so bit 30 does not alias bit 0 during counting
+        #[rustfmt::skip]
+        const INPUT: [u8; 40] = [
+            0xa1, 0xa9,
+            0x01, 0xfc, 0x3c, 0xcc, 0xcc,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+
+        let mut decoded = [[0u8; 4]; EXPECTED.len()];
+        assert!(decode_vertex_buffer(&mut decoded, &INPUT).is_ok());
+        assert_eq!(decoded, EXPECTED);
+    }
+
     #[rstest]
     #[case::v0(VertexEncodingVersion::V0)]
     #[case::v1(VertexEncodingVersion::V1)]
