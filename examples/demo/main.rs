@@ -8,9 +8,7 @@ use meshopt_rs::index::buffer::*;
 use meshopt_rs::index::generator::*;
 use meshopt_rs::index::sequence::*;
 use meshopt_rs::index::*;
-#[cfg(feature = "experimental")]
 use meshopt_rs::meshlet::codec::*;
-#[cfg(feature = "experimental")]
 use meshopt_rs::meshlet::utils::*;
 use meshopt_rs::overdraw::*;
 use meshopt_rs::partition::*;
@@ -396,7 +394,6 @@ fn encode_index_sequence1(data: &[u32], vertex_count: usize, desc: char) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn validate_decode_meshlet<V, T>(data: &[u8], vertices: &[u32], triangles: &[u8], unpack: impl Fn(&T) -> u32)
 where
     V: MeshletVertex + Default + Debug + PartialEq,
@@ -427,7 +424,6 @@ where
     }
 }
 
-#[cfg(feature = "experimental")]
 fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reorder: bool, level: u32) {
     let max_meshlets = build_meshlets_bound(mesh.indices.len(), max_vertices, max_triangles);
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
@@ -2155,7 +2151,6 @@ fn process(mesh: &Mesh) {
     encode_vertex(&copy, VertexEncodingVersion::default(), ' ', 2);
     encode_vertex_oct(&copy, VertexEncodingVersion::default(), 'O', 2);
 
-    #[cfg(feature = "experimental")]
     encode_meshlets(mesh, 64, 96, /* reorder= */ true, /* level= */ 3);
     #[cfg(feature = "experimental")]
     encode_meshlets_dxr(mesh, 128, /* min_exp= */ -14, /* level= */ 3);
