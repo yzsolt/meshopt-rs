@@ -36,6 +36,10 @@ macro_rules! zigzag {
     };
 }
 
+fn rotate(v: u32, r: u32) -> u32 {
+    v.rotate_left(r)
+}
+
 macro_rules! unzigzag {
     ($type:ty, $val:expr) => {
         ($val & 1).wrapping_neg() as $type ^ ($val >> 1)
@@ -210,6 +214,7 @@ macro_rules! impl_encode_deltas1 {
             vertex_size: usize,
             last_vertex: &[u8; 256],
             k: usize,
+            rot: u32,
         ) {
             const SIZE: usize = std::mem::size_of::<$type>();
 
@@ -228,7 +233,7 @@ macro_rules! impl_encode_deltas1 {
                 }
 
                 let d = if XOR {
-                    v ^ p
+                    rotate((v ^ p) as u32, rot) as $type
                 } else {
                     zigzag!($type, v.wrapping_sub(p))
                 };
@@ -242,6 +247,7 @@ macro_rules! impl_encode_deltas1 {
 
 impl_encode_deltas1!(encode_deltas1_u8, u8);
 impl_encode_deltas1!(encode_deltas1_u16, u16);
+impl_encode_deltas1!(encode_deltas1_u32, u32);
 
 fn encode_deltas(
     buffer: &mut [u8],
@@ -252,15 +258,84 @@ fn encode_deltas(
     k: usize,
     channel: u8,
 ) {
-    match channel {
-        0 => encode_deltas1_u8::<false>(buffer, vertex_data, vertex_count, vertex_size, last_vertex, k),
-        1 => encode_deltas1_u16::<false>(buffer, vertex_data, vertex_count, vertex_size, last_vertex, k),
-        2 => encode_deltas1_u8::<true>(buffer, vertex_data, vertex_count, vertex_size, last_vertex, k),
+    match channel & 3 {
+        0 => encode_deltas1_u8::<false>(buffer, vertex_data, vertex_count, vertex_size, last_vertex, k, 0),
+        1 => encode_deltas1_u16::<false>(buffer, vertex_data, vertex_count, vertex_size, last_vertex, k, 0),
+        2 => encode_deltas1_u32::<true>(
+            buffer,
+            vertex_data,
+            vertex_count,
+            vertex_size,
+            last_vertex,
+            k,
+            (channel >> 2) as u32,
+        ),
         _ => unreachable!("unsupported channel encoding"),
     }
 }
 
-fn estimate_channel(vertex_data: &[u8], vertex_count: usize, vertex_size: usize, k: usize, max_channel: u8) -> u8 {
+fn estimate_rotate(vertex_data: &[u8], vertex_count: usize, vertex_size: usize, k: usize) -> u8 {
+    if vertex_count == 0 {
+        return 0;
+    }
+
+    let mut block = [0u8; VERTEX_BLOCK_MAX_SIZE];
+
+    let mut last_vertex = [0u8; 256];
+    last_vertex[0..vertex_size].copy_from_slice(&vertex_data[0..vertex_size]);
+
+    let mut sizes = [0usize; 8];
+
+    let bits = &BITS_V1[1..].try_into().unwrap();
+
+    for i in (0..vertex_count).step_by(VERTEX_BLOCK_MAX_SIZE) {
+        let block_size = if i + VERTEX_BLOCK_MAX_SIZE < vertex_count {
+            VERTEX_BLOCK_MAX_SIZE
+        } else {
+            vertex_count - i
+        };
+        let block_size_aligned = (block_size + BYTE_GROUP_SIZE - 1) & !(BYTE_GROUP_SIZE - 1);
+
+        // we sometimes encode elements we didn't fill when rounding to `BYTE_GROUP_SIZE`
+        block[0..block_size_aligned].fill(0);
+
+        for rot in 0..8 {
+            for j in 0..4 {
+                encode_deltas(
+                    &mut block,
+                    &vertex_data[i * vertex_size..],
+                    block_size,
+                    vertex_size,
+                    &last_vertex,
+                    k + j,
+                    2 | (rot << 2),
+                );
+
+                sizes[rot as usize] += encode_bytes_measure(&block[0..block_size_aligned], bits);
+            }
+        }
+    }
+
+    let mut best_rot = 0;
+    for rot in 1..8 {
+        best_rot = if sizes[rot as usize] < sizes[best_rot as usize] {
+            rot
+        } else {
+            best_rot
+        };
+    }
+
+    best_rot
+}
+
+fn estimate_channel(
+    vertex_data: &[u8],
+    vertex_count: usize,
+    vertex_size: usize,
+    k: usize,
+    max_channel: u8,
+    xor_rot: u8,
+) -> u8 {
     if vertex_count == 0 || max_channel <= 1 {
         return 0;
     }
@@ -294,7 +369,7 @@ fn estimate_channel(vertex_data: &[u8], vertex_count: usize, vertex_size: usize,
                     vertex_size,
                     &last_vertex,
                     k + j,
-                    channel,
+                    channel | (xor_rot << 2),
                 );
 
                 sizes[channel as usize] += encode_bytes_measure(&block[0..block_size_aligned], bits);
@@ -311,7 +386,11 @@ fn estimate_channel(vertex_data: &[u8], vertex_count: usize, vertex_size: usize,
         };
     }
 
-    best_channel
+    if best_channel == 2 {
+        best_channel | (xor_rot << 2)
+    } else {
+        best_channel
+    }
 }
 
 fn encode_vertex_block(
@@ -530,6 +609,7 @@ macro_rules! impl_decode_deltas1 {
             vertex_count: usize,
             vertex_size: usize,
             mut last_vertex: &[u8],
+            rot: u32,
         ) {
             const SIZE: usize = std::mem::size_of::<$type>();
 
@@ -551,7 +631,7 @@ macro_rules! impl_decode_deltas1 {
                     }
 
                     v = if XOR {
-                        v ^ p
+                        rotate(v as u32, rot) as $type ^ p
                     } else {
                         unzigzag!($type, v).wrapping_add(p)
                     };
@@ -637,13 +717,14 @@ fn decode_vertex_block(
 
         let channel = if version == 0 { 0 } else { channels[k / 4] };
 
-        match channel {
+        match channel & 3 {
             0 => decode_deltas1_u8::<false>(
                 &buffer,
                 &mut transposed[k..],
                 vertex_count,
                 vertex_size,
                 &last_vertex[k..],
+                0,
             ),
             1 => decode_deltas1_u16::<false>(
                 &buffer,
@@ -651,6 +732,7 @@ fn decode_vertex_block(
                 vertex_count,
                 vertex_size,
                 &last_vertex[k..],
+                0,
             ),
             2 => decode_deltas1_u32::<true>(
                 &buffer,
@@ -658,6 +740,7 @@ fn decode_vertex_block(
                 vertex_count,
                 vertex_size,
                 &last_vertex[k..],
+                32u32.wrapping_sub((channel >> 2) as u32) & 31,
             ),
             _ => return Err(DecodeError::InvalidChannelType),
         }
@@ -715,7 +798,15 @@ pub fn encode_vertex_buffer<Vertex>(
     let mut channels = [0u8; 64];
     if version != 0 {
         for k in (0..vertex_size).step_by(4) {
-            channels[k / 4] = estimate_channel(vertex_data, vertices.len(), vertex_size, k, ENCODE_MAX_CHANNEL);
+            let rot = if ENCODE_MAX_CHANNEL >= 3 {
+                estimate_rotate(vertex_data, vertices.len(), vertex_size, k)
+            } else {
+                0
+            };
+            let channel = estimate_channel(vertex_data, vertices.len(), vertex_size, k, ENCODE_MAX_CHANNEL, rot);
+
+            assert!(channel < 2 || ((channel & 3) == 2 && (channel >> 2) < 8));
+            channels[k / 4] = channel;
         }
     }
 
@@ -1041,6 +1132,52 @@ mod test {
         buffer.truncate(written);
 
         let mut decoded = [Vertex::default(); 16];
+        assert!(decode_vertex_buffer(&mut decoded, &buffer).is_ok());
+        assert_eq!(decoded, data);
+    }
+
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[cfg(feature = "experimental")]
+    #[case::ve(VertexEncodingVersion::VE)]
+    fn test_decode_vertex_deltas(#[case] version: VertexEncodingVersion) {
+        let mut data = [[0u16; 4]; 16];
+
+        // this forces wider deltas by using values that cross byte boundary
+        for (i, v) in data.iter_mut().enumerate() {
+            let i = i as u16;
+            *v = [0xf8 + i * 1, 0xf8 + i * 2, 0xf0 + i * 3, 0xf0 + i * 4];
+        }
+
+        let mut buffer = vec![0; encode_vertex_buffer_bound(data.len(), std::mem::size_of::<[u16; 4]>())];
+
+        let written = encode_vertex_buffer(&mut buffer, &data, version).unwrap();
+        buffer.truncate(written);
+
+        let mut decoded = [[0u16; 4]; 16];
+        assert!(decode_vertex_buffer(&mut decoded, &buffer).is_ok());
+        assert_eq!(decoded, data);
+    }
+
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[cfg(feature = "experimental")]
+    #[case::ve(VertexEncodingVersion::VE)]
+    fn test_decode_vertex_bit_xor(#[case] version: VertexEncodingVersion) {
+        let mut data = [[0u32; 4]; 16];
+
+        // this forces xors by using bit values at an offset
+        for (i, v) in data.iter_mut().enumerate() {
+            let i = i as u32;
+            *v = [i << 0, i << 2, i << 17, i << 28];
+        }
+
+        let mut buffer = vec![0; encode_vertex_buffer_bound(data.len(), std::mem::size_of::<[u32; 4]>())];
+
+        let written = encode_vertex_buffer(&mut buffer, &data, version).unwrap();
+        buffer.truncate(written);
+
+        let mut decoded = [[0u32; 4]; 16];
         assert!(decode_vertex_buffer(&mut decoded, &buffer).is_ok());
         assert_eq!(decoded, data);
     }
