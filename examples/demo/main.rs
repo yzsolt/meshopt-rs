@@ -820,25 +820,25 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
 
     let middle = Instant::now();
 
+    // generate position remap; we'll use that to partition clusters using position-only adjacency
+    let mut remap = vec![0u32; mesh.vertices.len()];
+    generate_position_remap(&mut remap, &mesh.vertices);
+
     // partition clusters in groups; each group will be simplified separately and the boundaries between groups will be preserved
     let mut cluster_indices = Vec::with_capacity(mesh.indices.len()); // slight underestimate, vector should realloc once
     let mut cluster_sizes = vec![0u32; meshlets.len()];
 
     for (m, cluster_size) in meshlets.iter().zip(cluster_sizes.iter_mut()) {
         for j in 0..m.triangle_count * 3 {
-            cluster_indices.push(
-                meshlet_vertices
-                    [m.vertex_offset as usize + meshlet_triangles[(m.triangle_offset + j) as usize] as usize],
-            );
+            let v = meshlet_vertices
+                [m.vertex_offset as usize + meshlet_triangles[(m.triangle_offset + j) as usize] as usize];
+
+            // use the first vertex with equivalent position so that cluster adjacency ignores attribute seams
+            cluster_indices.push(remap[v as usize]);
         }
 
         *cluster_size = m.triangle_count * 3;
     }
-
-    // makes sure clusters are partitioned using position-only adjacency
-    let position_stream = Stream::from_slice_with_subset(&mesh.vertices, 0..std::mem::size_of::<f32>() * 3);
-    let cluster_indices_copy = cluster_indices.clone();
-    generate_shadow_index_buffer(&mut cluster_indices, &cluster_indices_copy, &position_stream);
 
     let mut partition = vec![0u32; meshlets.len()];
     let partition_count = partition_clusters(

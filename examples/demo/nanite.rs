@@ -11,12 +11,11 @@ use std::time::Instant;
 use crate::DemoVertex;
 
 use meshopt_rs::{
-    Stream,
     cluster::{
         Meshlet, build_meshlets_bound, build_meshlets_flex, build_meshlets_spatial, compute_cluster_bounds,
         compute_sphere_bounds, optimize_meshlet,
     },
-    index::generator::generate_vertex_remap_multi,
+    index::generator::generate_position_remap,
     partition::partition_clusters,
     simplify::{SimplificationOptions, SimplificationVertexFlags, simplify_sloppy, simplify_with_attributes},
     vertex::Vertex,
@@ -307,21 +306,13 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
     let mut locks = vec![SimplificationVertexFlags::empty(); vertices.len()];
 
     // for cluster connectivity, we need a position-only remap that maps vertices with the same position to the same index
-    // it's more efficient to build it once; unfortunately, meshopt_generateVertexRemap doesn't support stride so we need to use *Multi version
     let mut remap = vec![0u32; vertices.len()];
-    let position = Stream::from_slice_with_subset(vertices, 0..std::mem::size_of::<f32>() * 3);
-    generate_vertex_remap_multi(&mut remap, Some(indices), &[position]);
+    generate_position_remap(&mut remap, vertices);
 
     // set up protect bits on UV seams for permissive mode
     if USE_PERMISSIVE_FALLBACK {
-        // ... ideally remap[i] should point to the first vertex with the same position, but that's not what we do atm :(
-        let mut unremap = vec![0u32; vertices.len()];
         for i in 0..vertices.len() {
-            unremap[remap[i] as usize] = i as u32;
-        }
-
-        for i in 0..vertices.len() {
-            let r = unremap[remap[i] as usize] as usize; // canonical vertex with the same position
+            let r = remap[i] as usize; // canonical vertex with the same position
 
             if r != i && vertices[r].t != vertices[i].t {
                 locks[i] |= SimplificationVertexFlags::SimplifyVertexProtect;

@@ -574,6 +574,34 @@ pub fn generate_provoking_index_buffer(
     reorder_offset
 }
 
+/// Experimental: Generates a remap table that maps all vertices with the same position to the same (existing) index.
+///
+/// Similarly to [generate_shadow_index_buffer], this can be helpful to pre-process meshes for position-only rendering.
+/// This can also be used to implement algorithms that require positional-only connectivity, such as hierarchical simplification.
+///
+/// # Arguments
+///
+/// * `destination`: must contain enough space for the resulting remap table (`vertices.len()` elements)
+#[cfg(feature = "experimental")]
+pub fn generate_position_remap<V>(destination: &mut [u32], vertices: &[V])
+where
+    V: Vertex,
+{
+    let callback = |_, _| true;
+
+    let mut table = HashMap::with_capacity_and_hasher(vertices.len(), BuildNoopHasher::default());
+
+    for index in 0..vertices.len() {
+        let vertex = CustomVertex {
+            vertices,
+            callback: &callback,
+            index,
+        };
+
+        destination[index] = *table.entry(vertex).or_insert(index as u32);
+    }
+}
+
 /// Generate index buffer that can be used as a geometry shader input with triangle adjacency topology
 ///
 /// Each triangle is converted into a 6-vertex patch with the following layout:
@@ -738,6 +766,23 @@ mod test {
         assert_eq!(6, res);
         assert_eq!(expectedib, pib);
         assert_eq!(expectedre, &pre[..expectedre.len()]);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_position_remap() {
+        let vb = [
+            [1.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [1.0, -0.0, 0.0],
+            [0.0, 0.0, 3.0],
+            [0.0, 2.0, -0.0],
+        ];
+
+        let mut remap = [0; 5];
+        generate_position_remap(&mut remap, &vb);
+
+        assert_eq!(remap, [0, 1, 0, 3, 1]);
     }
 
     #[test]
