@@ -1506,6 +1506,34 @@ fn remap_edge_loops(loop_: &mut [u32], collapse_remap: &[u32]) {
     }
 }
 
+fn filter_index_buffer(indices: &mut [u32], remap: &[u32]) -> usize {
+    let mut write = 0;
+
+    for i in (0..indices.len()).step_by(3) {
+        let v0 = indices[i + 0];
+        let v1 = indices[i + 1];
+        let v2 = indices[i + 2];
+
+        let r0 = remap[v0 as usize];
+        let r1 = remap[v1 as usize];
+        let r2 = remap[v2 as usize];
+
+        if r0 != r1 && r0 != r2 && r1 != r2 {
+            indices[write + 0] = v0;
+            indices[write + 1] = v1;
+            indices[write + 2] = v2;
+            write += 3;
+        }
+    }
+
+    #[cfg(feature = "trace")]
+    if indices.len() != write {
+        println!("removed {} degenerate triangles", (indices.len() - write) / 3);
+    }
+
+    write
+}
+
 fn follow(parents: &mut [u32], mut index: u32) -> u32 {
     while index != parents[index as usize] {
         let parent = parents[index as usize];
@@ -2286,10 +2314,7 @@ where
         remap_edge_loops(&mut loop_, &collapse_remap);
         remap_edge_loops(&mut loopback, &collapse_remap);
 
-        let new_count = remap_index_buffer(&mut result[0..result_count], &collapse_remap);
-        assert!(new_count < result_count, "{new_count} < {result_count}");
-
-        result_count = new_count;
+        result_count = remap_index_buffer(&mut result[0..result_count], &collapse_remap);
 
         if options.contains(SimplificationOptions::SimplifyPrune)
             && result_count > target_index_count
@@ -2305,6 +2330,10 @@ where
             );
         }
     }
+
+    // when a vertex is collapsed onto a seam pair, if it was connected to both vertices, that will create a zero area triangle
+    // which is not topologically degenerate; filter out triangles like this as a post-process (this breaks loop metadata so it must be done last)
+    result_count = filter_index_buffer(&mut result[0..result_count], &remap);
 
     // we're done with the regular simplification but we're still short of the target; try pruning more aggressively towards error_limit
     while options.contains(SimplificationOptions::SimplifyPrune)
@@ -3640,7 +3669,7 @@ mod test {
 
         assert_eq!(
             simplify(&mut dest, &ib, &vb, 0, 1.0, SimplificationOptions::empty(), None),
-            6
+            0
         );
     }
 
