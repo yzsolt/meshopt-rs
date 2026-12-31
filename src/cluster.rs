@@ -12,6 +12,10 @@ const MESHLET_MAX_VERTICES: usize = 255;
 /// A reasonable limit is around 2 * `MESHLET_MAX_VERTICES` or less
 const MESHLET_MAX_TRIANGLES: usize = 512;
 
+/// We keep a limited number of seed triangles and add a few triangles per finished meshlet
+const MESHLET_MAX_SEEDS: usize = 256;
+const MESHLET_ADD_SEEDS: usize = 4;
+
 /// Bounds returned by `compute_cluster/meshlet_bounds`.
 ///
 /// `cone_axis_s8` and `cone_cutoff_s8` are stored in 8-bit SNORM format; decode them using `x/127.0`.
@@ -681,8 +685,8 @@ pub fn build_meshlets_scan(
 #[allow(clippy::too_many_arguments)]
 fn get_neighbor_triangle(
     meshlet: &Meshlet,
-    meshlet_cone: Option<&Cone>,
-    meshlet_vertices: &mut [u32],
+    meshlet_cone: &Cone,
+    meshlet_vertices: &[u32],
     indices: &[u32],
     adjacency: &TriangleAdjacency,
     triangles: &[Cone],
@@ -739,22 +743,15 @@ fn get_neighbor_triangle(
                 continue;
             }
 
-            // caller selects one of two scoring functions: geometrical (based on meshlet cone) or topological (based on remaining triangles)
-            let score = if let Some(meshlet_cone) = meshlet_cone {
-                let tri_cone = &triangles[triangle];
+            let tri_cone = &triangles[triangle];
 
-                let dx = tri_cone.px - meshlet_cone.px;
-                let dy = tri_cone.py - meshlet_cone.py;
-                let dz = tri_cone.pz - meshlet_cone.pz;
-                let distance = get_distance(dx, dy, dz, cone_weight < 0.0);
-                let spread =
-                    tri_cone.nx * meshlet_cone.nx + tri_cone.ny * meshlet_cone.ny + tri_cone.nz * meshlet_cone.nz;
+            let dx = tri_cone.px - meshlet_cone.px;
+            let dy = tri_cone.py - meshlet_cone.py;
+            let dz = tri_cone.pz - meshlet_cone.pz;
+            let distance = get_distance(dx, dy, dz, cone_weight < 0.0);
+            let spread = tri_cone.nx * meshlet_cone.nx + tri_cone.ny * meshlet_cone.ny + tri_cone.nz * meshlet_cone.nz;
 
-                get_meshlet_score(distance, spread, cone_weight, meshlet_expected_radius)
-            } else {
-                // each live_triangles entry is >= 1 since it includes the current triangle we're processing
-                (live_triangles[a] + live_triangles[b] + live_triangles[c] - 3) as f32
-            };
+            let score = get_meshlet_score(distance, spread, cone_weight, meshlet_expected_radius);
 
             // note that topology-based priority is always more important than the score
             // this helps maintain reasonable effectiveness of meshlet data and reduces scoring cost
@@ -767,6 +764,125 @@ fn get_neighbor_triangle(
     }
 
     best_triangle
+}
+
+fn append_seed_triangles(
+    seeds: &mut [u32],
+    meshlet: &Meshlet,
+    meshlet_vertices: &[u32],
+    indices: &[u32],
+    adjacency: &TriangleAdjacency,
+    triangles: &[Cone],
+    corner: &[f32; 3],
+) -> usize {
+    let live_triangles = &adjacency.counts;
+
+    let mut best_seeds = [!0u32; MESHLET_ADD_SEEDS];
+    let mut best_live = [!0u32; MESHLET_ADD_SEEDS];
+    let mut best_score = [f32::MAX; MESHLET_ADD_SEEDS];
+
+    for i in 0..meshlet.vertex_count {
+        let index = meshlet_vertices[(meshlet.vertex_offset + i) as usize] as usize;
+
+        let mut best_neighbor = !0u32;
+        let mut best_neighbor_live = !0u32;
+
+        // find the neighbor with the smallest live metric
+        let neighbors_offset = adjacency.offsets[index] as usize;
+        let neighbors_size = adjacency.counts[index] as usize;
+        let neighbors = &adjacency.data[neighbors_offset..neighbors_offset + neighbors_size];
+
+        for triangle in neighbors {
+            let t = *triangle as usize;
+            let a = indices[t * 3 + 0] as usize;
+            let b = indices[t * 3 + 1] as usize;
+            let c = indices[t * 3 + 2] as usize;
+
+            let live = live_triangles[a] + live_triangles[b] + live_triangles[c];
+
+            if live < best_neighbor_live {
+                best_neighbor = *triangle;
+                best_neighbor_live = live;
+            }
+        }
+
+        // add the neighbor to the list of seeds; the list is unsorted and the replacement criteria is approximate
+        if best_neighbor == !0u32 {
+            continue;
+        }
+
+        let tri = &triangles[best_neighbor as usize];
+        let best_neighbor_score = get_distance(tri.px - corner[0], tri.py - corner[1], tri.pz - corner[2], false);
+
+        for j in 0..MESHLET_ADD_SEEDS {
+            // non-strict comparison reduces the number of duplicate seeds (triangles adjacent to multiple vertices)
+            if best_neighbor_live < best_live[j]
+                || (best_neighbor_live == best_live[j] && best_neighbor_score <= best_score[j])
+            {
+                best_seeds[j] = best_neighbor;
+                best_live[j] = best_neighbor_live;
+                best_score[j] = best_neighbor_score;
+                break;
+            }
+        }
+    }
+
+    // add surviving seeds to the meshlet
+    let mut seed_count = 0;
+
+    for best_seed in best_seeds {
+        if best_seed != !0u32 {
+            seeds[seed_count] = best_seed;
+            seed_count += 1;
+        }
+    }
+
+    seed_count
+}
+
+fn prune_seed_triangles(seeds: &mut [u32], seed_count: usize, emitted_flags: &[bool]) -> usize {
+    let mut result = 0;
+
+    for i in 0..seed_count {
+        let index = seeds[i];
+
+        seeds[result] = index;
+        result += !emitted_flags[index as usize] as usize;
+    }
+
+    result
+}
+
+fn select_seed_triangle(
+    seeds: &[u32],
+    indices: &[u32],
+    triangles: &[Cone],
+    live_triangles: &[u32],
+    corner: &[f32; 3],
+) -> Option<usize> {
+    let mut best_seed = None;
+    let mut best_live = !0u32;
+    let mut best_score = f32::MAX;
+
+    for index in seeds {
+        let index = *index as usize;
+        let a = indices[index * 3 + 0] as usize;
+        let b = indices[index * 3 + 1] as usize;
+        let c = indices[index * 3 + 2] as usize;
+
+        let live = live_triangles[a] + live_triangles[b] + live_triangles[c];
+
+        let tri = &triangles[index];
+        let score = get_distance(tri.px - corner[0], tri.py - corner[1], tri.pz - corner[2], false);
+
+        if live < best_live || (live == best_live && score < best_score) {
+            best_seed = Some(index);
+            best_live = live;
+            best_score = score;
+        }
+    }
+
+    best_seed
 }
 
 /// Splits the mesh into a set of meshlets, similarly to [build_meshlets], but allows to specify minimum and maximum number of triangles per meshlet.
@@ -871,8 +987,34 @@ where
     let mut nodes = vec![KdNode::default(); face_count * 2];
     kd_tree_build(0, &mut nodes, &triangles, &mut kdindices, /* leaf_size= */ 8);
 
+    // find a specific corner of the mesh to use as a starting point for meshlet flow
+    let mut corner = [f32::MAX; 3];
+
+    for tri in &triangles {
+        corner[0] = if corner[0] > tri.px { tri.px } else { corner[0] };
+        corner[1] = if corner[1] > tri.py { tri.py } else { corner[1] };
+        corner[2] = if corner[2] > tri.pz { tri.pz } else { corner[2] };
+    }
+
     // index of the vertex in the meshlet, `UNUSED` if the vertex isn't used
     let mut used = vec![UNUSED; vertices.len()];
+
+    // initial seed triangle is the one closest to the corner
+    let mut initial_seed = None;
+    let mut initial_score = f32::MAX;
+
+    for (i, tri) in triangles.iter().enumerate() {
+        let score = get_distance(tri.px - corner[0], tri.py - corner[1], tri.pz - corner[2], false);
+
+        if initial_seed.is_none() || score < initial_score {
+            initial_seed = Some(i);
+            initial_score = score;
+        }
+    }
+
+    // seed triangles to continue meshlet flow
+    let mut seeds = [0u32; MESHLET_MAX_SEEDS];
+    let mut seed_count = 0;
 
     let mut meshlet = Meshlet::default();
     let mut meshlet_offset = 0;
@@ -882,48 +1024,27 @@ where
     loop {
         let meshlet_cone = get_meshlet_cone(&meshlet_cone_acc, meshlet.triangle_count);
 
-        let mut best_triangle = get_neighbor_triangle(
-            &meshlet,
-            Some(&meshlet_cone),
-            meshlet_vertices,
-            indices,
-            &adjacency,
-            &triangles,
-            &used,
-            meshlet_expected_radius,
-            cone_weight,
-        );
-        let best_extra = if let Some(best_triangle) = best_triangle {
-            indices[best_triangle * 3..best_triangle * 3 + 3]
-                .iter()
-                .map(|i| used[*i as usize])
-                .filter(|u| *u == 0xff)
-                .count() as isize
+        // for the first triangle, we don't have a meshlet cone yet, so we use the initial seed
+        // to continue the meshlet, we select an adjacent triangle based on connectivity and spatial scoring
+        let mut best_triangle = if meshlet_offset == 0 && meshlet.triangle_count == 0 {
+            initial_seed
         } else {
-            -1
-        };
-
-        // if the best triangle doesn't fit into current meshlet, the spatial scoring we've used is not very meaningful, so we re-select using topological scoring
-        if best_triangle.is_some()
-            && ((meshlet.vertex_count as isize + best_extra) as usize > max_vertices
-                || meshlet.triangle_count as usize >= max_triangles)
-        {
-            best_triangle = get_neighbor_triangle(
+            get_neighbor_triangle(
                 &meshlet,
-                None,
+                &meshlet_cone,
                 meshlet_vertices,
                 indices,
                 &adjacency,
                 &triangles,
                 &used,
                 meshlet_expected_radius,
-                0.0,
-            );
-        }
+                cone_weight,
+            )
+        };
 
         let mut split = false;
 
-        // when we run out of neighboring triangles we need to switch to spatial search; we currently just pick the closest triangle irrespective of connectivity
+        // when we run out of adjacent triangles we need to switch to spatial search; we currently just pick the closest triangle irrespective of connectivity
         if best_triangle.is_none() {
             let position = [meshlet_cone.px, meshlet_cone.py, meshlet_cone.pz];
             let mut index = !0u32;
@@ -949,7 +1070,36 @@ where
                 && distance > meshlet_expected_radius * split_factor;
         }
 
-        if let Some(best_triangle) = best_triangle {
+        if let Some(mut best_triangle) = best_triangle {
+            let best_extra = indices[best_triangle * 3..best_triangle * 3 + 3]
+                .iter()
+                .filter(|i| used[**i as usize] == UNUSED)
+                .count();
+
+            // if the best triangle doesn't fit into current meshlet, we re-select using seeds to maintain global flow
+            if split
+                || (meshlet.vertex_count as usize + best_extra > max_vertices
+                    || meshlet.triangle_count as usize >= max_triangles)
+            {
+                seed_count = prune_seed_triangles(&mut seeds, seed_count, &emitted_flags);
+                seed_count = seed_count.min(MESHLET_MAX_SEEDS - MESHLET_ADD_SEEDS);
+                seed_count += append_seed_triangles(
+                    &mut seeds[seed_count..],
+                    &meshlet,
+                    meshlet_vertices,
+                    indices,
+                    &adjacency,
+                    &triangles,
+                    &corner,
+                );
+
+                let best_seed =
+                    select_seed_triangle(&seeds[..seed_count], indices, &triangles, &adjacency.counts, &corner);
+
+                // we may not find a valid seed triangle if the mesh is disconnected as seeds are based on adjacency
+                best_triangle = best_seed.unwrap_or(best_triangle);
+            }
+
             let abc: [u32; 3] = indices[best_triangle * 3..best_triangle * 3 + 3].try_into().unwrap();
 
             // add meshlet to the output; when the current meshlet is full we reset the accumulated bounds
@@ -998,6 +1148,7 @@ where
             meshlet_cone_acc.ny += triangles[best_triangle].ny;
             meshlet_cone_acc.nz += triangles[best_triangle].nz;
 
+            assert!(!emitted_flags[best_triangle]);
             emitted_flags[best_triangle] = true;
         } else {
             break;

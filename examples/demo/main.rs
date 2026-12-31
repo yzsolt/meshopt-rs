@@ -1662,6 +1662,9 @@ fn process(mesh: &Mesh) {
 
 fn process_dev(mesh: &Mesh) {
     meshlets(
+        mesh, /* scan= */ false, /* uniform= */ false, /* flex= */ false,
+    );
+    meshlets(
         mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ false,
     );
     #[cfg(feature = "experimental")]
