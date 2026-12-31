@@ -276,11 +276,13 @@ const CAN_COLLAPSE: [[bool; KIND_COUNT]; KIND_COUNT] = [
 // if a vertex is manifold or seam, adjoining edges are guaranteed to have an opposite edge
 // note that for seam edges, the opposite edge isn't present in the attribute-based topology
 // but is present if you consider a position-only mesh variant
+// while many complex collapses have the opposite edge, since complex vertices collapse to the
+// same wedge, keeping opposite edges separate improves the quality by considering both targets
 const HAS_OPPOSITE: [[bool; KIND_COUNT]; KIND_COUNT] = [
-    [true, true, true, false, true],
+    [true, true, true, true, true],
     [true, false, true, false, false],
     [true, true, true, false, true],
-    [false, false, false, false, false],
+    [true, false, false, false, false],
     [true, false, true, false, false],
 ];
 
@@ -1363,20 +1365,18 @@ fn pick_edge_collapses(
 
             // two vertices are on a border or a seam, but there's no direct edge between them
             // this indicates that they belong to two different edge loops and we should not collapse this edge
-            // loop[] tracks half edges so we only need to check i0->i1
-            if k0 == k1 && (k0 == VertexKind::Border || k0 == VertexKind::Seam) && loop_[i0] != i1 as u32 {
+            // loop[] and loopback[] track half edges so we only need to check one of them
+            if (k0 == VertexKind::Border || k0 == VertexKind::Seam)
+                && k1 != VertexKind::Manifold
+                && loop_[i0] as usize != i1
+            {
                 continue;
             }
-
-            if k0 == VertexKind::Locked || k1 == VertexKind::Locked {
-                // the same check as above, but for border/seam -> locked collapses
-                // loop[] and loopback[] track half edges so we only need to check one of them
-                if (k0 == VertexKind::Border || k0 == VertexKind::Seam) && loop_[i0] as usize != i1 {
-                    continue;
-                }
-                if (k1 == VertexKind::Border || k1 == VertexKind::Seam) && loopback[i1] as usize != i0 {
-                    continue;
-                }
+            if (k1 == VertexKind::Border || k1 == VertexKind::Seam)
+                && k0 != VertexKind::Manifold
+                && loopback[i1] as usize != i0
+            {
+                continue;
             }
 
             // edge can be collapsed in either direction - we will pick the one with minimum error
@@ -1450,7 +1450,7 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                 0.0
             };
 
-            // note: seam edges need to aggregate attribute errors between primary and secondary edges, as attribute quadrics are separate
+            // seam edges need to aggregate attribute errors between primary and secondary edges, as attribute quadrics are separate
             if vertex_kind[i0 as usize] == VertexKind::Seam {
                 // for seam collapses we need to find the seam pair; this is a bit tricky since we need to rely on edge loops as target vertex may be locked (and thus have more than two wedges)
                 let s0 = wedge[i0 as usize];
@@ -1482,6 +1482,34 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                 } else {
                     0.0
                 };
+            } else {
+                // complex edges can have multiple wedges, so we need to aggregate errors for all wedges
+                // this is different from seams (where we aggregate pairwise) because all wedges collapse onto the same target
+                if vertex_kind[i0 as usize] == VertexKind::Complex {
+                    let mut v = wedge[i0 as usize];
+
+                    while v != i0 {
+                        ei += attribute_quadrics[v as usize].error_grad(
+                            &attribute_gradients[v as usize],
+                            &vertex_positions[i1 as usize],
+                            &vertex_attributes[i1 as usize],
+                        );
+                        v = wedge[v as usize];
+                    }
+                }
+
+                if vertex_kind[i1 as usize] == VertexKind::Complex && bidi {
+                    let mut v = wedge[i1 as usize];
+
+                    while v != i1 {
+                        ej += attribute_quadrics[v as usize].error_grad(
+                            &attribute_gradients[v as usize],
+                            &vertex_positions[i0 as usize],
+                            &vertex_attributes[i0 as usize],
+                        );
+                        v = wedge[v as usize];
+                    }
+                }
             }
         }
 
@@ -1861,7 +1889,7 @@ fn solve_quadrics<const ATTR_COUNT: usize>(
     }
 }
 
-fn remap_index_buffer(indices: &mut [u32], collapse_remap: &[u32]) -> usize {
+fn remap_index_buffer(indices: &mut [u32], collapse_remap: &[u32], remap: &[u32]) -> usize {
     let mut write = 0;
 
     for i in (0..indices.len()).step_by(3) {
@@ -1874,7 +1902,14 @@ fn remap_index_buffer(indices: &mut [u32], collapse_remap: &[u32]) -> usize {
         assert_eq!(collapse_remap[v1 as usize], v1);
         assert_eq!(collapse_remap[v2 as usize], v2);
 
-        if v0 != v1 && v0 != v2 && v1 != v2 {
+        // collapse zero area triangles even if they are not topologically degenerate
+        // this is required to cleanup manifold->seam collapses when a vertex is collapsed onto a seam pair
+        // as well as complex collapses and some other cases where cross wedge collapses are performed
+        let r0 = remap[v0 as usize];
+        let r1 = remap[v1 as usize];
+        let r2 = remap[v2 as usize];
+
+        if r0 != r1 && r0 != r2 && r1 != r2 {
             indices[write + 0] = v0;
             indices[write + 1] = v1;
             indices[write + 2] = v2;
@@ -1906,34 +1941,6 @@ fn remap_edge_loops(loop_: &mut [u32], collapse_remap: &[u32]) {
             };
         }
     }
-}
-
-fn filter_index_buffer(indices: &mut [u32], remap: &[u32]) -> usize {
-    let mut write = 0;
-
-    for i in (0..indices.len()).step_by(3) {
-        let v0 = indices[i + 0];
-        let v1 = indices[i + 1];
-        let v2 = indices[i + 2];
-
-        let r0 = remap[v0 as usize];
-        let r1 = remap[v1 as usize];
-        let r2 = remap[v2 as usize];
-
-        if r0 != r1 && r0 != r2 && r1 != r2 {
-            indices[write + 0] = v0;
-            indices[write + 1] = v1;
-            indices[write + 2] = v2;
-            write += 3;
-        }
-    }
-
-    #[cfg(feature = "trace")]
-    if indices.len() != write {
-        println!("removed {} degenerate triangles", (indices.len() - write) / 3);
-    }
-
-    write
 }
 
 fn follow(parents: &mut [u32], mut index: u32) -> u32 {
@@ -2831,10 +2838,13 @@ where
             vertex_error
         };
 
+        // note: we update loops following edge collapses, but after this we might still have stale loop data
+        // this can happen when a triangle with a loop edge gets collapsed along a non-loop edge
+        // that works since a loop that points to a vertex that is no longer connected is not affecting collapse logic
         remap_edge_loops(&mut loop_, &collapse_remap);
         remap_edge_loops(&mut loopback, &collapse_remap);
 
-        result_count = remap_index_buffer(&mut result[0..result_count], &collapse_remap);
+        result_count = remap_index_buffer(&mut result[0..result_count], &collapse_remap, &remap);
 
         if options.contains(SimplificationOptions::SimplifyPrune)
             && result_count > target_index_count
@@ -2850,10 +2860,6 @@ where
             );
         }
     }
-
-    // when a vertex is collapsed onto a seam pair, if it was connected to both vertices, that will create a zero area triangle
-    // which is not topologically degenerate; filter out triangles like this as a post-process (this breaks loop metadata so it must be done last)
-    result_count = filter_index_buffer(&mut result[0..result_count], &remap);
 
     // at this point, component_nexterror might be stale: component it references may have been removed through a series of edge collapses
     let mut component_nextstale = true;
@@ -4281,7 +4287,7 @@ mod test {
 
         assert_eq!(
             simplify(&mut dest, &ib, &vb, 0, 1.0, SimplificationOptions::empty(), None),
-            0
+            6
         );
     }
 
