@@ -749,10 +749,10 @@ where
 }
 
 #[cfg(feature = "experimental")]
-fn bvh_pack_leaf(boundary: &mut [u8], order: &[u32], used: &mut [i16], indices: &[u32], max_vertices: usize) -> bool {
+fn bvh_count_vertices(order: &[u32], used: &mut [i16], indices: &[u32], mut out: Option<&mut [u32]>) -> usize {
     // count number of unique vertices
     let mut used_vertices = 0;
-    for index in order {
+    for (i, index) in order.iter().enumerate() {
         let index = *index as usize;
         let a = indices[index * 3 + 0] as usize;
         let b = indices[index * 3 + 1] as usize;
@@ -762,6 +762,10 @@ fn bvh_pack_leaf(boundary: &mut [u8], order: &[u32], used: &mut [i16], indices: 
         used[a] = 1;
         used[b] = 1;
         used[c] = 1;
+
+        if let Some(out) = &mut out {
+            out[i] = used_vertices as u32;
+        }
     }
 
     // reset used[] for future invocations
@@ -776,17 +780,16 @@ fn bvh_pack_leaf(boundary: &mut [u8], order: &[u32], used: &mut [i16], indices: 
         used[c] = UNUSED;
     }
 
-    if used_vertices > max_vertices {
-        return false;
-    }
+    used_vertices
+}
 
+#[cfg(feature = "experimental")]
+fn bvh_pack_leaf(boundary: &mut [u8]) {
     // mark meshlet boundary for future reassembly
-    assert!(!order.is_empty());
+    assert!(!boundary.is_empty());
 
     boundary[0] = 1;
-    boundary[1..order.len()].fill(0);
-
-    true
+    boundary[1..].fill(0);
 }
 
 #[cfg(feature = "experimental")]
@@ -808,7 +811,8 @@ fn bvh_pack_tail(
             count - i
         };
 
-        if bvh_pack_leaf(&mut boundary[i..], &order[i..i + chunk], used, indices, max_vertices) {
+        if bvh_count_vertices(&order[i..i + chunk], used, indices, None) <= max_vertices {
+            bvh_pack_leaf(&mut boundary[i..i + chunk]);
             i += chunk;
             continue;
         }
@@ -816,13 +820,7 @@ fn bvh_pack_tail(
         // chunk is vertex bound, split it into smaller meshlets
         assert!(chunk > max_vertices / 3);
 
-        bvh_pack_leaf(
-            &mut boundary[i..],
-            &order[i..i + max_vertices / 3],
-            used,
-            indices,
-            max_vertices,
-        );
+        bvh_pack_leaf(&mut boundary[i..i + max_vertices / 3]);
         i += max_vertices / 3;
     }
 }
@@ -840,35 +838,38 @@ fn bvh_divisible(count: usize, min: usize, max: usize) -> bool {
 }
 
 #[cfg(feature = "experimental")]
-#[allow(clippy::too_many_arguments)]
-fn bvh_pivot(
-    boxes: &[BvhBox],
-    order: &[u32],
-    costs: &mut [f32],
-    step: usize,
-    min: usize,
-    max: usize,
-    fill: f32,
-    out_cost: &mut f32,
-) -> usize {
+fn bvh_compute_area(areas: &mut [f32], boxes: &[BvhBox], order: &[u32]) {
     let count = order.len();
 
     let mut accuml = boxes[order[0] as usize].clone();
     let mut accumr = boxes[order[count - 1] as usize].clone();
 
-    // accumulate SAH cost in forward and backward directions
     for i in 0..count {
         box_merge(&mut accuml, &boxes[order[i] as usize]);
         box_merge(&mut accumr, &boxes[order[count - 1 - i] as usize]);
 
-        costs[i] = box_surface(&accuml);
-        costs[i + count] = box_surface(&accumr);
+        areas[i] = box_surface(&accuml);
+        areas[i + count] = box_surface(&accumr);
     }
+}
 
+#[cfg(feature = "experimental")]
+#[allow(clippy::too_many_arguments)]
+fn bvh_pivot(
+    areas: &[f32],
+    vertices: Option<&[u32]>,
+    count: usize,
+    step: usize,
+    min: usize,
+    max: usize,
+    fill: f32,
+    maxfill: usize,
+    out_cost: &mut f32,
+) -> usize {
     let aligned = count >= min * 2 && bvh_divisible(count, min, max);
     let end = if aligned { count - min } else { count - 1 };
 
-    let rmaxf = 1.0 / max as i32 as f32;
+    let rmaxfill = 1.0 / maxfill as i32 as f32;
 
     // find best split that minimizes SAH
     let mut bestsplit = 0;
@@ -885,19 +886,24 @@ fn bvh_pivot(
             continue;
         }
 
-        // costs[x] = inclusive surface area of boxes[0..x]
-        // costs[count-1-x] = inclusive surface area of boxes[x..count-1]
-        let larea = costs[i];
-        let rarea = costs[(count - 1 - (i + 1)) + count];
+        // areas[x] = inclusive surface area of boxes[0..x]
+        // areas[count-1-x] = inclusive surface area of boxes[x..count-1]
+        let larea = areas[i];
+        let rarea = areas[(count - 1 - (i + 1)) + count];
         let mut cost = larea * lsplit as i32 as f32 + rarea * rsplit as i32 as f32;
 
         if cost > bestcost {
             continue;
         }
 
-        // fill cost; use floating point math to avoid expensive integer modulo
-        let lrest = ((lsplit + max - 1) as i32 as f32 * rmaxf) as i32 * max as i32 - lsplit as i32;
-        let rrest = ((rsplit + max - 1) as i32 as f32 * rmaxf) as i32 * max as i32 - rsplit as i32;
+        // use vertex fill when splitting vertex limited clusters; note that we use the same (left->right) vertex count
+        // using bidirectional vertex counts is a little more expensive to compute and produces slightly worse results in practice
+        let lfill = vertices.map_or(lsplit, |vertices| vertices[i] as usize);
+        let rfill = vertices.map_or(rsplit, |vertices| vertices[i] as usize);
+
+        // fill cost; use floating point math to round up to maxfill to avoid expensive integer modulo
+        let lrest = ((lfill + maxfill - 1) as i32 as f32 * rmaxfill) as i32 * maxfill as i32 - lfill as i32;
+        let rrest = ((rfill + maxfill - 1) as i32 as f32 * rmaxfill) as i32 * maxfill as i32 - rfill as i32;
 
         cost += fill * (lrest as f32 * larea + rrest as f32 * rarea);
 
@@ -930,9 +936,9 @@ fn bvh_partition(target: &mut [u32], order: &[u32], sides: &[u8], split: usize) 
 /// Scratch memory used by `bvh_split`; the contents aren't preserved between the calls
 #[cfg(feature = "experimental")]
 struct BvhScratch {
-    /// 2 floats per triangle for SAH costs
-    costs: Vec<f32>,
-    /// 1 uint per triangle for partitioning
+    /// 2 floats per triangle for pivoting
+    areas: Vec<f32>,
+    /// 1 uint per triangle for pivoting and partitioning
     temp: Vec<u32>,
     /// 1 byte per triangle for partitioning
     sides: Vec<u8>,
@@ -959,8 +965,8 @@ fn bvh_split(
         return bvh_pack_tail(boundary, axes[0], used, indices, max_vertices, max_triangles);
     }
 
-    if count <= max_triangles && bvh_pack_leaf(boundary, axes[0], used, indices, max_vertices) {
-        return;
+    if count <= max_triangles && bvh_count_vertices(axes[0], used, indices, None) <= max_vertices {
+        return bvh_pack_leaf(boundary);
     }
 
     // we can use step=1 unconditionally but to reduce the cost for min=max case we use step=max
@@ -976,9 +982,11 @@ fn bvh_split(
     } else {
         min_triangles
     };
-
-    // only use fill weight if we are optimizing for triangle count
-    let fill = if count <= max_triangles { 0.0 } else { fill_weight };
+    let maxfill = if count <= max_triangles {
+        max_vertices
+    } else {
+        max_triangles
+    };
 
     // find best split that minimizes SAH
     let mut bestk = None;
@@ -986,15 +994,26 @@ fn bvh_split(
     let mut bestcost = f32::MAX;
 
     for k in 0..3 {
+        bvh_compute_area(&mut scratch.areas, boxes, axes[k]);
+
+        let vertices = if count <= max_triangles {
+            // for vertex bound clusters, count number of unique vertices for each split
+            bvh_count_vertices(axes[k], used, indices, Some(&mut scratch.temp));
+            Some(&scratch.temp[..count])
+        } else {
+            None
+        };
+
         let mut axiscost = f32::MAX;
         let axissplit = bvh_pivot(
-            boxes,
-            axes[k],
-            &mut scratch.costs,
+            &scratch.areas,
+            vertices,
+            count,
             step,
             mint,
             max_triangles,
-            fill,
+            fill_weight,
+            maxfill,
             &mut axiscost,
         );
 
@@ -1748,7 +1767,7 @@ where
     let mut boundary = vec![0u8; face_count];
 
     let mut scratch = BvhScratch {
-        costs: vec![0.0; face_count * 2],
+        areas: vec![0.0; face_count * 2],
         temp,
         sides: vec![0; face_count],
     };

@@ -298,8 +298,8 @@ where
 }
 
 pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
-    if env::var("CLRT").is_ok_and(|v| v.parse::<i32>().unwrap_or(0) != 0) {
-        return clrt(vertices, indices);
+    if let Ok(fill_weight) = env::var("CLRT") {
+        return clrt(vertices, indices, fill_weight.parse().unwrap_or(0.0));
     }
 
     let mut depth = 0;
@@ -739,7 +739,7 @@ fn expand_box(box_: &mut BoundingBox, p: [f32; 3]) {
     }
 }
 
-fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
+fn clrt(vertices: &[impl Vertex], indices: &[u32], fill_weight: f32) {
     let mut triangles = vec![BoundingBox::default(); indices.len() / 3];
 
     for (box_, abc) in triangles.iter_mut().zip(indices.chunks_exact(3)) {
@@ -771,7 +771,6 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
     const MIN_TRIANGLES: usize = 16;
     const MAX_TRIANGLES: usize = 64;
     const SPLIT_FACTOR: f32 = 2.0;
-    const FILL_WEIGHT: f32 = 0.5;
 
     let max_meshlets = build_meshlets_bound(indices.len(), MAX_VERTICES, MIN_TRIANGLES);
 
@@ -789,7 +788,7 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
             MAX_VERTICES,
             MIN_TRIANGLES,
             MAX_TRIANGLES,
-            FILL_WEIGHT,
+            fill_weight,
         )
     } else {
         build_meshlets_flex(
