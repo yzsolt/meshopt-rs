@@ -49,13 +49,13 @@ fn decode_filter_quat_scalar<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
 
     for q in data {
         // recover scale from the high byte of the component
-        let sf = q[3] | 3;
+        let sf = q[3] as i16 as i32 | 3;
         let ss = scale / sf as f32;
 
         // convert x/y/z to [-1..1] (scaled...)
-        let x = q[0] as f32 * ss;
-        let y = q[1] as f32 * ss;
-        let z = q[2] as f32 * ss;
+        let x = q[0] as i16 as f32 * ss;
+        let y = q[1] as i16 as f32 * ss;
+        let z = q[2] as i16 as f32 * ss;
 
         // reconstruct w as a square root; we clamp to 0.0 to avoid NaN due to precision errors
         let ww = 1.0 - x * x - y * y - z * z;
@@ -622,6 +622,23 @@ mod test {
             let dw = dec[3] as f32 / 32767.0;
 
             let dp = dat[0] * dx + dat[1] * dy + dat[2] * dz + dat[3] * dw;
+
+            assert!((dp.abs() - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn test_encode_filter_quat_negative() {
+        const DATA: [[f32; 4]; 2] = [[0.5, -0.5, 0.5, -0.5], [-0.1, 0.7, -0.1, -0.7]];
+
+        let mut encoded = [[0u16; 4]; 2];
+        encode_filter_quat(encoded.iter_mut(), 16, DATA.iter());
+
+        let mut decoded = encoded;
+        decode_filter_quat(decoded.iter_mut());
+
+        for (dat, dec) in DATA.iter().zip(decoded) {
+            let dp: f32 = dat.iter().zip(dec).map(|(a, b)| a * (b as i16 as f32 / 32767.0)).sum();
 
             assert!((dp.abs() - 1.0).abs() < 1e-4);
         }
