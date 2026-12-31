@@ -4,10 +4,10 @@ use crate::quantize::quantize_snorm;
 use crate::util::zero_inverse;
 use crate::vertex::{TriangleAdjacency, Vertex, build_triangle_adjacency};
 
-const UNUSED: u8 = 0xff;
+const UNUSED: i16 = -1;
 
-/// This must be <= 255 since index 0xff is used internally to indice a vertex that doesn't belong to a meshlet
-const MESHLET_MAX_VERTICES: usize = 255;
+/// This must be <= 256 since meshlet indices are stored as bytes
+const MESHLET_MAX_VERTICES: usize = 256;
 
 /// A reasonable limit is around 2 * `MESHLET_MAX_VERTICES` or less
 const MESHLET_MAX_TRIANGLES: usize = 512;
@@ -357,7 +357,7 @@ fn finish_meshlet(meshlet: &Meshlet, meshlet_triangles: &mut [u8]) {
 fn append_meshlet(
     meshlet: &mut Meshlet,
     abc: [u32; 3],
-    used: &mut [u8],
+    used: &mut [i16],
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
     meshlet_triangles: &mut [u8],
@@ -398,25 +398,29 @@ fn append_meshlet(
 
     // note: `used` has to be re-read for each vertex, as degenerate triangles can refer to the same vertex multiple times
     if used[a as usize] == UNUSED {
-        used[a as usize] = meshlet.vertex_count as u8;
+        used[a as usize] = meshlet.vertex_count as i16;
         meshlet_vertices[(meshlet.vertex_offset + meshlet.vertex_count) as usize] = a;
         meshlet.vertex_count += 1;
     }
 
     if used[b as usize] == UNUSED {
-        used[b as usize] = meshlet.vertex_count as u8;
+        used[b as usize] = meshlet.vertex_count as i16;
         meshlet_vertices[(meshlet.vertex_offset + meshlet.vertex_count) as usize] = b;
         meshlet.vertex_count += 1;
     }
 
     if used[c as usize] == UNUSED {
-        used[c as usize] = meshlet.vertex_count as u8;
+        used[c as usize] = meshlet.vertex_count as i16;
         meshlet_vertices[(meshlet.vertex_offset + meshlet.vertex_count) as usize] = c;
         meshlet.vertex_count += 1;
     }
 
     let offset = (meshlet.triangle_offset + meshlet.triangle_count * 3) as usize;
-    meshlet_triangles[offset..offset + 3].copy_from_slice(&[used[a as usize], used[b as usize], used[c as usize]]);
+    meshlet_triangles[offset..offset + 3].copy_from_slice(&[
+        used[a as usize] as u8,
+        used[b as usize] as u8,
+        used[c as usize] as u8,
+    ]);
     meshlet.triangle_count += 1;
 
     result
@@ -659,7 +663,7 @@ pub fn build_meshlets_bound(index_count: usize, max_vertices: usize, max_triangl
 /// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound]
 /// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
-/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 255 - not 256!, `max_triangles` <= 512)
+/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512)
 pub fn build_meshlets_scan(
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
@@ -716,7 +720,7 @@ fn get_neighbor_triangle(
     indices: &[u32],
     adjacency: &TriangleAdjacency,
     triangles: &[Cone],
-    used: &[u8],
+    used: &[i16],
     meshlet_expected_radius: f32,
     cone_weight: f32,
 ) -> Option<usize> {
@@ -921,7 +925,7 @@ fn select_seed_triangle(
 /// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound] using `min_triangles` (not max!)
 /// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
-/// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 255 - not 256!, `max_triangles` <= 512; `min_triangles` <= `max_triangles`; both `min_triangles` and `max_triangles` must be divisible by 4)
+/// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`; both `min_triangles` and `max_triangles` must be divisible by 4)
 /// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency; additionally, it can be set to a negative value to prioritize axis aligned clusters (for raytracing) instead
 /// * `split_factor`: should be set to a non-negative value; when greater than 0, clusters that have large bounds may be split unless they are under the `min_triangles` threshold
 #[cfg(feature = "experimental")]
@@ -1204,7 +1208,7 @@ where
 /// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound]
 /// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
-/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 255 - not 256!, `max_triangles` <= 512; `max_triangles` must be divisible by 4)
+/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `max_triangles` must be divisible by 4)
 /// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency
 #[allow(clippy::too_many_arguments)]
 pub fn build_meshlets<V>(
@@ -1550,12 +1554,12 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
         let r = &mut remap[indices[i] as usize];
 
         if *r == UNUSED {
-            *r = vertex_offset as u8;
+            *r = vertex_offset as i16;
             order[vertex_offset] = vertices[indices[i] as usize];
             vertex_offset += 1;
         }
 
-        indices[i] = *r;
+        indices[i] = *r as u8;
     }
 
     assert!(vertex_offset <= vertex_count);
@@ -1780,6 +1784,45 @@ mod test {
                 assert_eq!(m.triangle_count as usize, 8 / count);
                 assert_eq!(m.vertex_count as usize, 8 / count);
             }
+        }
+    }
+
+    #[test]
+    fn test_meshlets_max() {
+        // 16x16 grid of vertices, 15x15 grid of triangles
+        let vb: Vec<_> = (0..16 * 16).map(|i| [(i % 16) as f32, (i / 16) as f32, 0.0]).collect();
+        let mut ib = Vec::new();
+
+        for y in 0..15 {
+            for x in 0..15 {
+                ib.extend_from_slice(&[
+                    (y + 0) * 16 + (x + 0),
+                    (y + 0) * 16 + (x + 1),
+                    (y + 1) * 16 + (x + 0),
+                    (y + 1) * 16 + (x + 0),
+                    (y + 0) * 16 + (x + 1),
+                    (y + 1) * 16 + (x + 1),
+                ]);
+            }
+        }
+
+        let mut ml = [Meshlet::default()];
+        let mut mv = [0u32; 16 * 16];
+        let mut mt = [0u8; 15 * 15 * 2 * 3 + 3];
+
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ib, &vb, 256, 512, 0.0);
+        assert_eq!(mc, 1);
+        assert_eq!(ml[0].triangle_count, 450);
+        assert_eq!(ml[0].vertex_count, 256);
+
+        optimize_meshlet(ml[0].vertices_mut(&mut mv), ml[0].triangles_mut(&mut mt));
+
+        // check sequential ordering of remapped indices
+        let mut vmax = -1;
+
+        for i in &mt[0..450 * 3] {
+            assert!(*i as i32 <= vmax + 1);
+            vmax = vmax.max(*i as i32);
         }
     }
 
