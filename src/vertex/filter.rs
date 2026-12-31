@@ -214,7 +214,11 @@ pub fn encode_filter_quat<'a>(
 fn optlog2(v: f32) -> i32 {
     let u = v.to_bits();
     // +1 accounts for implicit 1. in mantissa; denormalized numbers will end up clamped to min_exp by calling code
-    if u == 0 { 0 } else { ((u >> 23) & 0xff) as i32 - 127 + 1 }
+    if v == 0.0 {
+        0
+    } else {
+        ((u >> 23) & 0xff) as i32 - 127 + 1
+    }
 }
 
 // optimized variant of ldexp
@@ -553,21 +557,18 @@ mod test {
 
     #[test]
     fn test_encode_filter_exp_zero() {
-        const DATA: [[f32; 1]; 1] = [[0.0]];
-        const EXPECTED: [[u32; 1]; 1] = [[0xf2000000]];
+        const DATA: [[f32; 4]; 1] = [[0.0, -0.0, 1.1754944e-38, -1.1754944e-38]];
+        const EXPECTED: [[u32; 4]; 1] = [[0xf2000000, 0xf2000000, 0x8e000000, 0x8e000000]];
 
-        let mut encoded = [[0u32; 1]; 1];
-        encode_filter_exp::<1>(encoded.iter_mut(), 15, DATA.iter(), EncodeExpMode::Separate);
+        let mut encoded = [[0u32; 4]; 1];
+        encode_filter_exp::<4>(encoded.iter_mut(), 15, DATA.iter(), EncodeExpMode::Separate);
 
         assert_eq!(encoded, EXPECTED);
 
         let mut decoded = encoded;
         decode_filter_exp(decoded.iter_mut().flatten());
 
-        assert_eq!(
-            decoded.iter().flatten().map(|d| f32::from_bits(*d)).collect::<Vec<_>>(),
-            DATA.iter().flatten().copied().collect::<Vec<_>>(),
-        );
+        assert!(decoded.iter().flatten().all(|d| f32::from_bits(*d) == 0.0));
     }
 
     #[test]
