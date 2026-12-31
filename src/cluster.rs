@@ -824,7 +824,27 @@ fn bvh_pack_tail(
 }
 
 #[cfg(feature = "experimental")]
-fn bvh_pivot(boxes: &[BvhBox], order: &[u32], costs: &mut [f32], step: usize, out_cost: &mut f32) -> usize {
+fn bvh_divisible(count: usize, min: usize, max: usize) -> bool {
+    // count is representable as a sum of values in [min..max] if if it in range of [k*min..k*min+k*(max-min)]
+    // equivalent to ceil(count / max) <= floor(count / min), but the form below allows using idiv
+    // we avoid expensive integer divisions in the common case where min is <= max/2
+    if min * 2 <= max {
+        count >= min
+    } else {
+        count % min <= (count / min) * (max - min)
+    }
+}
+
+#[cfg(feature = "experimental")]
+fn bvh_pivot(
+    boxes: &[BvhBox],
+    order: &[u32],
+    costs: &mut [f32],
+    step: usize,
+    min: usize,
+    max: usize,
+    out_cost: &mut f32,
+) -> usize {
     let count = order.len();
 
     let mut accuml = boxes[order[0] as usize].clone();
@@ -839,16 +859,30 @@ fn bvh_pivot(boxes: &[BvhBox], order: &[u32], costs: &mut [f32], step: usize, ou
         costs[i + count] = box_surface(&accumr);
     }
 
+    let aligned = count > max && bvh_divisible(count, min, max);
+    let end = if aligned { count - min } else { count - 1 };
+
     // find best split that minimizes SAH
     let mut bestsplit = 0;
     let mut bestcost = f32::MAX;
 
-    for i in (step - 1..count - 1).step_by(step) {
-        // costs[x] = inclusive cost of boxes[0..x]
-        let costl = costs[i] * (i + 1) as f32;
-        // costs[count-1-x] = inclusive cost of boxes[x..count-1]
-        let costr = costs[(count - 1 - (i + 1)) + count] * (count - (i + 1)) as f32;
-        let cost = costl + costr;
+    for i in (min - 1..end).step_by(step) {
+        let lsplit = i + 1;
+        let rsplit = count - (i + 1);
+
+        if !bvh_divisible(lsplit, min, max) {
+            continue;
+        }
+        if aligned && !bvh_divisible(rsplit, min, max) {
+            continue;
+        }
+
+        // costs[x] = inclusive surface area of boxes[0..x]
+        // costs[count-1-x] = inclusive surface area of boxes[x..count-1]
+        let larea = costs[i];
+        let rarea = costs[(count - 1 - (i + 1)) + count];
+
+        let cost = larea * lsplit as f32 + rarea * rsplit as f32;
 
         if cost < bestcost {
             bestcost = cost;
@@ -911,8 +945,15 @@ fn bvh_split(
         return;
     }
 
+    // we can use step=1 unconditionally but to reduce the cost for min=max case we use step=max
+    let step = if min_triangles == max_triangles && count > max_triangles {
+        max_triangles
+    } else {
+        1
+    };
+
     // if we could not pack the meshlet, we must be vertex bound
-    let step = if count <= max_triangles && max_vertices / 3 < min_triangles {
+    let mint = if count <= max_triangles && max_vertices / 3 < min_triangles {
         max_vertices / 3
     } else {
         min_triangles
@@ -925,7 +966,15 @@ fn bvh_split(
 
     for k in 0..3 {
         let mut axiscost = f32::MAX;
-        let axissplit = bvh_pivot(boxes, axes[k], &mut scratch.costs, step, &mut axiscost);
+        let axissplit = bvh_pivot(
+            boxes,
+            axes[k],
+            &mut scratch.costs,
+            step,
+            mint,
+            max_triangles,
+            &mut axiscost,
+        );
 
         if axissplit != 0 && axiscost < bestcost {
             bestk = Some(k);
@@ -934,7 +983,10 @@ fn bvh_split(
         }
     }
 
-    let bestk = bestk.unwrap();
+    // this may happen if SAH costs along the admissible splits are NaN
+    let Some(bestk) = bestk else {
+        return bvh_pack_tail(boundary, axes[0], used, indices, max_vertices, max_triangles);
+    };
 
     // mark sides of split for partitioning
     for index in &axes[bestk][..bestsplit] {
@@ -2291,6 +2343,84 @@ mod test {
                 assert_eq!(m.vertex_count as usize, 8 / count);
             }
         }
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_meshlets_split() {
+        // two tetrahedrons far apart
+        #[rustfmt::skip]
+        let vb = vb_from_slice(&[
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+            10.0, 0.0, 0.0, 11.0, 0.0, 0.0, 10.0, 1.0, 0.0, 10.0, 0.0, 1.0,
+        ]);
+
+        #[rustfmt::skip]
+        let ib = [
+            0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2,
+            4, 5, 6, 4, 6, 7, 4, 7, 5, 5, 7, 6,
+        ];
+
+        // up to 2 meshlets with min_triangles=4
+        assert_eq!(build_meshlets_bound(2 * 4 * 3, 16, 4), 2);
+
+        let mut ml = [Meshlet::default(), Meshlet::default()];
+        let mut mv = [0u32; 2 * 16];
+        let mut mt = [0u8; 2 * 8 * 3]; // 2 meshlets with up to 8 triangles
+
+        // with strict limits, we should get one meshlet (maxt=8) or two (maxt=4)
+        assert_eq!(build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 8, 8), 1);
+        assert_eq!(ml[0].triangle_count, 8);
+        assert_eq!(ml[0].vertex_count, 8);
+
+        assert_eq!(build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 4), 2);
+        assert_eq!(ml[0].triangle_count, 4);
+        assert_eq!(ml[0].vertex_count, 4);
+        assert_eq!(ml[1].triangle_count, 4);
+        assert_eq!(ml[1].vertex_count, 4);
+
+        // with maxv=4 we should get two meshlets since we can't accomodate both
+        assert_eq!(build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 4, 4, 8), 2);
+        assert_eq!(ml[0].triangle_count, 4);
+        assert_eq!(ml[0].vertex_count, 4);
+        assert_eq!(ml[1].triangle_count, 4);
+        assert_eq!(ml[1].vertex_count, 4);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_meshlets_split_deep() {
+        const N: usize = 400;
+        const MAX_VERTICES: usize = 4;
+        const MAX_TRIANGLES: usize = 4;
+
+        let mut vb = vec![[0f32; 3]; N + 1];
+        let mut ib = [0u32; N * 3];
+
+        for i in 0..N {
+            vb[i + 1] = [1.2f32.powf(i as f32); 3];
+
+            ib[i * 3 + 0] = 0;
+            ib[i * 3 + 1] = i as u32 + 1;
+            ib[i * 3 + 2] = i as u32 + 1;
+        }
+
+        let max_meshlets = build_meshlets_bound(N * 3, MAX_VERTICES, MAX_TRIANGLES);
+        let mut ml = vec![Meshlet::default(); max_meshlets];
+        let mut mv = vec![0u32; max_meshlets * MAX_VERTICES];
+        let mut mt = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
+
+        let result = build_meshlets_split(
+            &mut ml,
+            &mut mv,
+            &mut mt,
+            &ib,
+            &vb,
+            MAX_VERTICES,
+            MAX_TRIANGLES,
+            MAX_TRIANGLES,
+        );
+        assert_eq!(result, N);
     }
 
     #[test]
