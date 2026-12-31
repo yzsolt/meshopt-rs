@@ -772,7 +772,7 @@ fn simplify_mesh_complete(mesh: &Mesh) {
         pack_mesh_oct(&mut pv, &vertices);
 
         let mut vbuf = vec![0; encode_vertex_buffer_bound(vertices.len(), std::mem::size_of::<PackedVertexOct>())];
-        let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::V1).unwrap();
+        let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::default()).unwrap();
         vbuf.resize(vb_size, 0);
 
         let mut ibuf = vec![0; encode_index_buffer_bound(indices.len(), vertices.len())];
@@ -1284,7 +1284,7 @@ fn spatial_sort_mesh(mesh: &Mesh) {
     remap_vertex_buffer(&mut pv, &pv_copy, &remap);
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(mesh.vertices.len(), std::mem::size_of::<PackedVertexOct>())];
-    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::V1).unwrap();
+    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::default()).unwrap();
     vbuf.resize(vb_size, 0);
 
     let csize = compress_data(&vbuf);
@@ -1315,7 +1315,7 @@ fn spatial_sort_mesh_triangles(mesh: &Mesh) {
     pack_mesh_oct(&mut pv, &copy.vertices);
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(mesh.vertices.len(), std::mem::size_of::<PackedVertexOct>())];
-    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::V1).unwrap();
+    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::default()).unwrap();
     vbuf.resize(vb_size, 0);
 
     let mut ibuf = vec![0; encode_index_buffer_bound(mesh.indices.len(), mesh.vertices.len())];
@@ -1533,7 +1533,7 @@ fn spatial_cluster_mesh_points(mesh: &Mesh, cluster_size: usize) {
     let pvo: Vec<_> = index.iter().map(|i| pv[*i as usize]).collect();
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(mesh.vertices.len(), std::mem::size_of::<PackedVertexOct>())];
-    let vb_size = encode_vertex_buffer(&mut vbuf, &pvo, VertexEncodingVersion::V1).unwrap();
+    let vb_size = encode_vertex_buffer(&mut vbuf, &pvo, VertexEncodingVersion::default()).unwrap();
     vbuf.resize(vb_size, 0);
 
     let csize = compress_data(&vbuf);
@@ -1651,8 +1651,8 @@ fn process(mesh: &Mesh) {
     encode_index_sequence1(&strip, copystrip.vertices.len(), 'D');
 
     pack_vertex(&copy);
-    encode_vertex(&copy, VertexEncodingVersion::V1, ' ', 2);
-    encode_vertex_oct(&copy, VertexEncodingVersion::V1, 'O', 2);
+    encode_vertex(&copy, VertexEncodingVersion::default(), ' ', 2);
+    encode_vertex_oct(&copy, VertexEncodingVersion::default(), 'O', 2);
 
     simplify_mesh(mesh, 0.2, SimplificationOptions::empty());
     simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);

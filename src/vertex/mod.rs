@@ -15,9 +15,9 @@ pub enum DecodeError {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VertexEncodingVersion {
     /// Decodable by all versions
-    #[default]
     V0,
     /// Decodable by 0.23+
+    #[default]
     V1,
 }
 
