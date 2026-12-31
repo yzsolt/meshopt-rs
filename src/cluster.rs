@@ -528,7 +528,7 @@ fn box_merge(box_: &mut BvhBox, other: &BvhBox) -> f32 {
     let sx = box_.max[0] - box_.min[0];
     let sy = box_.max[1] - box_.min[1];
     let sz = box_.max[2] - box_.min[2];
-    sx * sy + sx * sz + sy * sz
+    sx * sy + sy * sz + sz * sx
 }
 
 #[inline(always)]
@@ -680,7 +680,7 @@ fn bvh_pack_tail(
 }
 
 fn bvh_divisible(count: usize, min: usize, max: usize) -> bool {
-    // count is representable as a sum of values in [min..max] if if it in range of [k*min..k*min+k*(max-min)]
+    // count is representable as a sum of values in [min..max] if it is in range of [k*min..k*min+k*(max-min)]
     // equivalent to ceil(count / max) <= floor(count / min), but the form below allows using idiv (see nv_cluster_builder)
     // we avoid expensive integer divisions in the common case where min is <= max/2
     if min * 2 <= max {
@@ -1544,6 +1544,8 @@ where
 
     assert!((3..=256).contains(&max_vertices));
     assert!(min_triangles >= 1 && min_triangles <= max_triangles && max_triangles <= 512);
+
+    assert!(fill_weight >= 0.0);
 
     if indices.is_empty() {
         return 0;
