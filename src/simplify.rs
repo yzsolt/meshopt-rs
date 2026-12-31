@@ -331,8 +331,8 @@ fn classify_vertices(
     options: SimplificationOptions,
 ) {
     // incoming & outgoing open edges: `INVALID_INDEX` if no open edges, i if there are more than 1
-    // note that this is the same data as required in loop[] arrays; loop[] data is only valid for border/seam
-    // but here it's okay to fill the data out for other types of vertices as well
+    // note that this is the same data as required in loop[] arrays; loop[] data is only used for border/seam by default
+    // in permissive mode we also use it to guide complex-complex collapses, so we fill it for all vertices
     let openinc = loopback;
     let openout = loop_;
 
@@ -1377,6 +1377,23 @@ fn get_neighborhood_radius(adjacency: &EdgeAdjacency, vertex_positions: &[Vector
     result.sqrt()
 }
 
+fn get_complex_target(v: u32, target: u32, remap: &[u32], loop_: &[u32], loopback: &[u32]) -> u32 {
+    let r = remap[target as usize];
+
+    let next = loop_[v as usize];
+    let prev = loopback[v as usize];
+
+    // use loop metadata to guide complex collapses towards the correct wedge
+    // this works for edges on attribute discontinuities because loop/loopback track the single half-edge without a pair, similar to seams
+    if next != INVALID_INDEX && remap[next as usize] == r {
+        next
+    } else if prev != INVALID_INDEX && remap[prev as usize] == r {
+        prev
+    } else {
+        target
+    }
+}
+
 fn bound_edge_collapses(adjacency: &EdgeAdjacency, index_count: usize, vertex_kind: &[VertexKind]) -> usize {
     let mut dual_count = 0;
 
@@ -1559,16 +1576,17 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                     0.0
                 };
             } else {
-                // complex edges can have multiple wedges, so we need to aggregate errors for all wedges
-                // this is different from seams (where we aggregate pairwise) because all wedges collapse onto the same target
+                // complex edges can have multiple wedges, so we need to aggregate errors for all wedges based on the selected target
                 if vertex_kind[i0 as usize] == VertexKind::Complex {
                     let mut v = wedge[i0 as usize];
 
                     while v != i0 {
+                        let t = get_complex_target(v, i1, remap, loop_, loopback);
+
                         ei += attribute_quadrics[v as usize].error_grad(
                             &attribute_gradients[v as usize],
-                            &vertex_positions[i1 as usize],
-                            &vertex_attributes[i1 as usize],
+                            &vertex_positions[t as usize],
+                            &vertex_attributes[t as usize],
                         );
                         v = wedge[v as usize];
                     }
@@ -1578,10 +1596,12 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                     let mut v = wedge[i1 as usize];
 
                     while v != i1 {
+                        let t = get_complex_target(v, i0, remap, loop_, loopback);
+
                         ej += attribute_quadrics[v as usize].error_grad(
                             &attribute_gradients[v as usize],
-                            &vertex_positions[i0 as usize],
-                            &vertex_attributes[i0 as usize],
+                            &vertex_positions[t as usize],
+                            &vertex_attributes[t as usize],
                         );
                         v = wedge[v as usize];
                     }
@@ -1722,7 +1742,9 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
                 let mut v = i0;
 
                 loop {
-                    collapse_remap[v] = i1 as u32;
+                    let t = get_complex_target(v as u32, i1 as u32, remap, loop_, loopback);
+
+                    collapse_remap[v] = t;
                     v = wedge[v] as usize;
 
                     if v == i0 {
