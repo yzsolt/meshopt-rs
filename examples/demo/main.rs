@@ -1508,6 +1508,9 @@ where
         path.clone(),
         &tobj::LoadOptions {
             triangulate: true,
+            // faces with two vertices can't be triangulated
+            ignore_points: true,
+            ignore_lines: true,
             ..Default::default()
         },
     )?;
