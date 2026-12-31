@@ -1146,7 +1146,9 @@ fn fill_vertex_quadrics(
     options: SimplificationOptions,
 ) {
     // by default, we use a very small weight to improve triangulation and numerical stability without affecting the shape or error
-    let factor = if options.contains(SimplificationOptions::SimplifyRegularize) {
+    let factor = if options.contains(SimplificationOptions::SimplifyRegularizeLight) {
+        1e-2
+    } else if options.contains(SimplificationOptions::SimplifyRegularize) {
         1e-1
     } else {
         1e-7
@@ -2556,6 +2558,9 @@ bitflags! {
 
         /// Experimental: Allow collapses across attribute discontinuities, except for vertices that are tagged with [`SimplificationVertexFlags::SimplifyVertexProtect`] in `vertex_lock`.
         const SimplifyPermissive = 1 << 5;
+
+        /// Experimental: Produce more regular triangle sizes and shapes during simplification, at a small cost to geometric and attribute quality.
+        const SimplifyRegularizeLight = 1 << 6;
     }
 }
 
