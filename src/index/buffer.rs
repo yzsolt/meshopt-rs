@@ -169,6 +169,7 @@ pub fn encode_index_buffer(mut buffer: &mut [u8], indices: &[u32], version: Inde
         );
 
         if fer >= 0 && (fer >> 2) < 15 {
+            // note: get_edge_fifo implicitly rotates triangles by matching a/b to existing edge
             let order = TRIANGLE_INDEX_ORDER[(fer & 3) as usize];
 
             let a = indices[i + order[0]];
@@ -240,6 +241,7 @@ pub fn encode_index_buffer(mut buffer: &mut [u8], indices: &[u32], version: Inde
             let fc = get_vertex_fifo(&vertexfifo, c, vertexfifooffset);
 
             // after rotation, a is almost always equal to next, so we don't waste bits on FIFO encoding for a
+            // note: decoder implicitly assumes that if feb=fec=0, then fea=0 (reset code); this is enforced by rotation
             let fea = if a == next {
                 next += 1;
                 0

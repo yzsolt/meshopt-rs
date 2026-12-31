@@ -438,14 +438,14 @@ fn compress_data<T>(data: &[T]) -> usize {
     cursor_dst
 }
 
-fn encode_index(mesh: &Mesh, desc: char) {
+fn encode_index(indices: &[u32], vertex_count: usize, desc: char) {
     // allocate result outside of the timing loop to exclude memset() from decode timing
-    let mut result = vec![0; mesh.indices.len()];
+    let mut result = vec![0; indices.len()];
 
     let start = Instant::now();
 
-    let mut buffer = vec![0; encode_index_buffer_bound(mesh.indices.len(), mesh.vertices.len())];
-    let size = encode_index_buffer(&mut buffer, &mesh.indices, IndexEncodingVersion::default()).unwrap();
+    let mut buffer = vec![0; encode_index_buffer_bound(indices.len(), vertex_count)];
+    let size = encode_index_buffer(&mut buffer, indices, IndexEncodingVersion::default()).unwrap();
     buffer.resize(size, 0);
 
     let encode = start.elapsed();
@@ -458,7 +458,7 @@ fn encode_index(mesh: &Mesh, desc: char) {
 
     let csize = compress_data(&buffer);
 
-    for (i, triangle) in mesh.indices.chunks_exact(3).enumerate() {
+    for (i, triangle) in indices.chunks_exact(3).enumerate() {
         let mut r = [0; 3];
         r.copy_from_slice(&result[i * 3..i * 3 + 3]);
 
@@ -474,13 +474,17 @@ fn encode_index(mesh: &Mesh, desc: char) {
     println!(
         "IdxCodec{}: {:.1} bits/triangle (post-deflate {:.1} bits/triangle); encode {:.2} msec ({:.3} GB/s), decode {:.2} msec ({:.2} GB/s)",
         desc,
-        (buffer.len() * 8) as f64 / (mesh.indices.len() / 3) as f64,
-        (csize * 8) as f64 / (mesh.indices.len() / 3) as f64,
+        (buffer.len() * 8) as f64 / (indices.len() / 3) as f64,
+        (csize * 8) as f64 / (indices.len() / 3) as f64,
         encode.as_micros() as f64 / 1000.0,
         ((result.len() * 4) as f64 / (1 << 30) as f64) / encode.as_secs_f64(),
         decode.as_micros() as f64 / 1000.0,
         ((result.len() * 4) as f64 / (1 << 30) as f64) / decode.as_secs_f64(),
     );
+}
+
+fn encode_index_mesh(mesh: &Mesh, desc: char) {
+    encode_index(&mesh.indices, mesh.vertices.len(), desc);
 }
 
 fn encode_index_sequence1(data: &[u32], vertex_count: usize, desc: char) {
@@ -1721,8 +1725,8 @@ fn process(mesh: &Mesh) {
     #[cfg(feature = "experimental")]
     provoking(&copy);
 
-    encode_index(&copy, ' ');
-    encode_index(&copystrip, 'S');
+    encode_index_mesh(&copy, ' ');
+    encode_index_mesh(&copystrip, 'S');
 
     let mut strip = vec![0; stripify_bound(copystrip.indices.len())];
     let size = stripify(&mut strip, &copystrip.indices, copystrip.vertices.len(), 0);
