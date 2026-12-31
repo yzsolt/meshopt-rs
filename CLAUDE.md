@@ -24,13 +24,21 @@ cargo clippy --features "experimental" --examples --tests
 cargo test --all-features --target wasm32-wasip1
 
 cargo run --release --all-features --example demo -- mesh.obj      # full pipeline with statistics
-cargo run --release --all-features --example demo -- -d mesh.obj   # `process_dev`: scratch entry point for the feature being worked on
+cargo run --release --all-features --example demo -- -d mesh.obj   # `process_dev`: upstream changes it to exercise the feature being worked on
 cargo run --release --all-features --example demo -- -n mesh.obj   # Nanite-style cluster LOD (examples/demo/nanite.rs)
 cargo run --release --features experimental --bin codec_bench      # codec throughput, -v for verbose
+tools/compare_demo.sh ../meshoptimizer <commit>                     # demo output vs. the C++ demo, see below
 cargo bench                                                        # criterion, see input note below
 ```
 
 No meshes are checked in. The demo takes OBJ paths as arguments; `cargo bench` panics until `input_name` in `with_input()` (`benches/with_input.rs`), empty by default, is set to an OBJ path.
+
+## Validating a port
+
+After porting an upstream commit, compare the demo output with the C++ one built from the same commit: `tools/compare_demo.sh <meshoptimizer repo> <commit> [mesh.obj...]`. It runs all three demo modes (default mesh: upstream's `demo/pirate.obj`), masks timings and post-deflate sizes, and diffs the rest: counts, sizes, ACMR, deviations etc. should match exactly.
+
+- Port upstream's demo changes too, including `processDev`, otherwise the new feature isn't covered or the outputs can't match.
+- Codec sizes matching doesn't prove that the encoded bytes match. For codec changes also compare the encoded bytes with the C++ encoder's, including incompressible data.
 
 ## Cargo features
 
