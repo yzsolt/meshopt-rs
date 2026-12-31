@@ -534,54 +534,56 @@ fn optimize_meshlet_inner(meshlet_vertices: &mut [u32], meshlet_triangles: &mut 
         }
     }
 
-    // rotate triangles to maximize compressibility
-    cache[..vertex_count].fill(0);
+    // rotate triangles to maximize compressibility; only done at level >= 1 for compatibility
+    if level >= 1 {
+        cache[..vertex_count].fill(0);
 
-    for i in 0..triangle_count {
-        let mut a = indices[i * 3 + 0];
-        let mut b = indices[i * 3 + 1];
-        let mut c = indices[i * 3 + 2];
+        for i in 0..triangle_count {
+            let mut a = indices[i * 3 + 0];
+            let mut b = indices[i * 3 + 1];
+            let mut c = indices[i * 3 + 2];
 
-        let used = [a, b, c].map(|v| cache[v as usize] != 0);
+            let used = [a, b, c].map(|v| cache[v as usize] != 0);
 
-        // if only the middle vertex has been used, rotate triangle to ensure new vertices are always sequential
-        if used == [false, true, false] {
-            // abc -> bca
-            (a, b, c) = (b, c, a);
-        } else if used == [false, false, false] {
-            // out of three edges, the edge ab can not be reused by subsequent triangles in some encodings
-            // if subsequent triangles don't share edges ca or bc, we can rotate the triangle to fix this
-            let mut needab = false;
-            let mut needbc = false;
-            let mut needca = false;
-
-            for j in (i + 1)..triangle_count.min(i + 4) {
-                let oa = indices[j * 3 + 0];
-                let ob = indices[j * 3 + 1];
-                let oc = indices[j * 3 + 2];
-
-                // note: edge comparisons are reversed as reused edges are flipped
-                needab |= (oa == b && ob == a) || (ob == b && oc == a) || (oc == b && oa == a);
-                needbc |= (oa == c && ob == b) || (ob == c && oc == b) || (oc == c && oa == b);
-                needca |= (oa == a && ob == c) || (ob == a && oc == c) || (oc == a && oa == c);
-            }
-
-            if needab && !needbc {
+            // if only the middle vertex has been used, rotate triangle to ensure new vertices are always sequential
+            if used == [false, true, false] {
                 // abc -> bca
                 (a, b, c) = (b, c, a);
-            } else if needab && !needca {
-                // abc -> cab
-                (a, b, c) = (c, a, b);
+            } else if used == [false, false, false] {
+                // out of three edges, the edge ab can not be reused by subsequent triangles in some encodings
+                // if subsequent triangles don't share edges ca or bc, we can rotate the triangle to fix this
+                let mut needab = false;
+                let mut needbc = false;
+                let mut needca = false;
+
+                for j in (i + 1)..triangle_count.min(i + 4) {
+                    let oa = indices[j * 3 + 0];
+                    let ob = indices[j * 3 + 1];
+                    let oc = indices[j * 3 + 2];
+
+                    // note: edge comparisons are reversed as reused edges are flipped
+                    needab |= (oa == b && ob == a) || (ob == b && oc == a) || (oc == b && oa == a);
+                    needbc |= (oa == c && ob == b) || (ob == c && oc == b) || (oc == c && oa == b);
+                    needca |= (oa == a && ob == c) || (ob == a && oc == c) || (oc == a && oa == c);
+                }
+
+                if needab && !needbc {
+                    // abc -> bca
+                    (a, b, c) = (b, c, a);
+                } else if needab && !needca {
+                    // abc -> cab
+                    (a, b, c) = (c, a, b);
+                }
             }
+
+            indices[i * 3 + 0] = a;
+            indices[i * 3 + 1] = b;
+            indices[i * 3 + 2] = c;
+
+            cache[a as usize] = 1;
+            cache[b as usize] = 1;
+            cache[c as usize] = 1;
         }
-
-        indices[i * 3 + 0] = a;
-        indices[i * 3 + 1] = b;
-        indices[i * 3 + 2] = c;
-
-        cache[a as usize] = 1;
-        cache[b as usize] = 1;
-        cache[c as usize] = 1;
     }
 
     // reorder meshlet vertices for access locality assuming index buffer is scanned sequentially
@@ -617,6 +619,8 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
 }
 
 /// Experimental: Reorders meshlet vertices and triangles to maximize locality, with higher levels resulting in smaller compressed size at the cost of optimization time.
+///
+/// At level 0 the result is equivalent to [optimize_meshlet]; levels >= 1 may rotate triangle corners to improve compression (which can change provoking vertex and affect opacity micromap data).
 ///
 /// # Arguments
 ///

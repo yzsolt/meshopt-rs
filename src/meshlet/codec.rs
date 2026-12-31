@@ -336,7 +336,7 @@ pub fn encode_meshlet_bound(max_vertices: usize, max_triangles: usize) -> usize 
 ///
 /// Returns encoded data size on success, `None` on error; the only error condition is if buffer doesn't have enough space.
 /// This function encodes a single meshlet; when encoding multiple meshlets, additional headers may be necessary to store vertex/triangle count and encoded size.
-/// For maximum efficiency the meshlet being encoded should be optimized using [optimize_meshlet](crate::cluster::optimize_meshlet); additionally, vertex reference data should be optimized for locality (fetch).
+/// For maximum efficiency the meshlet being encoded should be optimized using [optimize_meshlet_level](crate::meshlet::utils::optimize_meshlet_level) with level 1+ (3 recommended); additionally, vertex reference data should be optimized for locality (fetch).
 ///
 /// # Arguments
 ///
