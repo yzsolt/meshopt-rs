@@ -1659,6 +1659,7 @@ fn process(mesh: &Mesh) {
     simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
 
     simplify_attr(mesh, 0.2, SimplificationOptions::empty());
+    simplify_attr(mesh, 0.1, SimplificationOptions::SimplifyPermissive);
     #[cfg(feature = "experimental")]
     simplify_update(mesh, 0.2, SimplificationOptions::empty());
     #[cfg(feature = "experimental")]
@@ -1680,7 +1681,11 @@ fn process(mesh: &Mesh) {
 
 fn process_dev(#[allow(unused)] mesh: &Mesh) {
     #[cfg(feature = "experimental")]
-    simplify_update(mesh, 0.1, SimplificationOptions::SimplifyPrune);
+    simplify_update(
+        mesh,
+        0.1,
+        SimplificationOptions::SimplifyPrune | SimplificationOptions::SimplifyPermissive,
+    );
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {

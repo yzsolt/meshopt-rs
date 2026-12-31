@@ -304,7 +304,7 @@ fn classify_vertices(
     adjacency: &EdgeAdjacency,
     remap: &[u32],
     wedge: &[u32],
-    vertex_lock: Option<&[bool]>,
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
     sparse_remap: Option<&[u32]>,
     options: SimplificationOptions,
 ) {
@@ -435,14 +435,38 @@ fn classify_vertices(
         }
     }
 
+    if options.contains(SimplificationOptions::SimplifyPermissive) {
+        for i in 0..vertex_count {
+            if result[i] == VertexKind::Seam || result[i] == VertexKind::Locked {
+                let mut protect = false;
+
+                // vertex_lock may protect any wedge, not just the primary vertex, so we switch to complex only if no wedges are protected
+                let mut v = i;
+
+                loop {
+                    let rv = sparse_remap.map_or(v, |sparse_remap| sparse_remap[v] as usize);
+                    protect |= vertex_lock
+                        .is_some_and(|lock| lock[rv].contains(SimplificationVertexFlags::SimplifyVertexProtect));
+                    v = wedge[v] as usize;
+
+                    if v == i {
+                        break;
+                    }
+                }
+
+                if !protect {
+                    result[i] = VertexKind::Complex;
+                }
+            }
+        }
+    }
+
     if let Some(vertex_lock) = vertex_lock {
         // vertex_lock may lock any wedge, not just the primary vertex, so we need to lock the primary vertex and relock any wedges
         for i in 0..vertex_count {
-            if vertex_lock[if let Some(sparse_remap) = sparse_remap {
-                sparse_remap[i] as usize
-            } else {
-                i
-            }] {
+            let ri = sparse_remap.map_or(i, |sparse_remap| sparse_remap[i] as usize);
+
+            if vertex_lock[ri].contains(SimplificationVertexFlags::SimplifyVertexLock) {
                 result[remap[i] as usize] = VertexKind::Locked;
             }
         }
@@ -2140,7 +2164,7 @@ impl std::hash::Hash for VertexId {
 fn compute_vertex_ids(
     vertex_ids: &mut [VertexId],
     vertex_positions: &[Vector3],
-    vertex_lock: Option<&[bool]>,
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
     grid_size: i32,
 ) {
     assert!((1..=1024).contains(&grid_size));
@@ -2151,11 +2175,13 @@ fn compute_vertex_ids(
         let yi = (pos.y * cell_scale + 0.5) as i32;
         let zi = (pos.z * cell_scale + 0.5) as i32;
 
-        *id = VertexId(if vertex_lock.is_some_and(|lock| lock[i]) {
-            (1 << 30) | i as u32
-        } else {
-            ((xi << 20) | (yi << 10) | zi) as u32
-        });
+        *id = VertexId(
+            if vertex_lock.is_some_and(|lock| lock[i].contains(SimplificationVertexFlags::SimplifyVertexLock)) {
+                (1 << 30) | i as u32
+            } else {
+                ((xi << 20) | (yi << 10) | zi) as u32
+            },
+        );
     }
 }
 
@@ -2411,6 +2437,21 @@ bitflags! {
 
         /// Experimental: Produce more regular triangle sizes and shapes during simplification, at some cost to geometric quality.
         const SimplifyRegularize = 1 << 4;
+
+        /// Experimental: Allow collapses across attribute discontinuities, except for vertices that are tagged with [`SimplificationVertexFlags::SimplifyVertexProtect`] in `vertex_lock`.
+        const SimplifyPermissive = 1 << 5;
+    }
+}
+
+bitflags! {
+    /// Simplification vertex flags/locks, for use in `vertex_lock` slices in simplification functions
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct SimplificationVertexFlags: u8 {
+        /// Do not move this vertex.
+        const SimplifyVertexLock = 1 << 0;
+
+        /// Experimental: Protect attribute discontinuity at this vertex; must be used together with [`SimplificationOptions::SimplifyPermissive`] option.
+        const SimplifyVertexProtect = 1 << 1;
     }
 }
 
@@ -2471,7 +2512,7 @@ where
 /// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements (**not** `target_index_count`)!
 /// * `ATTR_COUNT`: must be <= 32
 /// * `attribute_weights`: the weights determine relative priority of attributes between each other and wrt position
-/// * `vertex_lock`: when `Some`, it defines for each vertex if they can't be moved (`true`) or free to be simplified (`false`)
+/// * `vertex_lock`: when `Some`, it should have a value for each vertex; [`SimplificationVertexFlags::SimplifyVertexLock`] denotes vertices that can't be moved
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
 /// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
 #[allow(clippy::too_many_arguments)]
@@ -2480,7 +2521,7 @@ pub fn simplify_with_attributes<V, const ATTR_COUNT: usize>(
     indices: &[u32],
     vertices: &[V],
     attribute_weights: &[f32; ATTR_COUNT],
-    vertex_lock: Option<&[bool]>,
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
     target_index_count: usize,
     target_error: f32,
     options: SimplificationOptions,
@@ -2520,7 +2561,7 @@ where
 ///
 /// * `ATTR_COUNT`: must be <= 32
 /// * `attribute_weights`: the weights determine relative priority of attributes between each other and wrt position
-/// * `vertex_lock`: when `Some`, it defines for each vertex if they can't be moved (`true`) or free to be simplified (`false`)
+/// * `vertex_lock`: when `Some`, it should have a value for each vertex; [`SimplificationVertexFlags::SimplifyVertexLock`] denotes vertices that can't be moved
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
 /// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
 #[cfg(feature = "experimental")]
@@ -2529,7 +2570,7 @@ pub fn simplify_with_update<V, const ATTR_COUNT: usize>(
     indices: &mut [u32],
     vertices: &mut [V],
     attribute_weights: &[f32; ATTR_COUNT],
-    vertex_lock: Option<&[bool]>,
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
     target_index_count: usize,
     target_error: f32,
     options: SimplificationOptions,
@@ -2565,7 +2606,7 @@ fn simplify_edge<V, const ATTR_COUNT: usize>(
     indices: &[u32],
     vertices: &[V],
     attribute_weights: &[f32; ATTR_COUNT],
-    vertex_lock: Option<&[bool]>,
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
     target_index_count: usize,
     target_error: f32,
     options: SimplificationOptions,
@@ -2963,7 +3004,7 @@ where
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements (**not** `target_index_count`)!
-/// * `vertex_lock`: when `Some`, it should have a value for each vertex; vertices that can't be moved should set `true` consistently for all indices with the same position
+/// * `vertex_lock`: when `Some`, it should have a value for each vertex; vertices that can't be moved should set [`SimplificationVertexFlags::SimplifyVertexLock`] consistently for all indices with the same position
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
 /// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
 #[cfg(feature = "experimental")]
@@ -2971,7 +3012,7 @@ pub fn simplify_sloppy<V>(
     destination: &mut [u32],
     indices: &[u32],
     vertices: &[V],
-    vertex_lock: Option<&[bool]>,
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
     target_index_count: usize,
     target_error: f32,
     result_error: Option<&mut f32>,
@@ -3003,7 +3044,7 @@ where
     const INTERPOLATION_PASSES: i32 = 5;
 
     // invariant: # of triangles in min_grid <= target_count
-    let mut min_grid = (1.0 / target_error.max(1e-3)) as i32;
+    let mut min_grid = (1.0 / target_error.clamp(1e-3, 1.0)) as i32;
     let mut max_grid: i32 = 1025;
     let mut min_triangles = 0;
     let mut max_triangles = indices.len() / 3;
@@ -3397,6 +3438,13 @@ mod test {
             .collect()
     }
 
+    fn vl_from_slice(slice: &[bool]) -> Vec<SimplificationVertexFlags> {
+        slice
+            .iter()
+            .map(|locked| SimplificationVertexFlags::from_bits_truncate(*locked as u8))
+            .collect()
+    }
+
     #[derive(Default, Clone, Copy)]
     struct TestVertexWith1Attribute(([f32; 3], f32));
 
@@ -3556,7 +3604,7 @@ mod test {
         ]);
 
         // lock spine
-        let locks = [true, false, true, false, false, true];
+        let locks = vl_from_slice(&[true, false, true, false, false, true]);
 
         #[rustfmt::skip]
         let expected = [
@@ -3886,7 +3934,7 @@ mod test {
                 &ib,
                 &vb,
                 &[],
-                Some(&lock),
+                Some(&vl_from_slice(&lock)),
                 3,
                 1e-3,
                 SimplificationOptions::empty(),
@@ -3984,7 +4032,7 @@ mod test {
                 &ib,
                 &vb,
                 &[],
-                Some(&lock0),
+                Some(&vl_from_slice(&lock0)),
                 0,
                 1.0,
                 SimplificationOptions::empty(),
@@ -4000,7 +4048,7 @@ mod test {
                 &ib,
                 &vb,
                 &[],
-                Some(&lock1),
+                Some(&vl_from_slice(&lock1)),
                 0,
                 1.0,
                 SimplificationOptions::empty(),
@@ -4017,7 +4065,7 @@ mod test {
                 &ib,
                 &vb,
                 &[],
-                Some(&lock2),
+                Some(&vl_from_slice(&lock2)),
                 0,
                 1.0,
                 SimplificationOptions::empty(),
@@ -4031,7 +4079,7 @@ mod test {
                 &ib,
                 &vb,
                 &[],
-                Some(&lock3),
+                Some(&vl_from_slice(&lock3)),
                 0,
                 1.0,
                 SimplificationOptions::empty(),
@@ -4113,7 +4161,7 @@ mod test {
                 &ib,
                 &vb,
                 &aw,
-                Some(&lock),
+                Some(&vl_from_slice(&lock)),
                 6,
                 1e-1,
                 SimplificationOptions::SimplifySparse,
