@@ -58,7 +58,7 @@ pub fn quantize_half(v: f32) -> u16 {
 
 /// Quantizes a float into a floating point value with a limited number of significant mantissa bits, preserving the IEEE-754 fp32 binary representation
 ///
-/// Generates +-inf for overflow, preserves NaN, flushes denormals to zero, rounds to nearest.
+/// Preserves infinities/NaN, flushes denormals to zero, rounds to nearest.
 ///
 /// Assumes `n` is in a valid mantissa precision range, which is 1..23
 pub fn quantize_float(v: f32, n: i32) -> f32 {

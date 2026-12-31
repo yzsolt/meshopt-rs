@@ -63,7 +63,7 @@ pub struct Meshlet {
     pub vertex_offset: u32,
     pub triangle_offset: u32,
 
-    /* number of vertices and triangles used in the meshlet; data is stored in consecutive range defined by offset and count */
+    /* number of vertices and triangles used in the meshlet; data is stored in consecutive range [offset..offset+count) for vertices and [offset..offset+count*3) for triangles */
     pub vertex_count: u32,
     pub triangle_count: u32,
 }

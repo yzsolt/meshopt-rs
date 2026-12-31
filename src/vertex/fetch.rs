@@ -97,7 +97,7 @@ pub fn optimize_vertex_fetch_remap(destination: &mut [u32], indices: &[u32]) -> 
 /// Reorders vertices and changes indices to reduce the amount of GPU memory fetches during vertex processing.
 ///
 /// Returns the number of unique vertices, which is the same as input vertex count unless some vertices are unused.
-/// This functions works for a single vertex stream; for multiple vertex streams, use [optimize_vertex_fetch_remap] + [remap_vertex_buffer](crate::index::generator::remap_vertex_buffer) for each stream.
+/// This function works for a single vertex stream; for multiple vertex streams, use [optimize_vertex_fetch_remap] + [remap_vertex_buffer](crate::index::generator::remap_vertex_buffer) for each stream.
 ///
 /// # Arguments
 ///

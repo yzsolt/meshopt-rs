@@ -137,14 +137,14 @@ macro_rules! decode_filter_color_scalar_impl {
     };
 }
 
-/// Decodes octahedral encoding of a unit vector with K-bit signed X/Y as an input; Z will store 1.0.
+/// Decodes octahedral encoding of a unit vector with K-bit signed X/Y as an input; Z must store 1.0.
 ///
 /// Each component is stored as an 8-bit normalized integer. W is preserved as is.
 pub fn decode_filter_oct_8<'a>(data: impl Iterator<Item = &'a mut [u8; 4]>) {
     decode_filter_oct_scalar_impl!(u8, i8, data);
 }
 
-/// Decodes octahedral encoding of a unit vector with K-bit signed X/Y as an input; Z will store 1.0.
+/// Decodes octahedral encoding of a unit vector with K-bit signed X/Y as an input; Z must store 1.0.
 ///
 /// Each component is stored as a 16-bit normalized integer. W is preserved as is.
 pub fn decode_filter_oct_16<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
@@ -222,7 +222,7 @@ macro_rules! encode_filter_oct_scalar_impl {
 
 /// Encodes unit vectors with K-bit (2 <= K <= 16) signed X/Y as an output.
 ///
-/// Each component is stored as an 8-bit normalized integer. W is preserved as is.
+/// Each component is stored as an 8-bit normalized integer. Z will store 1.0, W is preserved as is.
 pub fn encode_filter_oct_8<'a>(
     destination: impl Iterator<Item = &'a mut [u8; 4]>,
     bits: u32,
@@ -233,7 +233,7 @@ pub fn encode_filter_oct_8<'a>(
 
 /// Encodes unit vectors with K-bit (2 <= K <= 16) signed X/Y as an output.
 ///
-/// Each component is stored as a 16-bit normalized integer. W is preserved as is.
+/// Each component is stored as a 16-bit normalized integer. Z will store 1.0, W is preserved as is.
 pub fn encode_filter_oct_16<'a>(
     destination: impl Iterator<Item = &'a mut [u16; 4]>,
     bits: u32,
