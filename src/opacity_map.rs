@@ -20,6 +20,8 @@ struct Texture<'a> {
     pitch: usize,
     width: u32,
     height: u32,
+    widthf: f32,  // width * 256.0
+    heightf: f32, // height * 256.0
 }
 
 fn sample_texture(texture: &Texture, u: f32, v: f32) -> f32 {
@@ -27,19 +29,19 @@ fn sample_texture(texture: &Texture, u: f32, v: f32) -> f32 {
     let u = if (u - 0.5).abs() > 0.5 { u - u.floor() } else { u };
     let v = if (v - 0.5).abs() > 0.5 { v - v.floor() } else { v };
 
-    // convert from [0, 1] to pixel grid and shift so that texel centers are on an integer grid
-    let u = u * texture.width as f32 - 0.5;
-    let v = v * texture.height as f32 - 0.5;
+    // convert from [0, 1] to 16.8 fixed point coordinates (rounded to nearest subpixel) with texel centers on integer grid
+    let uf = (u * texture.widthf - 127.5) as i32;
+    let vf = (v * texture.heightf - 127.5) as i32;
 
-    // clamp u/v along the left/top edge to avoid extrapolation since we don't interpolate across the edge
-    let u = if u < 0.0 { 0.0 } else { u };
-    let v = if v < 0.0 { 0.0 } else { v };
+    // clamp to avoid extrapolation past left/top edge since we don't wrap across the edge
+    let uf = uf.max(0);
+    let vf = vf.max(0);
 
-    // note: u/v is now in [0, size-0.5]; float->int->float is usually less expensive than floor
-    let x = u as i32;
-    let y = v as i32;
-    let rx = u - x as f32;
-    let ry = v - y as f32;
+    // x/y are texel coordinates, rx/ry are subpixel offsets
+    let x = uf >> 8;
+    let y = vf >> 8;
+    let rx = uf & 255;
+    let ry = vf & 255;
 
     // safeguard: this should not happen but if it ever does, ensure the accesses are inbounds
     if x as u32 >= texture.width || y as u32 >= texture.height {
@@ -64,10 +66,12 @@ fn sample_texture(texture: &Texture, u: f32, v: f32) -> f32 {
     let a01 = texture.data[offset + offsety] as i32;
     let a11 = texture.data[offset + offsetx + offsety] as i32;
 
-    // bilinear interpolation; we do it partially in integer space, deferring full conversion to [0, 1] until the end
-    let ax0 = a00 as f32 + (a10 - a00) as f32 * rx;
-    let ax1 = a01 as f32 + (a11 - a01) as f32 * rx;
-    (ax0 + (ax1 - ax0) * ry) * (1.0 / 255.0)
+    // bilinear interpolation in integer space: result is 8.16 fixed point
+    let ax0 = a00 * 256 + (a10 - a00) * rx;
+    let ax1 = a01 * 256 + (a11 - a01) * rx;
+    let axy = ax0 * 256 + (ax1 - ax0) * ry;
+
+    axy as f32 * (1.0 / (255.0 * 65536.0))
 }
 
 fn hash_update4(mut h: u32, key: impl Iterator<Item = u32>) -> u32 {
@@ -481,6 +485,8 @@ pub fn opacity_map_rasterize(
         pitch: texture_pitch,
         width: texture_width,
         height: texture_height,
+        widthf: texture_width as f32 * 256.0,
+        heightf: texture_height as f32 * 256.0,
     };
 
     // determine number of edge samples for conservative state estimation
