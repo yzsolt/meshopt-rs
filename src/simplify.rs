@@ -295,6 +295,30 @@ fn has_edge(adjacency: &EdgeAdjacency, a: u32, b: u32) -> bool {
     edges.iter().any(|d| d.next == b)
 }
 
+fn has_edge_remap(adjacency: &EdgeAdjacency, a: u32, b: u32, remap: &[u32], wedge: &[u32]) -> bool {
+    let mut v = a as usize;
+
+    loop {
+        let start = adjacency.offsets[v] as usize;
+        let end = adjacency.offsets[v + 1] as usize;
+
+        if adjacency.data[start..end]
+            .iter()
+            .any(|edge| remap[edge.next as usize] == remap[b as usize])
+        {
+            return true;
+        }
+
+        v = wedge[v] as usize;
+
+        if v == a as usize {
+            break;
+        }
+    }
+
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_vertices(
     result: &mut [VertexKind],
@@ -438,6 +462,12 @@ fn classify_vertices(
     if options.contains(SimplificationOptions::SimplifyPermissive) {
         for i in 0..vertex_count {
             if result[i] == VertexKind::Seam || result[i] == VertexKind::Locked {
+                if remap[i] as usize != i {
+                    // only process primary vertices; wedges will be updated to match the primary vertex
+                    result[i] = result[remap[i] as usize];
+                    continue;
+                }
+
                 let mut protect = false;
 
                 // vertex_lock may protect any wedge, not just the primary vertex, so we switch to complex only if no wedges are protected
@@ -447,6 +477,22 @@ fn classify_vertices(
                     let rv = sparse_remap.map_or(v, |sparse_remap| sparse_remap[v] as usize);
                     protect |= vertex_lock
                         .is_some_and(|lock| lock[rv].contains(SimplificationVertexFlags::SimplifyVertexProtect));
+                    v = wedge[v] as usize;
+
+                    if v == i {
+                        break;
+                    }
+                }
+
+                // protect if any adjoining edge doesn't have an opposite edge (indicating vertex is on the border)
+                loop {
+                    let start = adjacency.offsets[v] as usize;
+                    let end = adjacency.offsets[v + 1] as usize;
+
+                    for edge in &adjacency.data[start..end] {
+                        protect |= !has_edge_remap(adjacency, edge.next, v as u32, remap, wedge);
+                    }
+
                     v = wedge[v] as usize;
 
                     if v == i {
