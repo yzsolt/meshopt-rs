@@ -132,33 +132,156 @@ fn quantize_subpixel(v: f32, size: u32) -> i32 {
     (v * (size * 4) as f32 + if v >= 0.0 { 0.5 } else { -0.5 }) as i32
 }
 
-fn rasterize_opacity2(result: &mut [u8], index: usize, a0: f32, a1: f32, a2: f32, ac: f32) {
-    // basic coverage estimator from center and corner values; trained to minimize error
-    let coverage = (a0 + a1 + a2) * 0.12 + ac * 0.64;
+fn rasterize_edge(u0: f32, v0: f32, u1: f32, v1: f32, edgeres: i32, texture: &Texture) -> i32 {
+    let edgestep = 1.0 / (edgeres + 1) as f32;
 
-    result[index / 8] |= ((coverage >= 0.5) as u8) << (index % 8);
+    let ud = (u1 - u0) * edgestep;
+    let vd = (v1 - v0) * edgestep;
+    let mut u = u0;
+    let mut v = v0;
+
+    let mut mask = 0;
+    let mut count = 0;
+
+    for i in 0..edgeres {
+        u += ud;
+        v += vd;
+
+        let a = sample_texture(texture, u, v);
+        mask |= ((a >= 0.5) as i32) << i;
+        count += (a >= 0.5) as i32;
+    }
+
+    mask | (count << 16)
 }
 
-fn rasterize_opacity4(result: &mut [u8], index: usize, a0: f32, a1: f32, a2: f32, ac: f32) {
-    let transp = a0 < 0.25 && a1 < 0.25 && a2 < 0.25 && ac < 0.25;
-    let opaque = a0 > 0.75 && a1 > 0.75 && a2 > 0.75 && ac > 0.75;
-    let coverage = (a0 + a1 + a2) * 0.12 + ac * 0.64;
+fn rasterize_opacity0<const STATES: u32>(
+    result: &mut [u8],
+    index: usize,
+    [a0, a1, a2, ac]: [f32; 4],
+    [e0, e1, e2]: [i32; 3],
+    edgeres: i32,
+) {
+    // basic coverage estimator from center and corner values; trained to minimize error
+    let mut coverage = (a0 + a1 + a2) * 0.12 + ac * 0.64;
+
+    if edgeres != 0 {
+        let edgescale = 1.0 / edgeres as f32;
+
+        // if we have edge samples, we can get a better coverage estimate by including them; trained to minimize error
+        coverage = ac * 0.22 + ((e0 >> 16) + (e1 >> 16) + (e2 >> 16)) as f32 * edgescale * 0.23 + (a0 + a1 + a2) * 0.03;
+    }
+
+    if STATES == 2 {
+        result[index / 8] |= ((coverage >= 0.5) as u8) << (index % 8);
+        return;
+    }
+
+    let transp = a0 < 0.5 && a1 < 0.5 && a2 < 0.5 && ac < 0.5;
+    let opaque = a0 > 0.5 && a1 > 0.5 && a2 > 0.5 && ac > 0.5;
 
     // treat state as known if thresholding of corners & centers against wider bounds is consistent
     // for unknown states, we currently use the same formula as the 2-state opacity for better consistency with forced 2-state
-    let state = if transp || opaque {
-        opaque as u8
-    } else {
-        2 + (coverage >= 0.5) as u8
-    };
+    let unknown = 2 + (coverage >= 0.5) as u8;
+    let mut state = if transp || opaque { opaque as u8 } else { unknown };
+
+    if edgeres != 0 && (transp || opaque) {
+        // if we have edge samples, ensure they are consistent too, falling back to unknown if not
+        let exp = if opaque { (1 << edgeres) - 1 } else { 0 };
+        let eok = (e0 & 0xffff) == exp && (e1 & 0xffff) == exp && (e2 & 0xffff) == exp;
+
+        state = if eok { state } else { unknown };
+    }
 
     result[index / 4] |= state << ((index % 4) * 2);
 }
 
+fn sample_midpoint(a: &[f32; 3], b: &[f32; 3], texture: &Texture) -> [f32; 3] {
+    let u = (a[0] + b[0]) / 2.0;
+    let v = (a[1] + b[1]) / 2.0;
+
+    [u, v, sample_texture(texture, u, v)]
+}
+
+fn sample_center(c0: &[f32; 3], c1: &[f32; 3], c2: &[f32; 3], texture: &Texture) -> f32 {
+    let uc = (c0[0] + c1[0] + c2[0]) * (1.0 / 3.0);
+    let vc = (c0[1] + c1[1] + c2[1]) * (1.0 / 3.0);
+
+    sample_texture(texture, uc, vc)
+}
+
+fn rasterize_opacity1<const STATES: u32>(
+    result: &mut [u8],
+    index: usize,
+    edgeres: i32,
+    c0: &[f32; 3],
+    c1: &[f32; 3],
+    c2: &[f32; 3],
+    texture: &Texture,
+) {
+    // compute each edge midpoint & sample
+    let c01 = sample_midpoint(c0, c1, texture);
+    let c12 = sample_midpoint(c1, c2, texture);
+    let c20 = sample_midpoint(c2, c0, texture);
+
+    // corner tables for each edge, and corner + edge tables for each triangle
+    // edges are numbered counter clockwise, 6 outer first, 3 inner last; triangle vertex and edge references are in triangle winding order
+    const EDGES: [[usize; 2]; 9] = [
+        [0, 1],
+        [1, 2],
+        [2, 3],
+        [3, 4],
+        [4, 5],
+        [5, 0],
+        [5, 1],
+        [1, 3],
+        [3, 5],
+    ];
+    const TRIANGLES: [[usize; 6]; 4] = [
+        [0, 1, 5, 0, 6, 5],
+        [5, 3, 1, 8, 7, 6],
+        [1, 2, 3, 1, 2, 7],
+        [3, 5, 4, 8, 4, 3],
+    ];
+
+    let points = [c0, &c01, c1, &c12, c2, &c20];
+
+    let mut em = [0; 9];
+
+    // sample additional points on the edges to improve state estimation
+    if edgeres > 0 {
+        for (e, edge) in em.iter_mut().zip(&EDGES) {
+            let [p0, p1] = edge.map(|i| points[i]);
+
+            *e = rasterize_edge(p0[0], p0[1], p1[0], p1[1], edgeres, texture);
+        }
+    }
+
+    for (i, tri) in TRIANGLES.iter().enumerate() {
+        let p0 = points[tri[0]];
+        let p1 = points[tri[1]];
+        let p2 = points[tri[2]];
+
+        // compute triangle center & sample
+        let ac = sample_center(p0, p1, p2, texture);
+
+        // rasterize opacity state based on alpha values in corners and center (and optionally edges)
+        rasterize_opacity0::<STATES>(
+            result,
+            index * 4 + i,
+            [p0[2], p1[2], p2[2], ac],
+            [em[tri[3]], em[tri[4]], em[tri[5]]],
+            edgeres,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rasterize_opacity_rec<const STATES: u32>(
     result: &mut [u8],
     index: usize,
     level: u32,
+    edgeres: i32,
     c0: &[f32; 3],
     c1: &[f32; 3],
     c2: &[f32; 3],
@@ -166,37 +289,37 @@ fn rasterize_opacity_rec<const STATES: u32>(
 ) {
     if level == 0 {
         // compute triangle center & sample
-        let uc = (c0[0] + c1[0] + c2[0]) / 3.0;
-        let vc = (c0[1] + c1[1] + c2[1]) / 3.0;
-        let ac = sample_texture(texture, uc, vc);
+        let ac = sample_center(c0, c1, c2, texture);
 
-        // rasterize opacity state based on alpha values in corners and center
-        if STATES == 2 {
-            rasterize_opacity2(result, index, c0[2], c1[2], c2[2], ac);
-        } else {
-            rasterize_opacity4(result, index, c0[2], c1[2], c2[2], ac);
+        let mut e = [0; 3];
+
+        if edgeres > 0 {
+            // sample additional points on the edges to improve state estimation
+            e[0] = rasterize_edge(c0[0], c0[1], c1[0], c1[1], edgeres, texture);
+            e[1] = rasterize_edge(c1[0], c1[1], c2[0], c2[1], edgeres, texture);
+            e[2] = rasterize_edge(c2[0], c2[1], c0[0], c0[1], edgeres, texture);
         }
-        return;
+
+        // rasterize opacity state based on alpha values in corners and center (and optionally edges)
+        return rasterize_opacity0::<STATES>(result, index, [c0[2], c1[2], c2[2], ac], e, edgeres);
+    }
+
+    // fast path: equivalent to recursive rasterization, but reuses edge data to reduce sample count
+    if level == 1 && edgeres > 0 {
+        return rasterize_opacity1::<STATES>(result, index, edgeres, c0, c1, c2, texture);
     }
 
     // compute each edge midpoint & sample
-    let midpoint = |a: &[f32; 3], b: &[f32; 3]| {
-        let u = (a[0] + b[0]) / 2.0;
-        let v = (a[1] + b[1]) / 2.0;
-
-        [u, v, sample_texture(texture, u, v)]
-    };
-
-    let c01 = midpoint(c0, c1);
-    let c12 = midpoint(c1, c2);
-    let c02 = midpoint(c0, c2);
+    let c01 = sample_midpoint(c0, c1, texture);
+    let c12 = sample_midpoint(c1, c2, texture);
+    let c20 = sample_midpoint(c2, c0, texture);
 
     // recursively rasterize each triangle
     // note: triangles 1 and 3 have flipped winding, and 1 is flipped upside down
-    rasterize_opacity_rec::<STATES>(result, index * 4 + 0, level - 1, c0, &c01, &c02, texture);
-    rasterize_opacity_rec::<STATES>(result, index * 4 + 1, level - 1, &c02, &c12, &c01, texture);
-    rasterize_opacity_rec::<STATES>(result, index * 4 + 2, level - 1, &c01, c1, &c12, texture);
-    rasterize_opacity_rec::<STATES>(result, index * 4 + 3, level - 1, &c12, &c02, c2, texture);
+    rasterize_opacity_rec::<STATES>(result, index * 4 + 0, level - 1, edgeres, c0, &c01, &c20, texture);
+    rasterize_opacity_rec::<STATES>(result, index * 4 + 1, level - 1, edgeres, &c20, &c12, &c01, texture);
+    rasterize_opacity_rec::<STATES>(result, index * 4 + 2, level - 1, edgeres, &c01, c1, &c12, texture);
+    rasterize_opacity_rec::<STATES>(result, index * 4 + 3, level - 1, edgeres, &c12, &c20, c2, texture);
 }
 
 fn get_special_index(data: &[u8], level: u32, states: u32) -> i32 {
@@ -246,7 +369,7 @@ pub fn opacity_map_measure(
 ) -> usize {
     assert!(indices.len().is_multiple_of(3));
     assert!(is_texture_size_valid(texture_width, texture_height));
-    assert!(max_level > 0 && max_level <= 12);
+    assert!(max_level <= 12);
     assert!(target_edge >= 0.0);
 
     let texture_area = texture_width as f32 * texture_height as f32;
@@ -306,7 +429,13 @@ pub fn opacity_map_entry_size(level: u32, states: u32) -> usize {
 }
 
 /// Experimental: Opacity micromap generator
-pub fn opacity_map_preferred_mip(level: u32, uvs: &[[f32; 2]; 3], texture_width: u32, texture_height: u32) -> i32 {
+pub fn opacity_map_preferred_mip(
+    level: u32,
+    uvs: &[[f32; 2]; 3],
+    texture_width: u32,
+    texture_height: u32,
+    quality: i32,
+) -> i32 {
     assert!(level <= 12);
     assert!(is_texture_size_valid(texture_width, texture_height));
 
@@ -317,11 +446,11 @@ pub fn opacity_map_preferred_mip(level: u32, uvs: &[[f32; 2]; 3], texture_width:
     // compute log2 of edge length (in texels)
     let uvarea =
         ((uv1[0] - uv0[0]) * (uv2[1] - uv0[1]) - (uv2[0] - uv0[0]) * (uv1[1] - uv0[1])).abs() * 0.5 * texture_area;
-    let ratio = uvarea.sqrt() / (1 << level) as f32;
-    let levelf = if ratio > 1.0 { ratio } else { 1.0 }.log2();
+    let uvedge = uvarea.sqrt() / (1 << level) as f32;
+    let levelf = if uvedge > 1.0 { uvedge } else { 1.0 }.log2();
 
-    // round down and clamp
-    let mut mip = ((levelf - 0.5) as i32).clamp(0, 16);
+    // round and clamp
+    let mut mip = ((levelf - 0.5 - quality as f32 * 0.5) as i32).clamp(0, 16);
 
     // ensure the selected mip is in range
     while mip > 0 && (texture_width >> mip) == 0 && (texture_height >> mip) == 0 {
@@ -365,13 +494,23 @@ pub fn opacity_map_rasterize(
         height: texture_height,
     };
 
+    // determine number of edge samples for conservative state estimation
+    let [uv0, uv1, uv2] = uvs;
+
+    let texture_area = texture_width as f32 * texture_height as f32;
+    let uvarea =
+        ((uv1[0] - uv0[0]) * (uv2[1] - uv0[1]) - (uv2[0] - uv0[0]) * (uv1[1] - uv0[1])).abs() * 0.5 * texture_area;
+    let uvedge = uvarea.sqrt() / (1 << level) as f32;
+
+    let edgeres = ((uvedge * 0.75) as i32).clamp(0, 7);
+
     // rasterize all micro triangles recursively, passing corner data down to reduce redundant sampling
     let [c0, c1, c2] = uvs.map(|[u, v]| [u, v, sample_texture(&texture, u, v)]);
 
     if states == 2 {
-        rasterize_opacity_rec::<2>(result, 0, level, &c0, &c1, &c2, &texture);
+        rasterize_opacity_rec::<2>(result, 0, level, edgeres, &c0, &c1, &c2, &texture);
     } else {
-        rasterize_opacity_rec::<4>(result, 0, level, &c0, &c1, &c2, &texture);
+        rasterize_opacity_rec::<4>(result, 0, level, edgeres, &c0, &c1, &c2, &texture);
     }
 }
 
@@ -532,7 +671,7 @@ mod test {
                 let uvs = [0, 1, 2].map(|j| UVS[INDICES[tri * 3 + j] as usize]);
 
                 // we can use mip 0 to rasterize for maximally conservative rasterization, or use the preferred mip for best performance
-                let mip = opacity_map_preferred_mip(levels[i], &uvs, TEXTURE_SIZE as u32, TEXTURE_SIZE as u32);
+                let mip = opacity_map_preferred_mip(levels[i], &uvs, TEXTURE_SIZE as u32, TEXTURE_SIZE as u32, 0);
                 assert!((0..=5).contains(&mip));
 
                 let data = &mut data[offsets[i] as usize..];
@@ -589,7 +728,7 @@ mod test {
         let opaque = histogram[0][1] as f32 / histogram[0].iter().sum::<i32>() as f32;
         let known = (histogram[1][0] + histogram[1][1]) as f32 / histogram[1].iter().sum::<i32>() as f32;
 
-        assert!((opaque - 0.38).abs() < 1e-2);
-        assert!((known - 0.66).abs() < 1e-2);
+        assert!((opaque - 0.36).abs() < 1e-2);
+        assert!((known - 0.76).abs() < 1e-2);
     }
 }
