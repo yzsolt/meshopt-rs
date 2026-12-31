@@ -16,8 +16,6 @@ type EdgeFifo = [[u32; 2]; 16];
 
 const DEFAULT_EDGE_FIFO: EdgeFifo = [[INVALID_INDEX; 2]; 16];
 
-const TRIANGLE_INDEX_ORDER: [[usize; 3]; 3] = [[0, 1, 2], [1, 2, 0], [2, 0, 1]];
-
 const CODE_AUX_ENCODING_TABLE: [u8; 16] = [
     0x00, 0x76, 0x87, 0x56, 0x67, 0x78, 0xa9, 0x86, 0x65, 0x89, 0x68, 0x98, 0x01, 0x69, 0,
     0, // last two entries aren't used for encoding
@@ -148,6 +146,8 @@ pub fn encode_index_buffer(mut buffer: &mut [u8], indices: &[u32], version: Inde
 
     let fecmax = if version >= 1 { 13 } else { 15 };
 
+    const ROTATIONS: [usize; 5] = [0, 1, 2, 0, 1];
+
     // use static encoding table; it's possible to pack the result and then build an optimal table and repack
     // for now we keep it simple and use the table that has been generated based on symbol frequency on a training mesh set
     let codeaux_table = CODE_AUX_ENCODING_TABLE;
@@ -170,7 +170,7 @@ pub fn encode_index_buffer(mut buffer: &mut [u8], indices: &[u32], version: Inde
 
         if fer >= 0 && (fer >> 2) < 15 {
             // note: get_edge_fifo implicitly rotates triangles by matching a/b to existing edge
-            let order = TRIANGLE_INDEX_ORDER[(fer & 3) as usize];
+            let order = &ROTATIONS[(fer & 3) as usize..];
 
             let a = indices[i + order[0]];
             let b = indices[i + order[1]];
@@ -219,7 +219,7 @@ pub fn encode_index_buffer(mut buffer: &mut [u8], indices: &[u32], version: Inde
             push_edge_fifo(&mut edgefifo, a, c, &mut edgefifooffset);
         } else {
             let rotation = rotate_triangle(indices[i + 1], indices[i + 2], next);
-            let order = TRIANGLE_INDEX_ORDER[rotation as usize];
+            let order = &ROTATIONS[rotation as usize..];
 
             let a = indices[i + order[0]];
             let b = indices[i + order[1]];

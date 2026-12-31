@@ -17,7 +17,6 @@ pub struct VertexFetchStatistics {
 ///
 /// Results may not match actual GPU performance.
 pub fn analyze_vertex_fetch(indices: &[u32], vertex_count: usize, vertex_size: usize) -> VertexFetchStatistics {
-    assert!(indices.len().is_multiple_of(3));
     assert!(vertex_size > 0 && vertex_size <= 256);
 
     let mut result = VertexFetchStatistics::default();
@@ -74,8 +73,6 @@ pub fn analyze_vertex_fetch(indices: &[u32], vertex_count: usize, vertex_size: u
 ///
 /// * `destination`: must contain the exact space for the resulting remap table (`vertex_count` elements)
 pub fn optimize_vertex_fetch_remap(destination: &mut [u32], indices: &[u32]) -> usize {
-    assert!(indices.len().is_multiple_of(3));
-
     destination[..].fill(INVALID_INDEX);
 
     let mut next_vertex = 0;
@@ -106,8 +103,6 @@ pub fn optimize_vertex_fetch<V>(destination: &mut [V], indices: &mut [u32], vert
 where
     V: Vertex + Copy,
 {
-    assert!(indices.len().is_multiple_of(3));
-
     // build vertex remap table
     let mut vertex_remap = vec![INVALID_INDEX; vertices.len()];
 

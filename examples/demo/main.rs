@@ -8,6 +8,10 @@ use meshopt_rs::index::buffer::*;
 use meshopt_rs::index::generator::*;
 use meshopt_rs::index::sequence::*;
 use meshopt_rs::index::*;
+#[cfg(feature = "experimental")]
+use meshopt_rs::meshlet::codec::*;
+#[cfg(feature = "experimental")]
+use meshopt_rs::meshlet::utils::*;
 use meshopt_rs::overdraw::*;
 use meshopt_rs::partition::*;
 use meshopt_rs::quantize::*;
@@ -387,6 +391,164 @@ fn encode_index_sequence1(data: &[u32], vertex_count: usize, desc: char) {
         ((result.len() * 4) as f64 / 1e9) / encode.as_secs_f64(),
         decode.as_micros() as f64 / 1000.0,
         ((result.len() * 4) as f64 / 1e9) / decode.as_secs_f64(),
+    );
+}
+
+#[cfg(feature = "experimental")]
+fn validate_decode_meshlet<V, T>(data: &[u8], vertices: &[u32], triangles: &[u8], unpack: impl Fn(&T) -> u32)
+where
+    V: MeshletVertex + Default + Debug + PartialEq,
+    T: MeshletTriangle + Default,
+{
+    let mut rv = [V::default(); 256];
+    let mut rt = [T::default(); 256];
+    let rv = &mut rv[..vertices.len()];
+    let rt = &mut rt[..triangles.len() / 3];
+
+    let rc = decode_meshlet(rv, rt, data);
+    assert!(rc.is_ok());
+
+    for (r, v) in rv.iter().zip(vertices) {
+        assert_eq!(*r, V::from_index(*v));
+    }
+
+    for (tri, abc) in rt.iter().zip(triangles.as_chunks::<3>().0) {
+        let [a, b, c] = *abc;
+
+        let tri = unpack(tri);
+
+        let abc = u32::from_le_bytes([a, b, c, 0]);
+        let bca = u32::from_le_bytes([b, c, a, 0]);
+        let cba = u32::from_le_bytes([c, a, b, 0]);
+
+        assert!(tri == abc || tri == bca || tri == cba);
+    }
+}
+
+#[cfg(feature = "experimental")]
+fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reorder: bool, level: u32) {
+    let max_meshlets = build_meshlets_bound(mesh.indices.len(), max_vertices, max_triangles);
+    let mut meshlets = vec![Meshlet::default(); max_meshlets];
+    let mut meshlet_vertices = vec![0u32; mesh.indices.len()];
+    let mut meshlet_triangles = vec![0u8; mesh.indices.len()];
+
+    let size = build_meshlets(
+        &mut meshlets,
+        &mut meshlet_vertices,
+        &mut meshlet_triangles,
+        &mesh.indices,
+        &mesh.vertices,
+        max_vertices,
+        max_triangles,
+        0.0,
+    );
+    meshlets.truncate(size);
+
+    if let Some(last) = meshlets.last() {
+        // this is an example of how to trim the vertex/triangle arrays when copying data out to GPU storage
+        meshlet_vertices.truncate((last.vertex_offset + last.vertex_count) as usize);
+        meshlet_triangles.truncate((last.triangle_offset + last.triangle_count * 3) as usize);
+    }
+
+    let mut cbuf = vec![0; encode_meshlet_bound(max_vertices, max_triangles)];
+
+    // optimize each meshlet for locality; this is important for performance, and critical for good compression
+    for meshlet in &meshlets {
+        optimize_meshlet_level(
+            meshlet.vertices_mut(&mut meshlet_vertices),
+            meshlet.triangles_mut(&mut meshlet_triangles),
+            level,
+        );
+    }
+
+    // optimize the order of vertex references within each meshlet and globally; this is valuable for access locality and critical for compression of vertex references
+    // note that this reorders the vertex buffer too, so if a traditional index buffer is required it would need to be reconstructed from the meshlet data for optimal locality
+    let mut vertices = mesh.vertices.clone();
+    if reorder {
+        optimize_vertex_fetch(&mut vertices, &mut meshlet_vertices, &mesh.vertices);
+    }
+
+    let mut mbst = 0;
+
+    let mut packed: Vec<u8> = Vec::new();
+
+    for meshlet in &meshlets {
+        let vertices = meshlet.vertices(&meshlet_vertices);
+        let triangles = meshlet.triangles(&meshlet_triangles);
+
+        let mbs = encode_meshlet(&mut cbuf, vertices, triangles).unwrap();
+
+        // 24-bit header: 7 bit (vertex_count-1), 7 bit (triangle_count-1), 10 bit size
+        // fits up to 128v/128t meshlet with 1024 bytes of encoded data; encode_meshlet_bound(128, 128) < 1000
+        assert!(meshlet.vertex_count - 1 < 128 && meshlet.triangle_count - 1 < 128 && mbs < 1024);
+        let header = ((meshlet.vertex_count - 1) & 0x7f)
+            | (((meshlet.triangle_count - 1) & 0x7f) << 7)
+            | ((mbs as u32 & 0x3ff) << 14);
+        packed.extend(&header.to_le_bytes()[..3]);
+        packed.extend(&cbuf[..mbs]);
+
+        let data = &cbuf[..mbs];
+        let unpack = |t: &[u8; 3]| u32::from_le_bytes([t[0], t[1], t[2], 0]);
+
+        validate_decode_meshlet::<u32, u32>(data, vertices, triangles, |t| *t);
+        validate_decode_meshlet::<u32, [u8; 3]>(data, vertices, triangles, unpack);
+        validate_decode_meshlet::<u16, u32>(data, vertices, triangles, |t| *t);
+        validate_decode_meshlet::<u16, [u8; 3]>(data, vertices, triangles, unpack);
+
+        mbst += mbs;
+    }
+
+    let mbc = compress_data(&packed);
+
+    let triangle_count = (mesh.indices.len() / 3) as f64;
+
+    println!(
+        "MeshletCodec ({}/{}): {} meshlets, {} bytes/meshlet; {} bytes, {:.1} bits/triangle",
+        max_vertices,
+        max_triangles,
+        meshlets.len(),
+        mbst / meshlets.len(),
+        mbst,
+        (mbst * 8) as f64 / triangle_count,
+    );
+    println!(
+        "MeshletCodec ({}/{}, packed): {} bytes/meshlet, {:.1} bits/triangle; post-deflate: {} bytes/meshlet, {:.1} bits/triangle)",
+        max_vertices,
+        max_triangles,
+        packed.len() / meshlets.len(),
+        (packed.len() * 8) as f64 / triangle_count,
+        mbc / meshlets.len(),
+        (mbc * 8) as f64 / triangle_count,
+    );
+
+    let mut mbtime = f64::MAX;
+
+    for _ in 0..10 {
+        let mut rv = [0u32; 256];
+        let mut rt = [0u32; 256];
+
+        let start = Instant::now();
+
+        let mut p = &packed[..];
+        for _ in 0..meshlets.len() {
+            let header = u32::from_le_bytes([p[0], p[1], p[2], 0]);
+            let vertex_count = (header & 0x7f) as usize + 1;
+            let triangle_count = ((header >> 7) & 0x7f) as usize + 1;
+            let size = ((header >> 14) & 0x3ff) as usize;
+            let _ = decode_meshlet_raw(&mut rv[..vertex_count], &mut rt[..triangle_count], &p[3..3 + size]);
+            p = &p[3 + size..];
+        }
+
+        mbtime = mbtime.min(start.elapsed().as_secs_f64());
+    }
+
+    println!(
+        "MeshletCodec ({}/{}, packed): decode time {:.3} msec, {:.3}B tri/sec, {:.1} ns/meshlet",
+        max_vertices,
+        max_triangles,
+        mbtime * 1000.0,
+        triangle_count / 1e9 / mbtime,
+        mbtime * 1e9 / meshlets.len() as f64,
     );
 }
 
@@ -1652,6 +1814,9 @@ fn process(mesh: &Mesh) {
     encode_vertex(&copy, VertexEncodingVersion::default(), ' ', 2);
     encode_vertex_oct(&copy, VertexEncodingVersion::default(), 'O', 2);
 
+    #[cfg(feature = "experimental")]
+    encode_meshlets(mesh, 64, 96, /* reorder= */ true, /* level= */ 3);
+
     simplify_mesh(mesh, 0.2, SimplificationOptions::empty());
     simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
 
@@ -1674,12 +1839,16 @@ fn process(mesh: &Mesh) {
     coverage(mesh);
 }
 
+#[cfg(feature = "experimental")]
 fn process_dev(mesh: &Mesh) {
-    simplify_update(
-        mesh,
-        0.1,
-        SimplificationOptions::SimplifyPrune | SimplificationOptions::SimplifyPermissive,
-    );
+    encode_meshlets(mesh, 32, 48, /* reorder= */ true, /* level= */ 3);
+    encode_meshlets(mesh, 64, 64, /* reorder= */ true, /* level= */ 3);
+    encode_meshlets(mesh, 64, 96, /* reorder= */ true, /* level= */ 3);
+}
+
+#[cfg(not(feature = "experimental"))]
+fn process_dev(_mesh: &Mesh) {
+    println!("The meshlet codec needs the `experimental` feature");
 }
 
 fn process_nanite(mesh: &Mesh) {

@@ -2,7 +2,7 @@
 //!
 //! # Features
 //!
-//! * `experimental`: Enables experimental APIs which have unstable interface and might have implementation that's not fully tested or optimized (it doesn't gate anything currently; experimental flags are always available and marked in their documentation)
+//! * `experimental`: Enables experimental APIs which have unstable interface and might have implementation that's not fully tested or optimized; experimental flags are always available and marked in their documentation
 
 #![allow(clippy::identity_op)]
 #![allow(clippy::erasing_op)]
@@ -10,6 +10,9 @@
 pub mod cluster;
 mod hash;
 pub mod index;
+pub mod meshlet;
+#[cfg(feature = "experimental")]
+pub mod opacity_map;
 pub mod overdraw;
 pub mod partition;
 pub mod quantize;

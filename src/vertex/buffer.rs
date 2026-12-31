@@ -1196,6 +1196,30 @@ mod test {
         assert_eq!(decoded, VERTEX_BUFFER);
     }
 
+    #[test]
+    fn test_decode_vertex_v1_deltas() {
+        #[rustfmt::skip]
+        const EXPECTED: [[u16; 4]; 16] = [
+            [248, 248, 240, 240], [249, 250, 243, 244], [250, 252, 246, 248], [251, 254, 249, 252],
+            [252, 256, 252, 256], [253, 258, 255, 260], [254, 260, 258, 264], [255, 262, 261, 268],
+            [256, 264, 264, 272], [257, 262, 267, 268], [258, 260, 270, 264], [259, 258, 273, 260],
+            [260, 256, 276, 256], [261, 254, 279, 252], [262, 252, 282, 248], [263, 250, 285, 244],
+        ];
+
+        #[rustfmt::skip]
+        const INPUT: [u8; 59] = [
+            0xa1, 0x99, 0x99, 0x01, 0x2a, 0xaa, 0xaa, 0xaa, 0x02, 0x04, 0x44, 0x44, 0x44, 0x43, 0x33, 0x33,
+            0x33, 0x02, 0x06, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x02, 0x08, 0x88, 0x88, 0x88, 0x87,
+            0x77, 0x77, 0x77, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xf8, 0x00, 0xf8, 0x00, 0xf0, 0x00, 0xf0, 0x00, 0x01, 0x01,
+        ];
+
+        let mut decoded = [[0u16; 4]; EXPECTED.len()];
+
+        assert!(decode_vertex_buffer(&mut decoded, &INPUT).is_ok());
+        assert_eq!(decoded, EXPECTED);
+    }
+
     fn encode_test_vertex(version: VertexEncodingVersion) -> Vec<u8> {
         let mut buffer =
             vec![0; encode_vertex_buffer_bound(VERTEX_BUFFER.len(), std::mem::size_of::<PackedVertexOct>())];
@@ -1332,7 +1356,8 @@ mod test {
         // this forces wider deltas by using values that cross byte boundary
         for (i, v) in data.iter_mut().enumerate() {
             let i = i as u16;
-            *v = [0xf8 + i * 1, 0xf8 + i * 2, 0xf0 + i * 3, 0xf0 + i * 4];
+            let j = if i < 8 { i } else { 16 - i };
+            *v = [0xf8 + i * 1, 0xf8 + j * 2, 0xf0 + i * 3, 0xf0 + j * 4];
         }
 
         let mut buffer = vec![0; encode_vertex_buffer_bound(data.len(), std::mem::size_of::<[u16; 4]>())];
