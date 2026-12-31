@@ -957,7 +957,8 @@ fn simplify_update(mesh: &Mesh, threshold: f32, options: SimplificationOptions) 
     );
     lod.indices.truncate(size);
 
-    let size = optimize_vertex_fetch(&mut lod.vertices, &mut lod.indices, &mesh.vertices);
+    let lod_vertices = lod.vertices.clone();
+    let size = optimize_vertex_fetch(&mut lod.vertices, &mut lod.indices, &lod_vertices);
     lod.vertices.truncate(size);
 
     for v in &mut lod.vertices {
@@ -1231,7 +1232,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
     generate_position_remap(&mut remap, &mesh.vertices);
 
     // partition clusters in groups; each group will be simplified separately and the boundaries between groups will be preserved
-    let mut cluster_indices = Vec::with_capacity(mesh.indices.len()); // slight underestimate, vector should realloc once
+    let mut cluster_indices = Vec::with_capacity(mesh.indices.len());
     let mut cluster_sizes = vec![0u32; meshlets.len()];
 
     for (m, cluster_size) in meshlets.iter().zip(cluster_sizes.iter_mut()) {
