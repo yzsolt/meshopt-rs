@@ -106,10 +106,9 @@ fn build_triangle_adjacency_sparse(adjacency: &mut TriangleAdjacency, indices: &
         adjacency.counts[*index as usize] += 1;
     }
 
-    // fill offset table
+    // fill offset table; uses `SPARSE_SEEN` bit to tag visited vertices
     let mut offset = 0;
 
-    // when using sparse mode this pass uses `SPARSE_SEEN` bit to tag visited vertices
     for index in indices {
         let v = *index as usize;
 
@@ -133,7 +132,7 @@ fn build_triangle_adjacency_sparse(adjacency: &mut TriangleAdjacency, indices: &
     }
 
     // fix offsets that have been disturbed by the previous pass
-    // when using sparse mode this pass also fixes counts (that were marked with `SPARSE_SEEN`)
+    // also fix counts (that were marked with `SPARSE_SEEN` by the first pass)
     for index in indices {
         let v = *index as usize;
 
@@ -264,8 +263,8 @@ fn get_distance(dx: f32, dy: f32, dz: f32, aa: bool) -> f32 {
     let rx = dx.abs();
     let ry = dy.abs();
     let rz = dz.abs();
-    let rxy = if rx >= ry { rx } else { ry };
-    if rxy >= rz { rxy } else { rz }
+    let rxy = if rx > ry { rx } else { ry };
+    if rxy > rz { rxy } else { rz }
 }
 
 fn get_meshlet_score(distance: f32, spread: f32, cone_weight: f32, expected_radius: f32) -> f32 {

@@ -154,6 +154,8 @@ fn build_cluster_adjacency(
         adjacency.offsets[i + 1] = adjacency.offsets[i] + count as u32;
     }
 
+    assert!(adjacency.offsets[cluster_count] as usize <= total_adjacency);
+
     adjacency
 }
 
@@ -199,9 +201,7 @@ fn heap_pop(heap: &mut [GroupOrder], mut size: usize) -> GroupOrder {
     while i * 2 + 1 < size {
         // find the smallest child
         let mut j = i * 2 + 1;
-        if j + 1 < size && heap[j + 1].order < heap[j].order {
-            j += 1;
-        }
+        j += (j + 1 < size && heap[j + 1].order < heap[j].order) as usize;
 
         // if the parent is already smaller than both children, we're done
         if heap[j].order >= heap[i].order {
