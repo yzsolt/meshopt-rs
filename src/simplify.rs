@@ -2519,7 +2519,6 @@ where
     let mut tritable = HashMap::with_capacity_and_hasher(min_triangles, BuildNoopHasher::default());
 
     let write = filter_triangles(destination, &mut tritable, indices, &vertex_cells, &cell_remap);
-    assert!(write <= target_index_count);
 
     #[cfg(feature = "trace")]
     println!(

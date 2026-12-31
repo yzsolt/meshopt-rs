@@ -528,21 +528,21 @@ fn pack_vertex(mesh: &Mesh) {
     );
 }
 
-fn encode_vertex(mesh: &Mesh) {
+fn encode_vertex(mesh: &Mesh, version: VertexEncodingVersion, pvn: char) {
     let mut pv = vec![PackedVertex::default(); mesh.vertices.len()];
     pack_mesh(&mut pv, &mesh.vertices);
 
-    encode_vertex_internal(&pv, ' ');
+    encode_vertex_internal(&pv, version, pvn);
 }
 
-fn encode_vertex_oct(mesh: &Mesh) {
+fn encode_vertex_oct(mesh: &Mesh, version: VertexEncodingVersion, pvn: char) {
     let mut pv = vec![PackedVertexOct::default(); mesh.vertices.len()];
     pack_mesh_oct(&mut pv, &mesh.vertices);
 
-    encode_vertex_internal(&pv, 'O');
+    encode_vertex_internal(&pv, version, pvn);
 }
 
-fn encode_vertex_internal<PV>(pv: &[PV], pvn: char)
+fn encode_vertex_internal<PV>(pv: &[PV], version: VertexEncodingVersion, pvn: char)
 where
     PV: Clone + Debug + Default + PartialEq,
 {
@@ -552,7 +552,7 @@ where
     let start = Instant::now();
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(pv.len(), std::mem::size_of::<PV>())];
-    let vb_size = encode_vertex_buffer(&mut vbuf, pv, VertexEncodingVersion::default()).unwrap();
+    let vb_size = encode_vertex_buffer(&mut vbuf, pv, version).unwrap();
     vbuf.resize(vb_size, 0);
 
     let encode = start.elapsed();
@@ -607,7 +607,7 @@ fn simplify_mesh(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     let duration = start.elapsed();
 
     println!(
-        "{:9}: {} triangles => {} triangles  ({:.2}% deviation) in {:.2} msec",
+        "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec",
         "Simplify",
         mesh.indices.len() / 3,
         lod.indices.len() / 3,
@@ -670,7 +670,7 @@ fn simplify_mesh_sloppy(mesh: &Mesh, threshold: f32) {
     let target_error = 1e-1;
     let mut result_error = 0.0;
 
-    lod.indices.resize(target_index_count, Default::default()); // note: simplify needs space for `index_count` elements in the destination array, not `target_index_count`
+    lod.indices.resize(mesh.indices.len(), Default::default()); // note: simplify needs space for `index_count` elements in the destination array, not `target_index_count`
     let size = simplify_sloppy(
         &mut lod.indices,
         &mesh.indices,
@@ -1542,8 +1542,8 @@ fn process(mesh: &Mesh) {
     encode_index_sequence1(&strip, copystrip.vertices.len(), 'D');
 
     pack_vertex(&copy);
-    encode_vertex(&copy);
-    encode_vertex_oct(&copy);
+    encode_vertex(&copy, VertexEncodingVersion::default(), ' ');
+    encode_vertex_oct(&copy, VertexEncodingVersion::default(), 'O');
 
     simplify_mesh(mesh, 0.2, SimplificationOptions::empty());
     simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
@@ -1564,7 +1564,14 @@ fn process(mesh: &Mesh) {
 }
 
 fn process_dev(mesh: &Mesh) {
-    meshlets(mesh, false, true);
+    let mut copy = mesh.clone();
+    optimize_vertex_cache(&mut copy.indices, &mesh.indices, copy.vertices.len());
+    let copy_vertices = copy.vertices.clone();
+    optimize_vertex_fetch(&mut copy.vertices, &mut copy.indices, &copy_vertices);
+
+    encode_vertex(&copy, VertexEncodingVersion::V0, '0');
+    #[cfg(feature = "experimental")]
+    encode_vertex(&copy, VertexEncodingVersion::VE, '1');
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {

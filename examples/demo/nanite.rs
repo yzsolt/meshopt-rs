@@ -273,7 +273,7 @@ where
     // for cluster connectivity, we need a position-only remap that maps vertices with the same position to the same index
     // it's more efficient to build it once; unfortunately, meshopt_generateVertexRemap doesn't support stride so we need to use *Multi version
     let mut remap = vec![0u32; vertices.len()];
-    let position = Stream::from_slice(vertices);
+    let position = Stream::from_slice_with_subset(vertices, 0..std::mem::size_of::<f32>() * 3);
     generate_vertex_remap_multi(&mut remap, Some(indices), &[position]);
 
     // merge and simplify clusters until we can't merge anymore
@@ -318,7 +318,7 @@ where
                 merged.extend_from_slice(clusters[groups[i][j] as usize].indices.as_slice());
             }
 
-            let target_size = groups[i].len().div_ceil(2);
+            let target_size = groups[i].len().div_ceil(2) * CLUSTER_SIZE * 3;
             let mut error = 0.0;
             let simplified = simplify2(
                 vertices,
@@ -327,7 +327,7 @@ where
                 target_size,
                 Some(&mut error),
             );
-            if simplified.len() as f64 > merged.len() as f64 * 0.85
+            if simplified.len() as f32 > merged.len() as f32 * 0.85
                 || simplified.len() / (CLUSTER_SIZE * 3) >= merged.len() / (CLUSTER_SIZE * 3)
             {
                 #[cfg(feature = "trace")]
