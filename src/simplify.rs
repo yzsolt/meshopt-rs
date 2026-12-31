@@ -1425,40 +1425,26 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
     for c in collapses {
         let i0 = c.v0;
         let i1 = c.v1;
+        let bidi = c.u.bidi();
 
-        // most edges are bidirectional which means we need to evaluate errors for two collapses
-        // to keep this code branchless we just use the same edge for unidirectional edges
-        let j0 = if c.u.bidi() { i1 } else { i0 };
-        let j1 = if c.u.bidi() { i0 } else { i1 };
-
-        let ri0 = remap[i0 as usize] as usize;
-        let rj0 = remap[j0 as usize] as usize;
-
-        let qi = vertex_quadrics[ri0];
-        let qj = vertex_quadrics[rj0];
-
-        let mut ei = qi.error(&vertex_positions[i1 as usize]);
-        let mut ej = if c.u.bidi() {
-            qj.error(&vertex_positions[j1 as usize])
+        let mut ei = vertex_quadrics[remap[i0 as usize] as usize].error(&vertex_positions[i1 as usize]);
+        let mut ej = if bidi {
+            vertex_quadrics[remap[i1 as usize] as usize].error(&vertex_positions[i0 as usize])
         } else {
             f32::MAX
         };
 
         if ATTR_COUNT > 0 {
-            let agi = attribute_quadrics[i0 as usize];
-            let agj = attribute_quadrics[j0 as usize];
-
-            // note: ideally we would evaluate max/avg of attribute errors for seam edges, but it's not clear if it's worth the extra cost
-            ei += agi.error_grad(
+            ei += attribute_quadrics[i0 as usize].error_grad(
                 &attribute_gradients[i0 as usize],
                 &vertex_positions[i1 as usize],
                 &vertex_attributes[i1 as usize],
             );
-            ej += if c.u.bidi() {
-                agj.error_grad(
-                    &attribute_gradients[j0 as usize],
-                    &vertex_positions[j1 as usize],
-                    &vertex_attributes[j1 as usize],
+            ej += if bidi {
+                attribute_quadrics[i1 as usize].error_grad(
+                    &attribute_gradients[i1 as usize],
+                    &vertex_positions[i0 as usize],
+                    &vertex_attributes[i0 as usize],
                 )
             } else {
                 0.0
@@ -1487,7 +1473,7 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                     &vertex_positions[s1 as usize],
                     &vertex_attributes[s1 as usize],
                 );
-                ej += if c.u.bidi() {
+                ej += if bidi {
                     attribute_quadrics[s1 as usize].error_grad(
                         &attribute_gradients[s1 as usize],
                         &vertex_positions[s0 as usize],
@@ -1499,10 +1485,12 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
             }
         }
 
-        // pick edge direction with minimal error
-        c.v0 = if ei <= ej { i0 } else { j0 };
-        c.v1 = if ei <= ej { i1 } else { j1 };
-        c.u.set_error(ei.min(ej));
+        // pick edge direction with minimal error (branchless)
+        let rev = bidi & (ej < ei);
+
+        c.v0 = if rev { i1 } else { i0 };
+        c.v1 = if rev { i0 } else { i1 };
+        c.u.set_error(if ej < ei { ej } else { ei });
     }
 }
 
