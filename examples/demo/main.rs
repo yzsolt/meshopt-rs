@@ -1845,6 +1845,26 @@ where
     Ok(())
 }
 
+#[cfg(feature = "experimental")]
+fn filter_triangles(mesh: &Mesh) {
+    let start = Instant::now();
+
+    let mut newindices = vec![0u32; mesh.indices.len()];
+    let position_stream = Stream::from_slice_with_subset(&mesh.vertices, 0..std::mem::size_of::<f32>() * 3);
+    let size = filter_index_buffer(&mut newindices, &mesh.indices, &position_stream);
+    newindices.truncate(size);
+
+    let duration = start.elapsed();
+
+    println!(
+        "FilterIB : {} triangles -> {} ({:.2}% redundant) in {:.2} msec",
+        mesh.indices.len() / 3,
+        newindices.len() / 3,
+        ((mesh.indices.len() - newindices.len()) / 3) as f64 / (mesh.indices.len() / 3) as f64 * 100.0,
+        duration.as_micros() as f64 / 1000.0
+    );
+}
+
 fn tessellation_adjacency(mesh: &Mesh) {
     let start = Instant::now();
 
@@ -2117,6 +2137,8 @@ fn process(mesh: &Mesh) {
     );
 
     shadow(&copy);
+    #[cfg(feature = "experimental")]
+    filter_triangles(&copy);
     tessellation_adjacency(&copy);
     provoking(&copy);
 
