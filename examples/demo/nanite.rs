@@ -725,6 +725,7 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
     const MAX_TRIANGLES: usize = 64;
     const CONE_WEIGHT: f32 = -0.25;
     const SPLIT_FACTOR: f32 = 2.0;
+    const FILL_WEIGHT: f32 = 0.5;
 
     let max_meshlets = build_meshlets_bound(indices.len(), MAX_VERTICES, MIN_TRIANGLES);
 
@@ -742,6 +743,7 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
             MAX_VERTICES,
             MIN_TRIANGLES,
             MAX_TRIANGLES,
+            FILL_WEIGHT,
         )
     } else {
         build_meshlets_flex(

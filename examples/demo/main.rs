@@ -1190,6 +1190,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, split: bool) {
             MAX_VERTICES,
             min_triangles,
             max_triangles,
+            0.0,
         )
     } else {
         // note: equivalent to the call of build_meshlets_flex() with non-negative cone_weight and split_factor = 0

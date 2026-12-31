@@ -739,7 +739,7 @@ where
             box_.max[k] = if va[k] > vb[k] { va[k] } else { vb[k] };
             box_.max[k] = if vc[k] > box_.max[k] { vc[k] } else { box_.max[k] };
 
-            centroids[i + face_count * k] = (va[k] + vb[k] + vc[k]) / 3.0;
+            centroids[i + face_count * k] = (box_.min[k] + box_.max[k]) / 2.0;
         }
     }
 }
@@ -836,6 +836,7 @@ fn bvh_divisible(count: usize, min: usize, max: usize) -> bool {
 }
 
 #[cfg(feature = "experimental")]
+#[allow(clippy::too_many_arguments)]
 fn bvh_pivot(
     boxes: &[BvhBox],
     order: &[u32],
@@ -843,6 +844,7 @@ fn bvh_pivot(
     step: usize,
     min: usize,
     max: usize,
+    fill: f32,
     out_cost: &mut f32,
 ) -> usize {
     let count = order.len();
@@ -859,8 +861,10 @@ fn bvh_pivot(
         costs[i + count] = box_surface(&accumr);
     }
 
-    let aligned = count > max && bvh_divisible(count, min, max);
+    let aligned = count >= min * 2 && bvh_divisible(count, min, max);
     let end = if aligned { count - min } else { count - 1 };
+
+    let rmaxf = 1.0 / max as i32 as f32;
 
     // find best split that minimizes SAH
     let mut bestsplit = 0;
@@ -881,8 +885,17 @@ fn bvh_pivot(
         // costs[count-1-x] = inclusive surface area of boxes[x..count-1]
         let larea = costs[i];
         let rarea = costs[(count - 1 - (i + 1)) + count];
+        let mut cost = larea * lsplit as i32 as f32 + rarea * rsplit as i32 as f32;
 
-        let cost = larea * lsplit as f32 + rarea * rsplit as f32;
+        if cost > bestcost {
+            continue;
+        }
+
+        // fill cost; use floating point math to avoid expensive integer modulo
+        let lrest = ((lsplit + max - 1) as i32 as f32 * rmaxf) as i32 * max as i32 - lsplit as i32;
+        let rrest = ((rsplit + max - 1) as i32 as f32 * rmaxf) as i32 * max as i32 - rsplit as i32;
+
+        cost += fill * (lrest as f32 * larea + rrest as f32 * rarea);
 
         if cost < bestcost {
             bestcost = cost;
@@ -934,6 +947,7 @@ fn bvh_split(
     max_vertices: usize,
     min_triangles: usize,
     max_triangles: usize,
+    fill_weight: f32,
 ) {
     let count = axes[0].len();
 
@@ -959,6 +973,9 @@ fn bvh_split(
         min_triangles
     };
 
+    // only use fill weight if we are optimizing for triangle count
+    let fill = if count <= max_triangles { 0.0 } else { fill_weight };
+
     // find best split that minimizes SAH
     let mut bestk = None;
     let mut bestsplit = 0;
@@ -973,6 +990,7 @@ fn bvh_split(
             step,
             mint,
             max_triangles,
+            fill,
             &mut axiscost,
         );
 
@@ -1025,6 +1043,7 @@ fn bvh_split(
         max_vertices,
         min_triangles,
         max_triangles,
+        fill_weight,
     );
     bvh_split(
         boxes,
@@ -1037,6 +1056,7 @@ fn bvh_split(
         max_vertices,
         min_triangles,
         max_triangles,
+        fill_weight,
     );
 }
 
@@ -1659,6 +1679,7 @@ where
 /// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
 /// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`; both `min_triangles` and `max_triangles` must be divisible by 4)
+/// * `fill_weight`: allows to prioritize clusters that are closer to maximum size at some cost to SAH quality; 0.5 is a safe default
 #[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
 pub fn build_meshlets_split<V>(
@@ -1670,6 +1691,7 @@ pub fn build_meshlets_split<V>(
     max_vertices: usize,
     min_triangles: usize,
     max_triangles: usize,
+    fill_weight: f32,
 ) -> usize
 where
     V: Vertex,
@@ -1736,6 +1758,7 @@ where
         max_vertices,
         min_triangles,
         max_triangles,
+        fill_weight,
     );
 
     // compute the desired number of meshlets; note that on some meshes with a lot of vertex bound clusters this might go over the bound
@@ -2369,18 +2392,27 @@ mod test {
         let mut mt = [0u8; 2 * 8 * 3]; // 2 meshlets with up to 8 triangles
 
         // with strict limits, we should get one meshlet (maxt=8) or two (maxt=4)
-        assert_eq!(build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 8, 8), 1);
+        assert_eq!(
+            build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 8, 8, 0.0),
+            1
+        );
         assert_eq!(ml[0].triangle_count, 8);
         assert_eq!(ml[0].vertex_count, 8);
 
-        assert_eq!(build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 4), 2);
+        assert_eq!(
+            build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 4, 0.0),
+            2
+        );
         assert_eq!(ml[0].triangle_count, 4);
         assert_eq!(ml[0].vertex_count, 4);
         assert_eq!(ml[1].triangle_count, 4);
         assert_eq!(ml[1].vertex_count, 4);
 
         // with maxv=4 we should get two meshlets since we can't accomodate both
-        assert_eq!(build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 4, 4, 8), 2);
+        assert_eq!(
+            build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 4, 4, 8, 0.0),
+            2
+        );
         assert_eq!(ml[0].triangle_count, 4);
         assert_eq!(ml[0].vertex_count, 4);
         assert_eq!(ml[1].triangle_count, 4);
@@ -2419,6 +2451,7 @@ mod test {
             MAX_VERTICES,
             MAX_TRIANGLES,
             MAX_TRIANGLES,
+            0.0,
         );
         assert_eq!(result, N);
     }
