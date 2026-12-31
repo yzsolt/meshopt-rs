@@ -197,7 +197,7 @@ fn partition(clusters: &[Cluster], pending: &[i32], remap: &[u32], vertices: &[i
         GROUP_SIZE,
     );
 
-    let mut partitions = vec![Vec::with_capacity(GROUP_SIZE + 4); partition_count];
+    let mut partitions = vec![Vec::with_capacity(GROUP_SIZE + GROUP_SIZE / 2); partition_count];
 
     for (p, part) in pending.iter().zip(&cluster_part) {
         partitions[*part as usize].push(*p);
@@ -409,7 +409,7 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
 
         // every group needs to be simplified now
         for i in 0..groups.len() {
-            let mut merged = Vec::new();
+            let mut merged = Vec::with_capacity(CLUSTER_SIZE * groups[i].len());
             for j in 0..groups[i].len() {
                 merged.extend_from_slice(clusters[groups[i][j] as usize].indices.as_slice());
             }
@@ -438,7 +438,7 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
             let mut groupb = bounds_merge(&clusters, &groups[i]);
             groupb.error += error; // this may overestimate the error, but we are starting from the simplified mesh so this is a little more correct
 
-            let mut split = clusterize(vertices, &simplified);
+            let split = clusterize(vertices, &simplified);
 
             // update parent bounds and error for all clusters in the group
             // note that all clusters in the group need to switch simultaneously so they have the same bounds
@@ -447,13 +447,15 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
                 clusters[groups[i][j] as usize].parent = groupb.clone();
             }
 
-            for s in &mut split {
+            for mut s in split {
+                // update self bounds for all new clusters to be equal to the group bounds as well
+                // this is required for DAG error monotonicity; each cluster should be able to independently arrive at the same binary decision "is my error good enough"
                 s.self_ = groupb.clone();
 
-                clusters.push(s.clone());
-                pending.push(clusters.len() as i32 - 1);
-
                 triangles += s.indices.len() / 3;
+
+                clusters.push(s);
+                pending.push(clusters.len() as i32 - 1);
             }
         }
 
