@@ -17,6 +17,7 @@ use meshopt_rs::{
     simplify::{
         SimplificationOptions, SimplificationVertexFlags, simplify_scale, simplify_sloppy, simplify_with_attributes,
     },
+    spatial_order::spatial_sort_remap,
     vertex::Vertex,
 };
 
@@ -27,9 +28,10 @@ pub struct ClodConfig {
     pub min_triangles: usize,
     pub max_triangles: usize,
 
-    // partitioning setup; maps to partition_clusters parameters
+    // partitioning setup; maps to partition_clusters parameters (plus optional partition sorting)
     // note: partition size is the target size, not maximum; actual partitions may be up to 1/3 larger (e.g. target 24 results in maximum 32)
     pub partition_spatial: bool,
+    pub partition_sort: bool,
     pub partition_size: usize,
 
     // clusterization setup; maps to build_meshlets_spatial / build_meshlets_flex
@@ -59,8 +61,8 @@ pub struct ClodConfig {
     // should ClodCluster::bounds be computed based on the geometry of each cluster
     pub optimize_bounds: bool,
 
-    // should ClodCluster::indices be optimized for rasterization
-    pub optimize_raster: bool,
+    // should ClodCluster::indices be optimized for locality; helps with rasterization performance and ray tracing performance in fast-build modes
+    pub optimize_clusters: bool,
 }
 
 pub struct ClodMesh<'a, V, const ATTR_COUNT: usize> {
@@ -106,7 +108,6 @@ pub struct ClodCluster<'a> {
     pub indices: &'a [u32],
 
     // cluster vertex count; indices has vertex_count unique entries
-    // can be used to extract local index buffer from indices using build_meshlets_scan
     pub vertex_count: usize,
 }
 
@@ -199,7 +200,7 @@ fn clusterize(config: &ClodConfig, vertices: &[impl Vertex], indices: &[u32]) ->
     let mut clusters = Vec::with_capacity(meshlets.len());
 
     for meshlet in &meshlets {
-        if config.optimize_raster {
+        if config.optimize_clusters {
             optimize_meshlet(
                 meshlet.vertices_mut(&mut meshlet_vertices),
                 meshlet.triangles_mut(&mut meshlet_triangles),
@@ -211,7 +212,7 @@ fn clusterize(config: &ClodConfig, vertices: &[impl Vertex], indices: &[u32]) ->
         clusters.push(Cluster {
             vertices: meshlet.vertex_count as usize,
 
-            // note: we discard meshlet-local indices; they can be recovered by the caller using build_meshlets_scan
+            // note: we discard meshlet-local indices; they can be recovered by the caller using clod_local_indices
             indices: meshlet
                 .triangles(&meshlet_triangles)
                 .iter()
@@ -243,6 +244,7 @@ where
 
     let mut cluster_counts = vec![0u32; pending.len()];
 
+    // copy cluster index data into a flat array for partitioning
     let total_index_count = pending.iter().map(|p| clusters[*p as usize].indices.len()).sum();
     let mut cluster_indices = Vec::with_capacity(total_index_count);
 
@@ -256,6 +258,7 @@ where
         }
     }
 
+    // partition clusters into groups; the output is a partition id per cluster
     let mut cluster_part = vec![0u32; pending.len()];
     let partition_count = partition_clusters(
         &mut cluster_part,
@@ -266,11 +269,29 @@ where
         config.partition_size,
     );
 
+    // preallocate partitions for worst case
     let mut partitions: Vec<_> = (0..partition_count)
         .map(|_| Vec::with_capacity(config.partition_size + config.partition_size / 3))
         .collect();
 
+    let mut partition_remap = Vec::new();
+
+    if config.partition_sort {
+        // compute partition points for sorting; any representative point will do, we use last cluster center for simplicity
+        let mut partition_point = vec![[0f32; 3]; partition_count];
+        for (p, part) in pending.iter().zip(&cluster_part) {
+            partition_point[*part as usize] = clusters[*p as usize].bounds.center;
+        }
+
+        // sort partitions spatially; the output is a remap table from old index (partition id) to new index
+        partition_remap.resize(partition_count, 0);
+        spatial_sort_remap(&mut partition_remap, &partition_point);
+    }
+
+    // distribute clusters into partitions, applying spatial order if requested
     for (p, part) in pending.iter().zip(&cluster_part) {
+        let part = partition_remap.get(*part as usize).unwrap_or(part);
+
         partitions[*part as usize].push(*p);
     }
 
@@ -481,7 +502,7 @@ pub fn clod_default_config(max_triangles: usize) -> ClodConfig {
         cluster_spatial: false,
         cluster_split_factor: 2.0,
 
-        optimize_raster: true,
+        optimize_clusters: true,
 
         simplify_ratio: 0.5,
         simplify_threshold: 0.85,
@@ -499,12 +520,14 @@ pub fn clod_default_config(max_triangles: usize) -> ClodConfig {
 pub fn clod_default_config_rt(max_triangles: usize) -> ClodConfig {
     let mut config = clod_default_config(max_triangles);
 
-    config.max_vertices = 256.max(max_triangles + max_triangles / 2);
+    // for ray tracing, we may want smaller clusters when that improves BVH quality further; for maximum ray tracing performance this could be reduced even further
+    config.min_triangles = max_triangles / 4;
+
+    // by default, we use larger max_vertices for RT; the vertex count is not important for ray tracing performance, and this helps improve cluster utilization
+    config.max_vertices = 256.min(max_triangles * 2);
 
     config.cluster_spatial = true;
     config.cluster_fill_weight = 0.5;
-
-    config.optimize_raster = false;
 
     config
 }
@@ -637,4 +660,48 @@ where
     }
 
     clusters.len()
+}
+
+// extract meshlet-local indices from cluster indices produced by clod_build
+// fills triangles and vertices such that vertices[triangles[i]] == indices[i]
+// returns number of unique vertices (which will be equal to ClodCluster::vertex_count)
+pub fn clod_local_indices(vertices: &mut [u32], triangles: &mut [u8], indices: &[u32]) -> usize {
+    let mut unique = 0;
+
+    // direct mapped cache for fast lookups based on low index bits; inspired by vk_lod_clusters from NVIDIA
+    let mut cache = [-1i16; 1024];
+
+    for (v, triangle) in indices.iter().zip(triangles.iter_mut()) {
+        let key = *v as usize & (cache.len() - 1);
+        let c = cache[key];
+
+        // fast path: vertex has been seen before
+        if c >= 0 && vertices[c as usize] == *v {
+            *triangle = c as u8;
+            continue;
+        }
+
+        // fast path: vertex has never been seen before
+        if c < 0 {
+            cache[key] = unique as i16;
+            *triangle = unique as u8;
+            vertices[unique] = *v;
+            unique += 1;
+            continue;
+        }
+
+        // slow path: hash collision with a different vertex, so we need to look through all vertices
+        let pos = vertices[..unique].iter().position(|o| o == v).unwrap_or(unique);
+
+        if pos == unique {
+            vertices[unique] = *v;
+            unique += 1;
+        }
+
+        cache[key] = pos as i16;
+        *triangle = pos as u8;
+    }
+
+    assert!(unique <= 256);
+    unique
 }

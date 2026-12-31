@@ -2045,12 +2045,11 @@ where
     bounds
 }
 
-/// Reorders meshlet vertices and triangles to maximize locality to improve rasterizer throughput
+/// Reorders meshlet vertices and triangles to maximize locality which can improve rasterizer throughput or ray tracing performance when using fast-build modes.
 ///
 /// # Arguments
 ///
-/// * `meshlet_vertices` and `meshlet_triangles`: must refer to meshlet triangle and vertex index data; when [`build_meshlets`] is used, these
-///   need to be computed from [Meshlet::vertex_offset] and [Meshlet::triangle_offset]
+/// * `meshlet_vertices` and `meshlet_triangles`: must refer to meshlet data; when [`build_meshlets`] is used, these need to be computed from [Meshlet::vertex_offset] and [Meshlet::triangle_offset]
 pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u8]) {
     let triangle_count = meshlet_triangles.len() / 3;
     let vertex_count = meshlet_vertices.len();
