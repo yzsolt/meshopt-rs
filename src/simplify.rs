@@ -1661,31 +1661,53 @@ fn prune_components(
     error_cutoff: f32,
     nexterror: &mut f32,
 ) -> usize {
+    let _ = component_count;
+
     let mut write = 0;
+    let mut min_error = f32::MAX;
 
     for i in (0..indices.len()).step_by(3) {
-        let i0 = indices[i + 0];
-        let i1 = indices[i + 1];
-        let i2 = indices[i + 2];
+        let v0 = indices[i + 0];
+        let v1 = indices[i + 1];
+        let v2 = indices[i + 2];
+        let c = components[v0 as usize];
+        assert!(c == components[v1 as usize] && c == components[v2 as usize]);
 
-        let c = components[i0 as usize];
-        assert!(c == components[i1 as usize] && c == components[i2 as usize]);
+        let component_error = component_errors[c as usize];
 
-        if component_errors[c as usize] > error_cutoff {
-            indices[write + 0] = i0;
-            indices[write + 1] = i1;
-            indices[write + 2] = i2;
+        if component_error > error_cutoff {
+            min_error = min_error.min(component_error);
+
+            indices[write + 0] = v0;
+            indices[write + 1] = v1;
+            indices[write + 2] = v2;
             write += 3;
         }
     }
 
-    // update next error with the smallest error of the remaining components for future pruning
-    *nexterror = f32::MAX;
-    for ce in component_errors.iter().copied().take(component_count) {
-        if ce > error_cutoff {
-            *nexterror = nexterror.min(ce);
-        }
+    #[cfg(feature = "trace")]
+    {
+        let pruned_components = component_errors
+            .iter()
+            .take(component_count)
+            .filter(|ce| **ce >= *nexterror && **ce <= error_cutoff)
+            .count();
+
+        println!(
+            "pruned {} triangles in {} components (goal {:e}); next {:e}",
+            (indices.len() - write) / 3,
+            pruned_components,
+            error_cutoff.sqrt(),
+            if min_error < f32::MAX {
+                min_error.sqrt()
+            } else {
+                min_error * 2.0
+            }
+        );
     }
+
+    // update next error with the smallest error of the remaining components
+    *nexterror = min_error;
 
     write
 }
@@ -1966,7 +1988,7 @@ bitflags! {
         /// Treat error limit and resulting error as absolute instead of relative to mesh extents.
         const SimplifyErrorAbsolute = 1 << 2;
 
-        /// Experimental: remove disconnected parts of the mesh during simplification incrementally, regardless of the topological restrictions inside components.
+        /// Remove disconnected parts of the mesh during simplification incrementally, regardless of the topological restrictions inside components.
         const SimplifyPrune = 1 << 3;
     }
 }
@@ -2335,6 +2357,9 @@ where
     // which is not topologically degenerate; filter out triangles like this as a post-process (this breaks loop metadata so it must be done last)
     result_count = filter_index_buffer(&mut result[0..result_count], &remap);
 
+    // at this point, component_nexterror might be stale: component it references may have been removed through a series of edge collapses
+    let mut component_nextstale = true;
+
     // we're done with the regular simplification but we're still short of the target; try pruning more aggressively towards error_limit
     while options.contains(SimplificationOptions::SimplifyPrune)
         && result_count > target_index_count
@@ -2358,10 +2383,11 @@ where
             component_cutoff,
             &mut component_nexterror,
         );
-        if new_count == result_count {
+        if new_count == result_count && !component_nextstale {
             break;
         }
 
+        component_nextstale = false; // prune_components guarantees next error is up to date
         result_count = new_count;
         result_error_max = result_error_max.max(component_maxerror);
         vertex_error = vertex_error.max(component_maxerror);
