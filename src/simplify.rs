@@ -2422,11 +2422,11 @@ bitflags! {
 /// Reduces the number of triangles in the mesh, attempting to preserve mesh appearance as much as possible.
 ///
 /// The algorithm tries to preserve mesh topology and can stop short of the target goal based on topology constraints or target error.
-/// If not all attributes from the input mesh are required, it's recommended to reindex the mesh without them prior to simplification.
+/// If not all attributes from the input mesh are needed, it's recommended to reindex the mesh without them prior to simplification.
 ///
 /// Returns the number of indices after simplification, with destination containing new index data.
 /// The resulting index buffer references vertices from the original vertex buffer.
-/// If the original vertex data isn't required, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+/// If the original vertex data isn't needed, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
 ///
 /// # Arguments
 ///
@@ -2461,15 +2461,24 @@ where
 
 /// Mesh simplifier with attribute metric
 ///
-/// The algorithm enhances [`simplify`] by incorporating attribute values into the error metric used to prioritize simplification order; see [`simplify`] documentation for details.
-/// Note that the number of attributes affects memory requirements and running time; this algorithm requires ~1.5x more memory and time compared to [`simplify`] when using 4 scalar attributes.
+/// Reduces the number of triangles in the mesh, attempting to preserve mesh appearance as much as possible.
+/// Similar to [`simplify`], but incorporates attribute values into the error metric used to prioritize simplification order.
+/// The algorithm tries to preserve mesh topology and can stop short of the target goal based on topology constraints or target error.
+/// If not all attributes from the input mesh are needed, it's recommended to reindex the mesh without them prior to simplification.
+///
+/// Returns the number of indices after simplification, with destination containing new index data.
+/// The resulting index buffer references vertices from the original vertex buffer.
+/// If the original vertex data isn't needed, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+/// Note that the number of attributes affects memory requirements and running time, so only include attributes with weight > 0.
 ///
 /// # Arguments
 ///
-/// * `ATTR_COUNT`: must be <= 32. Only include attributes with weight > 0 to minimize memory/compute overhead.
-/// * `vertex_attributes`: should have attribute_count floats for each vertex
-/// * `attribute_weights`: should have attribute_count floats in total; the weights determine relative priority of attributes between each other and wrt position
-/// * `vertex_lock`: when `Some`, it defines for each vertex if they can't be moved (`true`) or free to be simplified (`false`).
+/// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements (**not** `target_index_count`)!
+/// * `ATTR_COUNT`: must be <= 32
+/// * `attribute_weights`: the weights determine relative priority of attributes between each other and wrt position
+/// * `vertex_lock`: when `Some`, it defines for each vertex if they can't be moved (`true`) or free to be simplified (`false`)
+/// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
+/// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
 #[allow(clippy::too_many_arguments)]
 pub fn simplify_with_attributes<V, const ATTR_COUNT: usize>(
     destination: &mut [u32],
@@ -2501,9 +2510,24 @@ where
 
 /// Experimental: Mesh simplifier with position/attribute update
 ///
-/// The algorithm enhances [`simplify_with_attributes`] by updating vertex positions and attributes during simplification to minimize the error.
+/// Reduces the number of triangles in the mesh, attempting to preserve mesh appearance as much as possible.
+/// Similar to [`simplify_with_attributes`], but destructively updates positions and attribute values for optimal appearance.
+/// The algorithm tries to preserve mesh topology and can stop short of the target goal based on topology constraints or target error.
+/// If not all attributes from the input mesh are needed, it's recommended to reindex the mesh without them prior to simplification.
 ///
-/// `indices` and `vertices` are updated in-place; the vertex order is preserved, so creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+/// Returns the number of indices after simplification, `indices` are destructively updated with new index data.
+///
+/// The updated index buffer references vertices from the original vertex buffer, however the vertex positions and attributes are updated in-place.
+/// Creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended; if the original vertex data is needed, it should be copied before simplification.
+/// Note that the number of attributes affects memory requirements and running time. Attributes with zero weights are not updated.
+///
+/// # Arguments
+///
+/// * `ATTR_COUNT`: must be <= 32
+/// * `attribute_weights`: the weights determine relative priority of attributes between each other and wrt position
+/// * `vertex_lock`: when `Some`, it defines for each vertex if they can't be moved (`true`) or free to be simplified (`false`)
+/// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
+/// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
 #[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
 pub fn simplify_with_update<V, const ATTR_COUNT: usize>(
@@ -2940,7 +2964,7 @@ where
 ///
 /// Returns the number of indices after simplification, with destination containing new index data
 /// The resulting index buffer references vertices from the original vertex buffer.
-/// If the original vertex data isn't required, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+/// If the original vertex data isn't needed, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
 ///
 /// # Arguments
 ///
@@ -3118,7 +3142,7 @@ where
 ///
 /// Returns the number of indices after simplification, with destination containing new index data.
 /// The resulting index buffer references vertices from the original vertex buffer.
-/// If the original vertex data isn't required, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+/// If the original vertex data isn't needed, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
 ///
 /// # Arguments
 ///
@@ -3163,7 +3187,7 @@ where
 ///
 /// Returns the number of points after simplification, with destination containing new index data.
 /// The resulting index buffer references vertices from the original vertex buffer.
-/// If the original vertex data isn't required, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+/// If the original vertex data isn't needed, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
 ///
 /// # Arguments
 ///
