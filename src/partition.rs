@@ -7,11 +7,48 @@ struct ClusterAdjacency {
     shared: Vec<u32>,
 }
 
+fn filter_cluster_indices(
+    data: &mut [u32],
+    offsets: &mut [u32],
+    cluster_indices: &[u32],
+    cluster_index_counts: &[u32],
+    used: &mut [u8],
+    vertex_count: usize,
+) {
+    let mut cluster_start = 0;
+    let mut cluster_write = 0;
+
+    for (i, cluster_index_count) in cluster_index_counts.iter().enumerate() {
+        let cluster_index_count = *cluster_index_count as usize;
+
+        offsets[i] = cluster_write as u32;
+
+        // copy cluster indices, skipping duplicates
+        for v in &cluster_indices[cluster_start..cluster_start + cluster_index_count] {
+            assert!((*v as usize) < vertex_count);
+
+            data[cluster_write] = *v;
+            cluster_write += 1 - used[*v as usize] as usize;
+            used[*v as usize] = 1;
+        }
+
+        // reset used flags for the next cluster
+        for v in &data[offsets[i] as usize..cluster_write] {
+            used[*v as usize] = 0;
+        }
+
+        cluster_start += cluster_index_count;
+    }
+
+    assert_eq!(cluster_start, cluster_indices.len());
+    assert!(cluster_write <= cluster_indices.len());
+    offsets[cluster_index_counts.len()] = cluster_write as u32;
+}
+
 fn build_cluster_adjacency(
     cluster_indices: &[u32],
     cluster_offsets: &[u32],
     cluster_count: usize,
-    used: &mut [u8],
     vertex_count: usize,
 ) -> ClusterAdjacency {
     let mut adjacency = ClusterAdjacency::default();
@@ -20,18 +57,8 @@ fn build_cluster_adjacency(
     let mut ref_offsets = vec![0u32; vertex_count + 1];
 
     for i in 0..cluster_count {
-        let cluster = &cluster_indices[cluster_offsets[i] as usize..cluster_offsets[i + 1] as usize];
-
-        for v in cluster {
-            let v = *v as usize;
-            assert!(v < vertex_count);
-
-            ref_offsets[v] += 1 - used[v] as u32;
-            used[v] = 1;
-        }
-
-        for v in cluster {
-            used[*v as usize] = 0;
+        for v in &cluster_indices[cluster_offsets[i] as usize..cluster_offsets[i + 1] as usize] {
+            ref_offsets[*v as usize] += 1;
         }
     }
 
@@ -39,23 +66,15 @@ fn build_cluster_adjacency(
     let mut total_adjacency = 0;
 
     for i in 0..cluster_count {
-        let cluster = &cluster_indices[cluster_offsets[i] as usize..cluster_offsets[i + 1] as usize];
-
         let mut count = 0;
-        for v in cluster {
-            let v = *v as usize;
 
-            // worst case is every vertex has a disjoint cluster list
-            count += if used[v] != 0 { 0 } else { ref_offsets[v] as usize - 1 };
-            used[v] = 1;
+        // worst case is every vertex has a disjoint cluster list
+        for v in &cluster_indices[cluster_offsets[i] as usize..cluster_offsets[i + 1] as usize] {
+            count += ref_offsets[*v as usize] as usize - 1;
         }
 
         // ... but only every other cluster can be adjacent in the end
         total_adjacency += count.min(cluster_count - 1);
-
-        for v in cluster {
-            used[*v as usize] = 0;
-        }
     }
 
     // we can now allocate adjacency buffers
@@ -76,22 +95,11 @@ fn build_cluster_adjacency(
 
     // fill cluster refs for each vertex
     for i in 0..cluster_count {
-        let cluster = &cluster_indices[cluster_offsets[i] as usize..cluster_offsets[i + 1] as usize];
+        for v in &cluster_indices[cluster_offsets[i] as usize..cluster_offsets[i + 1] as usize] {
+            let offset = &mut ref_offsets[*v as usize];
 
-        for v in cluster {
-            let v = *v as usize;
-
-            if used[v] != 0 {
-                continue;
-            }
-
-            ref_data[ref_offsets[v] as usize] = i as u32;
-            ref_offsets[v] += 1;
-            used[v] = 1;
-        }
-
-        for v in cluster {
-            used[*v as usize] = 0;
+            ref_data[*offset as usize] = i as u32;
+            *offset += 1;
         }
     }
 
@@ -111,10 +119,6 @@ fn build_cluster_adjacency(
 
         for v in cluster {
             let v = *v as usize;
-
-            if used[v] != 0 {
-                continue;
-            }
 
             // merge the entire cluster list of each vertex into current list
             for k in ref_offsets[v]..ref_offsets[v + 1] {
@@ -142,12 +146,6 @@ fn build_cluster_adjacency(
                     count += 1;
                 }
             }
-
-            used[v] = 1;
-        }
-
-        for v in cluster {
-            used[*v as usize] = 0;
         }
 
         // mark the end of the adjacency list; the next cluster will start there as well
@@ -214,38 +212,6 @@ fn heap_pop(heap: &mut [GroupOrder], mut size: usize) -> GroupOrder {
     }
 
     top
-}
-
-fn count_total(
-    groups: &[ClusterGroup],
-    id: i32,
-    cluster_indices: &[u32],
-    cluster_offsets: &[u32],
-    used: &mut [u8],
-) -> u32 {
-    let mut total = 0;
-
-    let mut i = id;
-    while i >= 0 {
-        for j in cluster_offsets[i as usize]..cluster_offsets[i as usize + 1] {
-            let v = cluster_indices[j as usize] as usize;
-            total += 1 - used[v] as u32;
-            used[v] = 1;
-        }
-
-        i = groups[i as usize].next;
-    }
-
-    let mut i = id;
-    while i >= 0 {
-        for j in cluster_offsets[i as usize]..cluster_offsets[i as usize + 1] {
-            used[cluster_indices[j as usize] as usize] = 0;
-        }
-
-        i = groups[i as usize].next;
-    }
-
-    total
 }
 
 fn count_shared(groups: &[ClusterGroup], group1: i32, group2: i32, adjacency: &ClusterAdjacency) -> u32 {
@@ -340,28 +306,22 @@ pub fn partition_clusters(
 
     let mut used = vec![0u8; vertex_count];
 
-    // build cluster index offsets as a prefix sum
+    let mut cluster_newindices = vec![0u32; cluster_indices.len()];
     let mut cluster_offsets = vec![0u32; cluster_count + 1];
-    let mut cluster_nextoffset = 0;
 
-    for i in 0..cluster_count {
-        assert!(cluster_index_counts[i] > 0);
-
-        cluster_offsets[i] = cluster_nextoffset;
-        cluster_nextoffset += cluster_index_counts[i];
-    }
-
-    assert_eq!(cluster_nextoffset as usize, cluster_indices.len());
-    cluster_offsets[cluster_count] = cluster_indices.len() as u32;
-
-    // build cluster adjacency along with edge weights (shared vertex count)
-    let adjacency = build_cluster_adjacency(
+    // make new cluster index list that filters out duplicate indices
+    filter_cluster_indices(
+        &mut cluster_newindices,
+        &mut cluster_offsets,
         cluster_indices,
-        &cluster_offsets,
-        cluster_count,
+        cluster_index_counts,
         &mut used,
         vertex_count,
     );
+    let cluster_indices = &cluster_newindices[..];
+
+    // build cluster adjacency along with edge weights (shared vertex count)
+    let adjacency = build_cluster_adjacency(cluster_indices, &cluster_offsets, cluster_count, vertex_count);
 
     let mut groups = vec![ClusterGroup::default(); cluster_count];
 
@@ -373,7 +333,8 @@ pub fn partition_clusters(
         groups[i].group = i as i32;
         groups[i].next = -1;
         groups[i].size = 1;
-        groups[i].vertices = count_total(&groups, i as i32, cluster_indices, &cluster_offsets, &mut used);
+        groups[i].vertices = cluster_offsets[i + 1] - cluster_offsets[i];
+        assert!(groups[i].vertices > 0);
 
         let item = GroupOrder {
             id: i as u32,
@@ -429,7 +390,7 @@ pub fn partition_clusters(
         }
         groups[i].next = best_group;
 
-        // update group sizes; note, the vertex update is an approximation which avoids recomputing the true size via count_total
+        // update group sizes; note, the vertex update is a O(1) approximation which avoids recomputing the true size
         let best_group = best_group as usize;
 
         groups[id].size += groups[best_group].size;
