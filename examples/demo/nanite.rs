@@ -168,6 +168,10 @@ fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
 }
 
 fn partition(clusters: &[Cluster], pending: &[i32], remap: &[u32], vertices: &[impl Vertex]) -> Vec<Vec<i32>> {
+    if pending.len() <= GROUP_SIZE {
+        return vec![pending.to_vec()];
+    }
+
     let mut cluster_counts = vec![0u32; pending.len()];
 
     let mut total_index_count = 0;
