@@ -283,19 +283,31 @@ fn lock_boundary(
     remap: &[u32],
     vertex_lock: Option<&[SimplificationVertexFlags]>,
 ) {
-    // for each remapped vertex, keep track of index of the group it's in (or -2 if it's in multiple groups)
-    let mut groupmap = vec![-1i32; locks.len()];
+    // for each remapped vertex, use an extra flag as temporary storage to indicate that the vertex has been used by a different group previously
+    const SEEN: SimplificationVertexFlags = SimplificationVertexFlags::from_bits_retain(1 << 7);
 
-    for (i, group) in groups.iter().enumerate() {
+    for lock in locks.iter_mut() {
+        lock.remove(SimplificationVertexFlags::SimplifyVertexLock | SEEN);
+    }
+
+    for group in groups {
+        // mark all remapped vertices as locked if seen by a prior group
         for g in group {
             for v in &clusters[*g as usize].indices {
                 let r = remap[*v as usize] as usize;
 
-                groupmap[r] = if groupmap[r] == -1 || groupmap[r] == i as i32 {
-                    i as i32
-                } else {
-                    -2
-                };
+                if locks[r].contains(SEEN) {
+                    locks[r] |= SimplificationVertexFlags::SimplifyVertexLock;
+                }
+            }
+        }
+
+        // mark all remapped vertices as seen
+        for g in group {
+            for v in &clusters[*g as usize].indices {
+                let r = remap[*v as usize] as usize;
+
+                locks[r] |= SEEN;
             }
         }
     }
@@ -303,14 +315,9 @@ fn lock_boundary(
     for i in 0..locks.len() {
         let r = remap[i] as usize;
 
-        let lock = if groupmap[r] == -2 {
-            SimplificationVertexFlags::SimplifyVertexLock
-        } else {
-            SimplificationVertexFlags::empty()
-        };
-
-        // keep protect bit if set
-        locks[i] = lock | (locks[i] & SimplificationVertexFlags::SimplifyVertexProtect);
+        // consistently lock all vertices with the same position; keep protect bit if set
+        locks[i] = (locks[r] & SimplificationVertexFlags::SimplifyVertexLock)
+            | (locks[i] & SimplificationVertexFlags::SimplifyVertexProtect);
 
         if let Some(vertex_lock) = vertex_lock {
             locks[i] |= vertex_lock[i];
@@ -564,7 +571,7 @@ where
 
         // every group needs to be simplified now
         for group in &groups {
-            let mut merged = Vec::with_capacity(config.max_triangles * group.len());
+            let mut merged = Vec::with_capacity(group.len() * config.max_triangles * 3);
             for g in group {
                 merged.extend_from_slice(&clusters[*g as usize].indices);
             }
