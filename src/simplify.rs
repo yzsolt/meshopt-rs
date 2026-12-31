@@ -356,6 +356,15 @@ fn classify_vertices(
                 // it's unclear if this is a problem in practice
                 if openi == INVALID_INDEX && openo == INVALID_INDEX {
                     result[i] = VertexKind::Manifold;
+                } else if openi != INVALID_INDEX
+                    && openo != INVALID_INDEX
+                    && remap[openi as usize] == remap[openo as usize]
+                    && openi != i as u32
+                {
+                    // classify half-seams as seams (the branch below would mis-classify them as borders)
+                    // half-seam is a single vertex that connects to both vertices of a potential seam
+                    // treating these as seams allows collapsing the "full" seam vertex onto them
+                    result[i] = VertexKind::Seam;
                 } else if openi != i as u32 && openo != i as u32 {
                     result[i] = VertexKind::Border;
                 } else {
@@ -1251,7 +1260,7 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                     loop_[s0 as usize]
                 };
 
-                assert!(s0 != i0 && wedge[s0 as usize] == i0);
+                assert!(wedge[s0 as usize] == i0); // s0 may be equal to i0 for half-seams
                 assert!(s1 != INVALID_INDEX && remap[s1 as usize] == remap[i1 as usize]);
 
                 // note: this should never happen due to the assertion above, but when disabled if we ever hit this case we'll get a memory safety issue; for now play it safe
@@ -1424,7 +1433,7 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
                     loop_[s0]
                 };
 
-                assert!(s0 != i0 && wedge[s0] as usize == i0);
+                assert!(wedge[s0] as usize == i0); // s0 may be equal to i0 for half-seams
                 assert!(s1 != INVALID_INDEX && remap[s1 as usize] as usize == r1);
 
                 // additional asserts to verify that the seam pair is consistent
