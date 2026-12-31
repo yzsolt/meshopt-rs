@@ -10,6 +10,8 @@ use meshopt_rs::index::sequence::*;
 use meshopt_rs::index::*;
 #[cfg(feature = "experimental")]
 use meshopt_rs::meshlet::codec::*;
+#[cfg(feature = "experimental")]
+use meshopt_rs::meshlet::utils::*;
 use meshopt_rs::overdraw::*;
 use meshopt_rs::partition::*;
 use meshopt_rs::quantize::*;
@@ -424,7 +426,7 @@ where
 }
 
 #[cfg(feature = "experimental")]
-fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reorder: bool) {
+fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reorder: bool, level: u32) {
     let max_meshlets = build_meshlets_bound(mesh.indices.len(), max_vertices, max_triangles);
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
     let mut meshlet_vertices = vec![0u32; mesh.indices.len()];
@@ -455,9 +457,10 @@ fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reord
 
     // optimize each meshlet for locality; this is important for performance, and critical for good compression
     for meshlet in &meshlets {
-        optimize_meshlet(
+        optimize_meshlet_level(
             meshlet.vertices_mut(&mut meshlet_vertices),
             meshlet.triangles_mut(&mut meshlet_triangles),
+            level,
         );
     }
 
@@ -1815,7 +1818,7 @@ fn process(mesh: &Mesh) {
     encode_vertex_oct(&copy, VertexEncodingVersion::default(), 'O', 2);
 
     #[cfg(feature = "experimental")]
-    encode_meshlets(mesh, 64, 96, /* reorder= */ true);
+    encode_meshlets(mesh, 64, 96, /* reorder= */ true, /* level= */ 3);
 
     simplify_mesh(mesh, 0.2, SimplificationOptions::empty());
     simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
@@ -1841,9 +1844,9 @@ fn process(mesh: &Mesh) {
 
 #[cfg(feature = "experimental")]
 fn process_dev(mesh: &Mesh) {
-    encode_meshlets(mesh, 32, 48, /* reorder= */ true);
-    encode_meshlets(mesh, 64, 64, /* reorder= */ true);
-    encode_meshlets(mesh, 64, 96, /* reorder= */ true);
+    encode_meshlets(mesh, 32, 48, /* reorder= */ true, /* level= */ 3);
+    encode_meshlets(mesh, 64, 64, /* reorder= */ true, /* level= */ 3);
+    encode_meshlets(mesh, 64, 96, /* reorder= */ true, /* level= */ 3);
 }
 
 #[cfg(not(feature = "experimental"))]

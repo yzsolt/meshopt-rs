@@ -429,17 +429,13 @@ where
     bounds
 }
 
-/// Reorders meshlet vertices and triangles to maximize locality which can improve rasterizer throughput or ray tracing performance when using fast-build modes.
-///
-/// # Arguments
-///
-/// * `meshlet_vertices` and `meshlet_triangles`: must refer to meshlet data; when [`build_meshlets`](crate::cluster::build_meshlets) is used, these need to be computed from [Meshlet::vertex_offset](crate::cluster::Meshlet::vertex_offset) and [Meshlet::triangle_offset](crate::cluster::Meshlet::triangle_offset)
-pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u8]) {
+fn optimize_meshlet_inner(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u8], level: u32) {
     let triangle_count = meshlet_triangles.len() / 3;
     let vertex_count = meshlet_vertices.len();
 
     assert!(triangle_count <= MESHLET_MAX_TRIANGLES);
     assert!(vertex_count <= MESHLET_MAX_VERTICES);
+    assert!(level <= 9);
 
     let indices = meshlet_triangles;
     let vertices = meshlet_vertices;
@@ -451,9 +447,20 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
     let mut cache_last: u8 = 128;
     const CACHE_CUTOFF: u8 = 3; // 3 triangles = ~5..9 vertices depending on reuse
 
+    // vertex valence is used to prioritize triangles for level>0
+    // note: we use 8-bit counters for performance; for outlier vertices the valence is incorrect but that just affects the heuristic
+    let mut valence = [0u8; MESHLET_MAX_VERTICES];
+
+    for index in &indices[..triangle_count * 3] {
+        assert!((*index as usize) < vertex_count);
+
+        valence[*index as usize] = valence[*index as usize].wrapping_add(1);
+    }
+
     for i in 0..triangle_count {
         let mut next = -1;
         let mut next_score = -1;
+        let mut edges = 0;
 
         for j in i..triangle_count {
             let a = indices[j * 3 + 0] as usize;
@@ -466,18 +473,37 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
             let bd = cache_last.wrapping_sub(cache[b]);
             let cd = cache_last.wrapping_sub(cache[c]);
 
-            // we currently score purely by how many vertices are in the cache window
-            // future heuristics for compressibility could include minimizing distance (ad+bd+cd)
-            // however, that requires scanning the entire candidate set, making the early out below impossible
             let match_ = (ad < CACHE_CUTOFF) as i32 + (bd < CACHE_CUTOFF) as i32 + (cd < CACHE_CUTOFF) as i32;
-            let score = match_;
 
-            next = if score > next_score { j as i32 } else { next };
-            next_score = if score > next_score { score } else { next_score };
+            if level > 0 {
+                // prefer low minimum valence
+                let vmin = valence[a].min(valence[b]).min(valence[c]) as i32;
 
-            // for now we settle for a first edge match, which makes the function ~linear in practice
-            if match_ >= 2 {
-                break;
+                // prefer vertices with smaller cache distance and valence to improve traversal locality
+                let score = match_ * 1024 + (1023 - ad as i32 - bd as i32 - cd as i32);
+                let score = score * 256 + (255 - vmin);
+
+                next = if score > next_score { j as i32 } else { next };
+                next_score = if score > next_score { score } else { next_score };
+
+                // terminate after finding enough edge matches
+                if match_ >= 2 {
+                    edges += 1;
+
+                    if edges >= level {
+                        break;
+                    }
+                }
+            } else {
+                let score = match_;
+
+                next = if score > next_score { j as i32 } else { next };
+                next_score = if score > next_score { score } else { next_score };
+
+                // settle for a first edge match, which makes the function ~linear in practice
+                if match_ >= 2 {
+                    break;
+                }
             }
         }
 
@@ -501,6 +527,11 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
         cache[a as usize] = cache_last;
         cache[b as usize] = cache_last;
         cache[c as usize] = cache_last;
+
+        // update vertex valences for scoring heuristic
+        for v in [a, b, c] {
+            valence[v as usize] = valence[v as usize].wrapping_sub(1);
+        }
     }
 
     // rotate triangles to maximize compressibility
@@ -574,6 +605,25 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
 
     assert!(vertex_offset <= vertex_count);
     vertices[0..vertex_offset].copy_from_slice(&order[0..vertex_offset]);
+}
+
+/// Reorders meshlet vertices and triangles to maximize locality which can improve rasterizer throughput or ray tracing performance when using fast-build modes.
+///
+/// # Arguments
+///
+/// * `meshlet_vertices` and `meshlet_triangles`: must refer to meshlet data; when [`build_meshlets`](crate::cluster::build_meshlets) is used, these need to be computed from [Meshlet::vertex_offset](crate::cluster::Meshlet::vertex_offset) and [Meshlet::triangle_offset](crate::cluster::Meshlet::triangle_offset)
+pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u8]) {
+    optimize_meshlet_inner(meshlet_vertices, meshlet_triangles, 0);
+}
+
+/// Experimental: Reorders meshlet vertices and triangles to maximize locality, with higher levels resulting in smaller compressed size at the cost of optimization time.
+///
+/// # Arguments
+///
+/// * `level`: should be in the range `0..=9` with 0 equivalent to [optimize_meshlet] and 9 being the slowest; the sweet spot for compression ratio is around 3
+#[cfg(feature = "experimental")]
+pub fn optimize_meshlet_level(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u8], level: u32) {
+    optimize_meshlet_inner(meshlet_vertices, meshlet_triangles, level);
 }
 
 /// Experimental: Extracts meshlet-local vertex and triangle indices from absolute cluster indices.
