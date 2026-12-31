@@ -165,9 +165,49 @@ fn encode_vertices(ctrl: &mut [u8], data: &mut [u8], vertices: &[u32]) -> usize 
     offset
 }
 
+/// Vertex reference type supported by [decode_meshlet].
+pub trait MeshletVertex: Copy {
+    /// Converts a 32-bit vertex reference; the upper bits are discarded if the type is smaller.
+    fn from_index(index: u32) -> Self;
+}
+
+impl MeshletVertex for u32 {
+    fn from_index(index: u32) -> Self {
+        index
+    }
+}
+
+impl MeshletVertex for u16 {
+    fn from_index(index: u32) -> Self {
+        index as u16
+    }
+}
+
+/// Triangle type supported by [decode_meshlet].
+pub trait MeshletTriangle: Copy {
+    /// Converts a triangle packed as `a | (b << 8) | (c << 16)`.
+    fn from_packed(triangle: u32) -> Self;
+}
+
+impl MeshletTriangle for u32 {
+    fn from_packed(triangle: u32) -> Self {
+        triangle
+    }
+}
+
+impl MeshletTriangle for [u8; 3] {
+    fn from_packed(triangle: u32) -> Self {
+        [
+            triangle as u8,
+            (triangle >> 8) as u8,
+            (triangle >> 16) as u8,
+        ]
+    }
+}
+
 /// Decodes `triangles` using `buffer[extra..]`, returns the offset of the first byte that wasn't read.
-fn decode_triangles(
-    triangles: &mut [u32],
+fn decode_triangles<T: MeshletTriangle>(
+    triangles: &mut [T],
     codes: &[u8],
     buffer: &[u8],
     mut extra: usize,
@@ -218,7 +258,7 @@ fn decode_triangles(
         };
 
         // output triangle is stored without extra edge vertex (0xcbac => 0xcba)
-        *triangle = tri >> 8;
+        *triangle = T::from_packed(tri >> 8);
 
         fifo[2] = fifo[1];
         fifo[1] = fifo[0];
@@ -229,8 +269,8 @@ fn decode_triangles(
 }
 
 /// Decodes `vertices` using `buffer[data..]`, returns the offset of the first byte that wasn't read.
-fn decode_vertices(
-    vertices: &mut [u32],
+fn decode_vertices<V: MeshletVertex>(
+    vertices: &mut [V],
     ctrl: &[u8],
     buffer: &[u8],
     mut data: usize,
@@ -255,7 +295,7 @@ fn decode_vertices(
         let d = (v >> 1) ^ (v & 1).wrapping_neg();
         let r = last.wrapping_add(d).wrapping_add(1);
 
-        *vertex = r;
+        *vertex = V::from_index(r);
 
         data += LENGTHS[code];
         last = r;
@@ -327,7 +367,11 @@ pub fn encode_meshlet(buffer: &mut [u8], vertices: &[u32], triangles: &[u8]) -> 
 }
 
 /// Experimental: Meshlet decoder (work in progress; data format and APIs are subject to change)
-pub fn decode_meshlet(vertices: &mut [u32], triangles: &mut [u32], buffer: &[u8]) -> Result<(), DecodeError> {
+pub fn decode_meshlet<V, T>(vertices: &mut [V], triangles: &mut [T], buffer: &[u8]) -> Result<(), DecodeError>
+where
+    V: MeshletVertex,
+    T: MeshletTriangle,
+{
     assert!(triangles.len() <= 256 && vertices.len() <= 256);
 
     // layout must match encoding
@@ -355,4 +399,9 @@ pub fn decode_meshlet(vertices: &mut [u32], triangles: &mut [u32], buffer: &[u8]
     } else {
         Err(DecodeError::ExtraBytes)
     }
+}
+
+/// Experimental: Meshlet decoder (work in progress; data format and APIs are subject to change)
+pub fn decode_meshlet_raw(vertices: &mut [u32], triangles: &mut [u32], buffer: &[u8]) -> Result<(), DecodeError> {
+    decode_meshlet(vertices, triangles, buffer)
 }

@@ -393,6 +393,37 @@ fn encode_index_sequence1(data: &[u32], vertex_count: usize, desc: char) {
 }
 
 #[cfg(feature = "experimental")]
+fn validate_decode_meshlet<V, T>(data: &[u8], vertices: &[u32], triangles: &[u8], unpack: impl Fn(&T) -> u32)
+where
+    V: MeshletVertex + Default + Debug + PartialEq,
+    T: MeshletTriangle + Default,
+{
+    let mut rv = [V::default(); 256];
+    let mut rt = [T::default(); 256];
+    let rv = &mut rv[..vertices.len()];
+    let rt = &mut rt[..triangles.len() / 3];
+
+    let rc = decode_meshlet(rv, rt, data);
+    assert!(rc.is_ok());
+
+    for (r, v) in rv.iter().zip(vertices) {
+        assert_eq!(*r, V::from_index(*v));
+    }
+
+    for (tri, abc) in rt.iter().zip(triangles.as_chunks::<3>().0) {
+        let [a, b, c] = *abc;
+
+        let tri = unpack(tri);
+
+        let abc = u32::from_le_bytes([a, b, c, 0]);
+        let bca = u32::from_le_bytes([b, c, a, 0]);
+        let cba = u32::from_le_bytes([c, a, b, 0]);
+
+        assert!(tri == abc || tri == bca || tri == cba);
+    }
+}
+
+#[cfg(feature = "experimental")]
 fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reorder: bool) {
     let max_meshlets = build_meshlets_bound(mesh.indices.len(), max_vertices, max_triangles);
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
@@ -452,24 +483,13 @@ fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reord
         packed.extend((mbs as u16).to_le_bytes());
         packed.extend(&cbuf[..mbs]);
 
-        let mut rv = [0u32; 256];
-        let mut rt = [0u32; 256];
-        let rv = &mut rv[..vertices.len()];
-        let rt = &mut rt[..triangles.len() / 3];
-        let rc = decode_meshlet(rv, rt, &cbuf[..mbs]);
-        assert!(rc.is_ok());
+        let data = &cbuf[..mbs];
+        let unpack = |t: &[u8; 3]| u32::from_le_bytes([t[0], t[1], t[2], 0]);
 
-        assert_eq!(rv, vertices);
-
-        for (tri, abc) in rt.iter().zip(triangles.as_chunks::<3>().0) {
-            let [a, b, c] = *abc;
-
-            let abc = u32::from_le_bytes([a, b, c, 0]);
-            let bca = u32::from_le_bytes([b, c, a, 0]);
-            let cba = u32::from_le_bytes([c, a, b, 0]);
-
-            assert!(*tri == abc || *tri == bca || *tri == cba);
-        }
+        validate_decode_meshlet::<u32, u32>(data, vertices, triangles, |t| *t);
+        validate_decode_meshlet::<u32, [u8; 3]>(data, vertices, triangles, unpack);
+        validate_decode_meshlet::<u16, u32>(data, vertices, triangles, |t| *t);
+        validate_decode_meshlet::<u16, [u8; 3]>(data, vertices, triangles, unpack);
 
         mbst += mbs;
     }
@@ -508,7 +528,7 @@ fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reord
         let mut p = &packed[..];
         for _ in 0..meshlets.len() {
             let size = u16::from_le_bytes([p[2], p[3]]) as usize;
-            let _ = decode_meshlet(&mut rv[..p[0] as usize], &mut rt[..p[1] as usize], &p[4..4 + size]);
+            let _ = decode_meshlet_raw(&mut rv[..p[0] as usize], &mut rt[..p[1] as usize], &p[4..4 + size]);
             p = &p[4 + size..];
         }
 
