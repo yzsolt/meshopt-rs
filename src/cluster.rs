@@ -24,7 +24,6 @@ const MESHLET_MAX_SEEDS: usize = 256;
 const MESHLET_ADD_SEEDS: usize = 4;
 
 /// To avoid excessive recursion for malformed inputs, we limit the maximum depth of the tree
-#[cfg(feature = "experimental")]
 const MESHLET_MAX_TREE_DEPTH: i32 = 50;
 
 /// Bounds returned by `compute_cluster/meshlet_bounds`.
@@ -649,14 +648,12 @@ fn kd_tree_nearest<Point>(
     }
 }
 
-#[cfg(feature = "experimental")]
 #[derive(Clone, Default)]
 struct BvhBox {
     min: [f32; 3],
     max: [f32; 3],
 }
 
-#[cfg(feature = "experimental")]
 fn box_merge(box_: &mut BvhBox, other: &BvhBox) -> f32 {
     for k in 0..3 {
         box_.min[k] = if other.min[k] < box_.min[k] {
@@ -677,7 +674,6 @@ fn box_merge(box_: &mut BvhBox, other: &BvhBox) -> f32 {
     sx * sy + sx * sz + sy * sz
 }
 
-#[cfg(feature = "experimental")]
 #[inline(always)]
 fn radix_float(v: u32) -> u32 {
     // if sign bit is 0, flip sign bit
@@ -686,7 +682,6 @@ fn radix_float(v: u32) -> u32 {
     v ^ mask
 }
 
-#[cfg(feature = "experimental")]
 fn compute_histogram(hist: &mut [[u32; 3]; 1024], data: &[f32]) {
     // compute 3 10-bit histograms in parallel (dropping 2 LSB)
     for v in data {
@@ -713,7 +708,6 @@ fn compute_histogram(hist: &mut [[u32; 3]; 1024], data: &[f32]) {
     assert!(sum.iter().all(|s| *s as usize == data.len()));
 }
 
-#[cfg(feature = "experimental")]
 fn radix_pass(destination: &mut [u32], source: &[u32], keys: &[f32], hist: &mut [[u32; 3]; 1024], pass: usize) {
     let bitoff = pass * 10 + 2; // drop 2 LSB to be able to use 3 10-bit passes
 
@@ -726,7 +720,6 @@ fn radix_pass(destination: &mut [u32], source: &[u32], keys: &[f32], hist: &mut 
     }
 }
 
-#[cfg(feature = "experimental")]
 fn bvh_prepare<V>(boxes: &mut [BvhBox], centroids: &mut [f32], indices: &[u32], face_count: usize, vertices: &[V])
 where
     V: Vertex,
@@ -755,7 +748,6 @@ where
     }
 }
 
-#[cfg(feature = "experimental")]
 fn bvh_count_vertices(order: &[u32], used: &mut [i16], indices: &[u32], mut out: Option<&mut [u32]>) -> usize {
     // count number of unique vertices
     let mut used_vertices = 0;
@@ -790,7 +782,6 @@ fn bvh_count_vertices(order: &[u32], used: &mut [i16], indices: &[u32], mut out:
     used_vertices
 }
 
-#[cfg(feature = "experimental")]
 fn bvh_pack_leaf(boundary: &mut [u8]) {
     // mark meshlet boundary for future reassembly
     assert!(!boundary.is_empty());
@@ -799,7 +790,6 @@ fn bvh_pack_leaf(boundary: &mut [u8]) {
     boundary[1..].fill(0);
 }
 
-#[cfg(feature = "experimental")]
 fn bvh_pack_tail(
     boundary: &mut [u8],
     order: &[u32],
@@ -832,7 +822,6 @@ fn bvh_pack_tail(
     }
 }
 
-#[cfg(feature = "experimental")]
 fn bvh_divisible(count: usize, min: usize, max: usize) -> bool {
     // count is representable as a sum of values in [min..max] if if it in range of [k*min..k*min+k*(max-min)]
     // equivalent to ceil(count / max) <= floor(count / min), but the form below allows using idiv (see nv_cluster_builder)
@@ -844,7 +833,6 @@ fn bvh_divisible(count: usize, min: usize, max: usize) -> bool {
     }
 }
 
-#[cfg(feature = "experimental")]
 fn bvh_compute_area(areas: &mut [f32], boxes: &[BvhBox], order: &[u32]) {
     let count = order.len();
 
@@ -860,7 +848,6 @@ fn bvh_compute_area(areas: &mut [f32], boxes: &[BvhBox], order: &[u32]) {
     }
 }
 
-#[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
 fn bvh_pivot(
     areas: &[f32],
@@ -924,7 +911,6 @@ fn bvh_pivot(
     bestsplit
 }
 
-#[cfg(feature = "experimental")]
 fn bvh_partition(target: &mut [u32], order: &[u32], sides: &[u8], split: usize) {
     let mut l = 0;
     let mut r = split;
@@ -941,7 +927,6 @@ fn bvh_partition(target: &mut [u32], order: &[u32], sides: &[u8], split: usize) 
 }
 
 /// Scratch memory used by `bvh_split`; the contents aren't preserved between the calls
-#[cfg(feature = "experimental")]
 struct BvhScratch {
     /// 2 floats per triangle for pivoting
     areas: Vec<f32>,
@@ -951,7 +936,6 @@ struct BvhScratch {
     sides: Vec<u8>,
 }
 
-#[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
 fn bvh_split(
     boxes: &[BvhBox],
@@ -1393,39 +1377,8 @@ fn select_seed_triangle(
 /// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`)
 /// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency
 /// * `split_factor`: should be set to a non-negative value; when greater than 0, clusters that have large bounds may be split unless they are under the `min_triangles` threshold
-#[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
 pub fn build_meshlets_flex<V>(
-    meshlets: &mut [Meshlet],
-    meshlet_vertices: &mut [u32],
-    meshlet_triangles: &mut [u8],
-    indices: &[u32],
-    vertices: &[V],
-    max_vertices: usize,
-    min_triangles: usize,
-    max_triangles: usize,
-    cone_weight: f32,
-    split_factor: f32,
-) -> usize
-where
-    V: Vertex,
-{
-    build_meshlets_inner(
-        meshlets,
-        meshlet_vertices,
-        meshlet_triangles,
-        indices,
-        vertices,
-        max_vertices,
-        min_triangles,
-        max_triangles,
-        cone_weight,
-        split_factor,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_meshlets_inner<V>(
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
     meshlet_triangles: &mut [u8],
@@ -1693,7 +1646,7 @@ pub fn build_meshlets<V>(
 where
     V: Vertex,
 {
-    build_meshlets_inner(
+    build_meshlets_flex(
         meshlets,
         meshlet_vertices,
         meshlet_triangles,
@@ -1718,7 +1671,6 @@ where
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case is `indices.len()` elements
 /// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`)
 /// * `fill_weight`: allows to prioritize clusters that are closer to maximum size at some cost to SAH quality; 0.5 is a safe default
-#[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
 pub fn build_meshlets_spatial<V>(
     meshlets: &mut [Meshlet],
@@ -2345,7 +2297,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_meshlets_flex() {
         // two tetrahedrons far apart
         #[rustfmt::skip]
@@ -2394,7 +2345,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_meshlets_spatial() {
         // two tetrahedrons far apart
         #[rustfmt::skip]
@@ -2445,7 +2395,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_meshlets_spatial_deep() {
         const N: usize = 400;
         const MAX_VERTICES: usize = 4;

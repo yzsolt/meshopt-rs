@@ -1047,7 +1047,6 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
 
     // note: should be set to 0 unless cone culling is used at runtime!
     const CONE_WEIGHT: f32 = 0.25;
-    #[cfg(feature = "experimental")]
     let split_factor = if flex { 2.0 } else { 0.0 };
 
     // note: input mesh is assumed to be optimized for vertex cache and vertex fetch
@@ -1068,9 +1067,6 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
             max_triangles,
         )
     } else if flex {
-        #[cfg(not(feature = "experimental"))]
-        unreachable!("flexible cluster sizing is experimental");
-        #[cfg(feature = "experimental")]
         build_meshlets_flex(
             &mut meshlets,
             &mut meshlet_vertices,
@@ -1084,9 +1080,6 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
             split_factor,
         )
     } else if spatial {
-        #[cfg(not(feature = "experimental"))]
-        unreachable!("raytracing optimized clusters are experimental");
-        #[cfg(feature = "experimental")]
         build_meshlets_spatial(
             &mut meshlets,
             &mut meshlet_vertices,
@@ -1628,11 +1621,9 @@ fn process(mesh: &Mesh) {
     meshlets(&copy, /* scan= */ true, false, false, false);
     meshlets(&copy, /* scan= */ false, false, false, false);
     meshlets(&copy, /* scan= */ false, /* uniform= */ true, false, false);
-    #[cfg(feature = "experimental")]
     meshlets(
         &copy, /* scan= */ false, /* uniform= */ false, /* flex= */ true, false,
     );
-    #[cfg(feature = "experimental")]
     meshlets(
         &copy, /* scan= */ false, /* uniform= */ true, /* flex= */ false, /* spatial= */ true,
     );
