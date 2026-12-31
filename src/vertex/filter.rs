@@ -386,6 +386,9 @@ macro_rules! encode_filter_color_scalar_impl {
             let fcg = (fg - tmp) / 2;
             let fy = tmp + fcg;
 
+            // validate that R/G/B can be reconstructed with K bit integers
+            assert!((((fy + fco - fcg) | (fy + fcg) | (fy - fco - fcg)) as u32) < (1 << $bits));
+
             // alpha: K-1-bit encoding with high bit set to 1
             let fa = quantize_unorm(c[3], $bits as i32 - 1) | (1 << ($bits - 1));
 
