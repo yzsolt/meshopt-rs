@@ -10,6 +10,7 @@ use meshopt_rs::{
     Stream,
     cluster::{Meshlet, build_meshlets, build_meshlets_bound, compute_cluster_bounds, optimize_meshlet},
     index::generator::generate_vertex_remap_multi,
+    partition::partition_clusters,
     simplify::{SimplificationOptions, simplify, simplify_with_attributes},
     vertex::Vertex,
 };
@@ -150,23 +151,42 @@ fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
     clusters
 }
 
-fn partition(clusters: &[Cluster], pending: &[i32], _remap: &[u32]) -> Vec<Vec<i32>> {
-    let mut result = Vec::new();
+fn partition(clusters: &[Cluster], pending: &[i32], remap: &[u32]) -> Vec<Vec<i32>> {
+    let mut cluster_counts = vec![0u32; pending.len()];
 
-    let mut last_indices = 0;
-
-    // rough merge; while clusters are approximately spatially ordered, this should use a proper partitioning algorithm
+    let mut total_index_count = 0;
     for p in pending {
-        if result.is_empty() || last_indices + clusters[*p as usize].indices.len() > CLUSTER_SIZE * GROUP_SIZE * 3 {
-            result.push(Vec::new());
-            last_indices = 0;
-        }
-
-        result.last_mut().unwrap().push(*p);
-        last_indices += clusters[*p as usize].indices.len();
+        total_index_count += clusters[*p as usize].indices.len();
     }
 
-    result
+    let mut cluster_indices = Vec::with_capacity(total_index_count);
+
+    for (p, cluster_count) in pending.iter().zip(cluster_counts.iter_mut()) {
+        let cluster = &clusters[*p as usize];
+
+        *cluster_count = cluster.indices.len() as u32;
+
+        for index in &cluster.indices {
+            cluster_indices.push(remap[*index as usize]);
+        }
+    }
+
+    let mut cluster_part = vec![0u32; pending.len()];
+    let partition_count = partition_clusters(
+        &mut cluster_part,
+        &cluster_indices,
+        &cluster_counts,
+        remap.len(),
+        GROUP_SIZE,
+    );
+
+    let mut partitions = vec![Vec::with_capacity(GROUP_SIZE + 4); partition_count];
+
+    for (p, part) in pending.iter().zip(&cluster_part) {
+        partitions[*part as usize].push(*p);
+    }
+
+    partitions
 }
 
 fn lock_boundary(locks: &mut [bool], groups: &[Vec<i32>], clusters: &[Cluster], remap: &[u32]) {
@@ -307,7 +327,7 @@ fn measure_unique(used: &mut [i32], indices: &[u32], locks: Option<&[bool]>) -> 
 
     for index in indices {
         let v = *index as usize;
-        vertices += (used[v] != 0 && locks.is_none_or(|locks| !locks[v])) as usize;
+        vertices += (used[v] != 0 && locks.is_none_or(|locks| locks[v])) as usize;
         used[v] = 0;
     }
 

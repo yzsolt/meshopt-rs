@@ -9,6 +9,8 @@ use meshopt_rs::index::generator::*;
 use meshopt_rs::index::sequence::*;
 use meshopt_rs::index::*;
 use meshopt_rs::overdraw::*;
+#[cfg(feature = "experimental")]
+use meshopt_rs::partition::*;
 use meshopt_rs::quantize::*;
 use meshopt_rs::simplify::*;
 use meshopt_rs::spatial_order::*;
@@ -880,12 +882,13 @@ fn simplify_mesh_complete(mesh: &Mesh) {
 
 #[cfg(feature = "experimental")]
 fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
-    // note: we use clusters that are larger than normal to give simplifier room to work; in practice you'd use cluster groups merged from smaller clusters and build a cluster DAG
-    const MAX_VERTICES: usize = 255;
-    const MAX_TRIANGLES: usize = 512;
+    const MAX_VERTICES: usize = 64;
+    const MAX_TRIANGLES: usize = 64;
+    const TARGET_GROUP_SIZE: usize = 8;
 
     let start = Instant::now();
 
+    // build clusters (meshlets) out of the mesh
     let max_meshlets = build_meshlets_bound(mesh.indices.len(), MAX_VERTICES, MAX_TRIANGLES);
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
     let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
@@ -905,61 +908,127 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
 
     let middle = Instant::now();
 
+    // partition clusters in groups; each group will be simplified separately and the boundaries between groups will be preserved
+    let mut cluster_indices = Vec::with_capacity(mesh.indices.len()); // slight underestimate, vector should realloc once
+    let mut cluster_sizes = vec![0u32; meshlets.len()];
+
+    for (m, cluster_size) in meshlets.iter().zip(cluster_sizes.iter_mut()) {
+        for j in 0..m.triangle_count * 3 {
+            cluster_indices.push(
+                meshlet_vertices
+                    [m.vertex_offset as usize + meshlet_triangles[(m.triangle_offset + j) as usize] as usize],
+            );
+        }
+
+        *cluster_size = m.triangle_count * 3;
+    }
+
+    // makes sure clusters are partitioned using position-only adjacency
+    let position_stream = Stream::from_slice_with_subset(&mesh.vertices, 0..std::mem::size_of::<f32>() * 3);
+    let cluster_indices_copy = cluster_indices.clone();
+    generate_shadow_index_buffer(&mut cluster_indices, &cluster_indices_copy, &position_stream);
+
+    let mut partition = vec![0u32; meshlets.len()];
+    let partition_count = partition_clusters(
+        &mut partition,
+        &cluster_indices,
+        &cluster_sizes,
+        mesh.vertices.len(),
+        TARGET_GROUP_SIZE,
+    );
+
+    // convert partitions to linked lists to make it easier to iterate over (vectors of vectors would work too)
+    let mut partnext = vec![-1i32; meshlets.len()];
+    let mut partlast = vec![-1i32; partition_count];
+
+    for i in 0..meshlets.len() {
+        let part = partition[i] as usize;
+
+        if partlast[part] >= 0 {
+            partnext[partlast[part] as usize] = i as i32;
+        }
+
+        partlast[part] = i as i32;
+        partnext[i] = -1;
+    }
+
+    let parttime = Instant::now();
+
     let scale = simplify_scale(&mesh.vertices);
 
     let mut lod = Vec::with_capacity(mesh.indices.len());
 
     let mut error: f32 = 0.0;
 
-    for m in meshlets.iter() {
-        let cluster_offset = lod.len();
-
-        for j in 0..m.triangle_count * 3 {
-            lod.push(
-                meshlet_vertices
-                    [m.vertex_offset as usize + meshlet_triangles[m.triangle_offset as usize + j as usize] as usize],
-            );
+    for i in 0..meshlets.len() {
+        if partlast[partition[i] as usize] < 0 {
+            continue; // part of a group that was already processed
         }
 
+        // mark group as processed
+        partlast[partition[i] as usize] = -1;
+
+        let group_offset = lod.len();
+
+        let mut j = i as i32;
+        while j >= 0 {
+            let m = &meshlets[j as usize];
+
+            for k in 0..m.triangle_count * 3 {
+                lod.push(
+                    meshlet_vertices
+                        [m.vertex_offset as usize + meshlet_triangles[(m.triangle_offset + k) as usize] as usize],
+                );
+            }
+
+            j = partnext[j as usize];
+        }
+
+        let group_triangles = (lod.len() - group_offset) / 3;
+
+        // simplify the group, preserving the border vertices
+        // note: this technically also locks the exterior border; a full mesh analysis (see nanite.rs / lock_boundary) would work better for some meshes
         let options = SimplificationOptions::SimplifyLockBorder
             | SimplificationOptions::SimplifySparse
             | SimplificationOptions::SimplifyErrorAbsolute;
 
-        let index_count = m.triangle_count as usize * 3;
-        let mut dest = vec![0u32; index_count];
+        let mut dest = vec![0u32; group_triangles * 3];
 
-        let cluster_target_error = 1e-2 * scale;
-        let cluster_target = (m.triangle_count as f32 * threshold) as usize * 3;
-        let mut cluster_error = 0.0;
+        let group_target_error = 1e-2 * scale;
+        let group_target = (group_triangles as f32 * threshold) as usize * 3;
+        let mut group_error = 0.0;
 
-        let cluster_size = simplify(
+        let group_size = simplify(
             &mut dest,
-            &lod[cluster_offset..cluster_offset + index_count],
+            &lod[group_offset..],
             &mesh.vertices,
-            cluster_target,
-            cluster_target_error,
+            group_target,
+            group_target_error,
             options,
-            Some(&mut cluster_error),
+            Some(&mut group_error),
         );
 
-        lod[cluster_offset..cluster_offset + cluster_size].copy_from_slice(&dest[0..cluster_size]);
+        lod[group_offset..group_offset + group_size].copy_from_slice(&dest[0..group_size]);
 
-        error = error.max(cluster_error);
+        error = error.max(group_error);
 
-        // simplified cluster is available in lod[cluster_offset..cluster_offset + cluster_size]
-        lod.resize(cluster_offset + cluster_size, 0);
+        // simplified group is available in lod[group_offset..group_offset + group_size]
+        lod.truncate(group_offset + group_size);
     }
 
     let end = Instant::now();
 
     println!(
-        "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec, clusterized in {:.2} msec",
+        "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec, clusterized in {:.2} msec, partitioned in {:.2} msec ({} clusters in {} groups)",
         "SimplifyN", // N for Nanite
         mesh.indices.len() / 3,
         lod.len() / 3,
         error / scale * 100.0,
-        (end - middle).as_micros() as f64 / 1000.0,
-        (middle - start).as_micros() as f64 / 1000.0
+        (end - parttime).as_micros() as f64 / 1000.0,
+        (middle - start).as_micros() as f64 / 1000.0,
+        (parttime - middle).as_micros() as f64 / 1000.0,
+        meshlets.len(),
+        partition_count
     );
 }
 
@@ -1563,8 +1632,9 @@ fn process(mesh: &Mesh) {
     spatial_sort_mesh_triangles(mesh);
 }
 
-fn process_dev(mesh: &Mesh) {
-    meshlets(mesh, false, false);
+fn process_dev(#[allow(unused)] mesh: &Mesh) {
+    #[cfg(feature = "experimental")]
+    simplify_mesh_clusters(mesh, 0.2);
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {
