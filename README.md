@@ -15,7 +15,7 @@ All core `meshoptimizer` v1.0 features are supported, except:
 - [WASM support](https://github.com/yzsolt/meshopt-rs/issues/2)
 - `gltfpack`: support is not planned currently
 
-Experimental features (hidden behind `MESHOPTIMIZER_EXPERIMENTAL` in the original implementation) can be enabled with the `experimental` Cargo feature. There are no such features currently, as the original implementation marked all of them as stable for v1.0.
+Experimental features (hidden behind `MESHOPTIMIZER_EXPERIMENTAL` in the original implementation) can be enabled with the `experimental` Cargo feature. It doesn't gate anything currently, as the original implementation has no experimental functions in v1.0. Experimental flags, like `SimplifyPermissive`, are always available and marked in their documentation.
 
 ## Performance
 

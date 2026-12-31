@@ -42,7 +42,7 @@ After porting an upstream commit, compare the demo output with the C++ one built
 
 ## Cargo features
 
-- `experimental` mirrors upstream's `MESHOPTIMIZER_EXPERIMENTAL`. It gates nothing currently, since upstream marked everything as stable for v1.0, but it's kept for users who enable it and for later experimental functions. New ones should be gated together with their tests, so code has to build with and without it.
+- `experimental` mirrors upstream's `MESHOPTIMIZER_EXPERIMENTAL`. It gates nothing currently, since upstream has no experimental functions in v1.0, but it's kept because later versions add new ones. Those should be gated together with their tests, so code has to build with and without it. Experimental flags (e.g. `SimplifyPermissive`) aren't gated, only marked with "Experimental:" in their doc comments, as upstream does.
 - `trace` prints simplifier diagnostics.
 
 ## Architecture
