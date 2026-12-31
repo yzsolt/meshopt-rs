@@ -392,7 +392,7 @@ macro_rules! encode_filter_color_scalar_impl {
             assert!((((fy + fco - fcg) | (fy + fcg) | (fy - fco - fcg)) as u32) < (1 << $bits));
 
             // alpha: K-1-bit encoding with high bit set to 1
-            let fa = quantize_unorm(c[3], $bits as i32 - 1) | (1 << ($bits - 1));
+            let fa = (quantize_unorm(c[3], $bits as i32) >> 1) | (1 << ($bits - 1));
 
             dest[0] = fy as $data_type;
             dest[1] = fco as $data_type;
