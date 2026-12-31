@@ -7,12 +7,14 @@
 // For reference, see the original Nanite paper:
 // Brian Karis. Nanite: A Deep Dive. 2021
 
+#[cfg(not(feature = "experimental"))]
+use meshopt_rs::cluster::optimize_meshlet;
 #[cfg(feature = "experimental")]
-use meshopt_rs::meshlet::utils::extract_meshlet_indices;
+use meshopt_rs::meshlet::utils::{extract_meshlet_indices, optimize_meshlet_level};
 use meshopt_rs::{
     cluster::{
         Meshlet, build_meshlets_bound, build_meshlets_flex, build_meshlets_spatial, compute_cluster_bounds,
-        compute_sphere_bounds, optimize_meshlet,
+        compute_sphere_bounds,
     },
     index::generator::generate_position_remap,
     partition::partition_clusters,
@@ -71,6 +73,7 @@ pub struct ClodConfig {
 
     // should ClodCluster::indices be optimized for locality; helps with rasterization performance and ray tracing performance in fast-build modes
     pub optimize_clusters: bool,
+    pub optimize_clusters_level: u32,
 }
 
 pub struct ClodMesh<'a, V, const ATTR_COUNT: usize> {
@@ -209,9 +212,16 @@ fn clusterize(config: &ClodConfig, vertices: &[impl Vertex], indices: &[u32]) ->
 
     for meshlet in &meshlets {
         if config.optimize_clusters {
+            #[cfg(not(feature = "experimental"))]
             optimize_meshlet(
                 meshlet.vertices_mut(&mut meshlet_vertices),
                 meshlet.triangles_mut(&mut meshlet_triangles),
+            );
+            #[cfg(feature = "experimental")]
+            optimize_meshlet_level(
+                meshlet.vertices_mut(&mut meshlet_vertices),
+                meshlet.triangles_mut(&mut meshlet_triangles),
+                config.optimize_clusters_level,
             );
         }
 
@@ -543,6 +553,7 @@ pub fn clod_default_config(max_triangles: usize) -> ClodConfig {
         cluster_split_factor: 2.0,
 
         optimize_clusters: true,
+        optimize_clusters_level: 1,
 
         simplify_ratio: 0.5,
         simplify_threshold: 0.85,
