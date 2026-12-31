@@ -56,7 +56,7 @@ Upstream's C++ files map to modules here, with functions losing the `meshopt_` p
 | `vcacheoptimizer` + `indexanalyzer` | `vertex::cache` |
 | `vfetchoptimizer` + `indexanalyzer` | `vertex::fetch` |
 | `overdrawoptimizer` + `rasterizer` | `overdraw` |
-| `meshletcodec` | `meshlet::codec` |
+| `meshletcodec`, `meshletutils` | `meshlet::codec`, `meshlet::utils` (functions that used to be in `clusterizer` are re-exported from `cluster`) |
 | `clusterizer`, `partition`, `simplifier`, `spatialorder`, `stripifier`, `quantization` | `cluster`, `partition`, `simplify`, `spatial_order`, `stripify`, `quantize` |
 
 Upstream's raw pointer + stride parameters are replaced by two abstractions:

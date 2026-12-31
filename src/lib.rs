@@ -10,7 +10,6 @@
 pub mod cluster;
 mod hash;
 pub mod index;
-#[cfg(feature = "experimental")]
 pub mod meshlet;
 pub mod overdraw;
 pub mod partition;
