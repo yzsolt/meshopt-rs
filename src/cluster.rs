@@ -156,6 +156,17 @@ fn build_triangle_adjacency_sparse(adjacency: &mut TriangleAdjacency, indices: &
     }
 }
 
+fn clear_used(used: &mut [i16], vertex_count: usize, indices: &[u32]) {
+    // for sparse inputs, it's faster to only clear vertices referenced by the index buffer
+    if vertex_count <= indices.len() {
+        used.fill(UNUSED);
+    } else {
+        for index in indices {
+            used[*index as usize] = UNUSED;
+        }
+    }
+}
+
 fn compute_bounding_sphere<Point>(points: &[Point], radii: Option<&[f32]>, axis_count: usize) -> [f32; 4]
 where
     Point: Vertex,
@@ -646,7 +657,7 @@ struct BvhBox {
 }
 
 #[cfg(feature = "experimental")]
-fn box_merge(box_: &mut BvhBox, other: &BvhBox) {
+fn box_merge(box_: &mut BvhBox, other: &BvhBox) -> f32 {
     for k in 0..3 {
         box_.min[k] = if other.min[k] < box_.min[k] {
             other.min[k]
@@ -659,11 +670,7 @@ fn box_merge(box_: &mut BvhBox, other: &BvhBox) {
             box_.max[k]
         };
     }
-}
 
-#[cfg(feature = "experimental")]
-#[inline(always)]
-fn box_surface(box_: &BvhBox) -> f32 {
     let sx = box_.max[0] - box_.min[0];
     let sy = box_.max[1] - box_.min[1];
     let sz = box_.max[2] - box_.min[2];
@@ -841,15 +848,15 @@ fn bvh_divisible(count: usize, min: usize, max: usize) -> bool {
 fn bvh_compute_area(areas: &mut [f32], boxes: &[BvhBox], order: &[u32]) {
     let count = order.len();
 
-    let mut accuml = boxes[order[0] as usize].clone();
-    let mut accumr = boxes[order[count - 1] as usize].clone();
+    let mut accuml = BvhBox {
+        min: [f32::MAX; 3],
+        max: [-f32::MAX; 3],
+    };
+    let mut accumr = accuml.clone();
 
     for i in 0..count {
-        box_merge(&mut accuml, &boxes[order[i] as usize]);
-        box_merge(&mut accumr, &boxes[order[count - 1 - i] as usize]);
-
-        areas[i] = box_surface(&accuml);
-        areas[i + count] = box_surface(&accumr);
+        areas[i] = box_merge(&mut accuml, &boxes[order[i] as usize]);
+        areas[i + count] = box_merge(&mut accumr, &boxes[order[count - 1 - i] as usize]);
     }
 }
 
@@ -1129,7 +1136,8 @@ pub fn build_meshlets_scan(
     assert!((1..=MESHLET_MAX_TRIANGLES).contains(&max_triangles));
 
     // index of the vertex in the meshlet, `UNUSED` if the vertex isn't used
-    let mut used = vec![UNUSED; vertex_count];
+    let mut used = vec![0; vertex_count];
+    clear_used(&mut used, vertex_count, indices);
 
     let mut meshlet = Meshlet::default();
     let mut meshlet_offset = 0;
@@ -1483,7 +1491,8 @@ where
     }
 
     // index of the vertex in the meshlet, `UNUSED` if the vertex isn't used
-    let mut used = vec![UNUSED; vertices.len()];
+    let mut used = vec![0; vertices.len()];
+    clear_used(&mut used, vertices.len(), indices);
 
     // initial seed triangle is the one closest to the corner
     let mut initial_seed = None;
@@ -1762,7 +1771,8 @@ where
     }
 
     // index of the vertex in the meshlet, `UNUSED` if the vertex isn't used
-    let mut used = vec![UNUSED; vertices.len()];
+    let mut used = vec![0; vertices.len()];
+    clear_used(&mut used, vertices.len(), indices);
 
     let mut boundary = vec![0u8; face_count];
 
