@@ -380,6 +380,8 @@ where
     // merge and simplify clusters until we can't merge anymore
     while pending.len() > 1 {
         let groups = partition(&clusters, &pending, &remap);
+        let avg_group = pending.len() as f64 / groups.len() as f64;
+
         pending.clear();
 
         let mut retry = Vec::new();
@@ -491,7 +493,7 @@ where
 
         depth += 1;
         print!(
-            "lod {}: {} clusters ({:.1}% full, {:.1} tri/cl, {:.1} vtx/cl, {:.2} connected, {:.1} boundary), {} triangles",
+            "lod {}: {} clusters ({:.1}% full, {:.1} tri/cl, {:.1} vtx/cl, {:.2} connected, {:.1} boundary, {:.1} partition), {} triangles",
             depth,
             pending.len(),
             full_clusters as f64 * inv_clusters * 100.0,
@@ -499,6 +501,7 @@ where
             xformed_lod as f64 * inv_clusters,
             components_lod as f64 * inv_clusters,
             boundary_lod as f64 * inv_clusters,
+            avg_group,
             triangles
         );
         if stuck_clusters > 0 {

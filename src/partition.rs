@@ -1,7 +1,5 @@
 //! **Experimental** cluster partitioning
 
-const GROUP_SIZE_BIAS: u32 = 3;
-
 #[derive(Default)]
 struct ClusterAdjacency {
     offsets: Vec<u32>,
@@ -277,12 +275,14 @@ fn pick_group_to_merge(
     groups: &[ClusterGroup],
     id: i32,
     adjacency: &ClusterAdjacency,
-    max_group_size: usize,
+    max_partition_size: usize,
 ) -> Option<i32> {
     assert!(groups[id as usize].size > 0);
 
+    let group_rsqrt = 1.0 / (groups[id as usize].vertices as i32 as f32).sqrt();
+
     let mut best_group = None;
-    let mut best_score = 0;
+    let mut best_score = 0.0;
 
     let mut ci = id;
     while ci >= 0 {
@@ -293,14 +293,15 @@ fn pick_group_to_merge(
             }
 
             assert!(groups[other as usize].size > 0);
-            if (groups[id as usize].size + groups[other as usize].size) as usize > max_group_size {
+            if (groups[id as usize].size + groups[other as usize].size) as usize > max_partition_size {
                 continue;
             }
 
-            let mut score = count_shared(groups, id, other, adjacency);
+            let shared = count_shared(groups, id, other, adjacency);
+            let other_rsqrt = 1.0 / (groups[other as usize].vertices as i32 as f32).sqrt();
 
-            // favor smaller target groups
-            score += (max_group_size as u32 - groups[other as usize].size) * GROUP_SIZE_BIAS;
+            // normalize shared count by the expected boundary of each group (+ keeps scoring symmetric)
+            let score = shared as i32 as f32 * (group_rsqrt + other_rsqrt);
 
             if score > best_score {
                 best_group = Some(other);
@@ -333,6 +334,8 @@ pub fn partition_clusters(
 ) -> usize {
     assert!(target_partition_size > 0);
 
+    let max_partition_size = target_partition_size + target_partition_size * 3 / 8;
+
     let cluster_count = cluster_index_counts.len();
 
     let mut used = vec![0u8; vertex_count];
@@ -342,6 +345,8 @@ pub fn partition_clusters(
     let mut cluster_nextoffset = 0;
 
     for i in 0..cluster_count {
+        assert!(cluster_index_counts[i] > 0);
+
         cluster_offsets[i] = cluster_nextoffset;
         cluster_nextoffset += cluster_index_counts[i];
     }
@@ -405,12 +410,7 @@ pub fn partition_clusters(
             continue;
         }
 
-        let best_group = pick_group_to_merge(
-            &groups,
-            id as i32,
-            &adjacency,
-            target_partition_size + target_partition_size / 2,
-        );
+        let best_group = pick_group_to_merge(&groups, id as i32, &adjacency, max_partition_size);
 
         // we can't grow the group any more, emit as is
         let Some(best_group) = best_group else {
@@ -430,12 +430,15 @@ pub fn partition_clusters(
         groups[i].next = best_group;
 
         // update group sizes; note, the vertex update is an approximation which avoids recomputing the true size via count_total
-        // the estimate can become negative when a vertex is shared between many clusters, so it has to wrap
         let best_group = best_group as usize;
 
         groups[id].size += groups[best_group].size;
-        groups[id].vertices = groups[id].vertices.wrapping_add(groups[best_group].vertices);
-        groups[id].vertices = groups[id].vertices.wrapping_sub(shared);
+        groups[id].vertices += groups[best_group].vertices;
+        groups[id].vertices = if groups[id].vertices > shared {
+            groups[id].vertices - shared
+        } else {
+            1
+        };
 
         groups[best_group].size = 0;
         groups[best_group].vertices = 0;
@@ -508,7 +511,7 @@ mod test {
 
     #[test]
     fn test_partition_overlapping() {
-        // all clusters share all vertices, which makes the vertex estimate of merged groups negative
+        // all clusters share all vertices, so the vertex estimate of merged groups has to be clamped
         let ci = [0, 1, 2].repeat(8);
         let cc = [3; 8];
         let mut part = [!0; 8];
