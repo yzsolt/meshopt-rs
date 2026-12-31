@@ -9,7 +9,7 @@ use crate::hash::BuildNoopHasher;
 // https://docs.vulkan.org/spec/latest/_images/micromap-subd.svg
 // note that triangles 0 and 2 have the same winding as the source triangle, however triangles 1 (flipped)
 // and 3 (upright) have flipped winding; this is obvious from the level 2 subdivision in the diagram above
-fn get_level_size(level: u32, states: u32) -> usize {
+fn get_level_size(level: u8, states: u32) -> usize {
     // 1-bit 2-state or 2-bit 4-state per micro triangle, rounded up to whole bytes
     ((1usize << (level * 2)) * (states as usize >> 1) + 7) >> 3
 }
@@ -90,19 +90,19 @@ fn hash_update4(mut h: u32, key: impl Iterator<Item = u32>) -> u32 {
 #[derive(PartialEq, Eq)]
 struct TriangleOMM {
     uvs: [i32; 6],
-    level: u32,
+    level: u8,
 }
 
 impl Hash for TriangleOMM {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u32(hash_update4(self.level, self.uvs.iter().map(|v| *v as u32)));
+        state.write_u32(hash_update4(self.level as u32, self.uvs.iter().map(|v| *v as u32)));
     }
 }
 
 #[derive(PartialEq, Eq)]
 struct OMM<'a> {
     data: &'a [u8],
-    level: u32,
+    level: u8,
 }
 
 impl Hash for OMM<'_> {
@@ -110,7 +110,7 @@ impl Hash for OMM<'_> {
         let key = self.data;
         let size = key.len();
 
-        let mut h = self.level;
+        let mut h = self.level as u32;
 
         // MurmurHash2 for large keys, simple fold for small; note that size is a power of two
         if size < 4 {
@@ -280,7 +280,7 @@ fn rasterize_opacity1<const STATES: u32>(
 fn rasterize_opacity_rec<const STATES: u32>(
     result: &mut [u8],
     index: usize,
-    level: u32,
+    level: u8,
     edgeres: i32,
     c0: &[f32; 3],
     c1: &[f32; 3],
@@ -322,7 +322,7 @@ fn rasterize_opacity_rec<const STATES: u32>(
     rasterize_opacity_rec::<STATES>(result, index * 4 + 3, level - 1, edgeres, &c12, &c20, c2, texture);
 }
 
-fn get_special_index(data: &[u8], level: u32, states: u32) -> i32 {
+fn get_special_index(data: &[u8], level: u8, states: u32) -> i32 {
     let first = data[0] & if states == 2 { 1 } else { 3 };
     let special = -(1 + first as i32);
 
@@ -354,17 +354,28 @@ fn is_texture_size_valid(width: u32, height: u32) -> bool {
     (1..=16384).contains(&width) && (1..=16384).contains(&height)
 }
 
-/// Experimental: Opacity micromap generator
+/// Experimental: Computes a subdivision level for each input triangle, as well as deduplicating the triangles that reference the same UVs to reduce rasterization requests of opacity micromaps (OMMs).
+///
+/// Returns the number of OMM entries.
+///
+/// # Arguments
+///
+/// * `levels` and `sources`: must contain enough space for the worst case output (`indices.len() / 3` elements, one per resulting OMM entry)
+/// * `levels`: `levels[i]` will contain the subdivision level for entry `i`, with the total number of entries returned by the function; each entry should be rasterized from triangle index `sources[i]`
+/// * `omm_indices`: must contain enough space for the resulting OMM indices (`indices.len() / 3` elements, one per triangle)
+/// * `vertex_uvs`: texture coordinates of each vertex
+/// * `max_level`: specifies the maximum subdivision level (0..=12)
+/// * `target_edge`: can be 0; when > 0, triangle subdivision is adaptive and targets `target_edge`^2 texel area
 #[allow(clippy::too_many_arguments)]
 pub fn opacity_map_measure(
-    levels: &mut [u32],
+    levels: &mut [u8],
     sources: &mut [u32],
     omm_indices: &mut [i32],
     indices: &[u32],
     vertex_uvs: &[[f32; 2]],
     texture_width: u32,
     texture_height: u32,
-    max_level: u32,
+    max_level: u8,
     target_edge: f32,
 ) -> usize {
     assert!(indices.len().is_multiple_of(3));
@@ -391,7 +402,7 @@ pub fn opacity_map_measure(
             let levelf = if ratio > 1.0 { ratio } else { 1.0 }.log2();
 
             // round to nearest and clamp
-            level = ((levelf + 0.5) as u32).min(max_level);
+            level = ((levelf + 0.5) as u8).min(max_level);
         }
 
         // deduplicate rasterization requests based on UV
@@ -421,50 +432,28 @@ pub fn opacity_map_measure(
 }
 
 /// Experimental: Returns the size of the opacity data of a single micromap in bytes.
-pub fn opacity_map_entry_size(level: u32, states: u32) -> usize {
+pub fn opacity_map_entry_size(level: u8, states: u32) -> usize {
     assert!(level <= 12);
     assert!(states == 2 || states == 4);
 
     get_level_size(level, states)
 }
 
-/// Experimental: Opacity micromap generator
-pub fn opacity_map_preferred_mip(
-    level: u32,
-    uvs: &[[f32; 2]; 3],
-    texture_width: u32,
-    texture_height: u32,
-    quality: i32,
-) -> i32 {
-    assert!(level <= 12);
-    assert!(is_texture_size_valid(texture_width, texture_height));
-
-    let [uv0, uv1, uv2] = uvs;
-
-    let texture_area = texture_width as f32 * texture_height as f32;
-
-    // compute log2 of edge length (in texels)
-    let uvarea =
-        ((uv1[0] - uv0[0]) * (uv2[1] - uv0[1]) - (uv2[0] - uv0[0]) * (uv1[1] - uv0[1])).abs() * 0.5 * texture_area;
-    let uvedge = uvarea.sqrt() / (1 << level) as f32;
-    let levelf = if uvedge > 1.0 { uvedge } else { 1.0 }.log2();
-
-    // round and clamp
-    let mut mip = ((levelf - 0.5 - quality as f32 * 0.5) as i32).clamp(0, 16);
-
-    // ensure the selected mip is in range
-    while mip > 0 && (texture_width >> mip) == 0 && (texture_height >> mip) == 0 {
-        mip -= 1;
-    }
-
-    mip
-}
-
-/// Experimental: Opacity micromap generator
+/// Experimental: Rasterizes opacity state for a single triangle entry by sampling the alpha texture, using bilinear filtering and 0.5 alpha cutoff.
+///
+/// # Arguments
+///
+/// * `result`: should contain enough space for the output opacity data (which can be computed using [opacity_map_entry_size])
+/// * `level`: specifies the subdivision level (0..=12)
+/// * `states`: should be 2 for 2-state format (opaque/transparent) and 4 for 4-state format (opaque/transparent/unknown)
+/// * `uvs`: texture coordinates for each triangle corner; note that micromap data is sensitive to the corner order
+/// * `texture_data`: should start at the alpha channel of the first pixel, encoded as UNORM8
+/// * `texture_stride`: specifies the distance in bytes between consecutive pixels, e.g. 4 for RGBA input
+/// * `texture_pitch`: specifies the distance in bytes between consecutive rows, e.g. `4 * texture_width` for tightly packed RGBA input
 #[allow(clippy::too_many_arguments)]
 pub fn opacity_map_rasterize(
     result: &mut [u8],
-    level: u32,
+    level: u8,
     states: u32,
     uvs: &[[f32; 2]; 3],
     texture_data: &[u8],
@@ -502,6 +491,7 @@ pub fn opacity_map_rasterize(
         ((uv1[0] - uv0[0]) * (uv2[1] - uv0[1]) - (uv2[0] - uv0[0]) * (uv1[1] - uv0[1])).abs() * 0.5 * texture_area;
     let uvedge = uvarea.sqrt() / (1 << level) as f32;
 
+    // target ~2px distance between edge samples (assuming equilateral microtriangles)
     let edgeres = ((uvedge * 0.75) as i32).clamp(0, 7);
 
     // rasterize all micro triangles recursively, passing corner data down to reduce redundant sampling
@@ -514,10 +504,21 @@ pub fn opacity_map_rasterize(
     }
 }
 
-/// Experimental: Opacity micromap generator
+/// Experimental: Compacts and deduplicates opacity data, merging identical micromap entries and replacing micromap states with special indices (-4..=-1) when possible.
+///
+/// Returns the number of OMM entries after compaction; `data` should be trimmed using the last offset/size.
+///
+/// # Arguments
+///
+/// * `data`: should contain opacity data for all input/output entries
+/// * `levels`: should contain subdivision levels for all input/output entries
+/// * `offsets`: should contain offset into `data` for each entry
+/// * `levels[i]` and `offsets[i]` will be updated with post-compaction level/offset for entry `i`, with the total number of entries returned by the function
+/// * `omm_indices`: should contain indices into the original OMM data, and will be updated with a new index or a special index (-4..=-1) when possible
+/// * `states`: should be 2 for 2-state format (opaque/transparent) and 4 for 4-state format (opaque/transparent/unknown)
 pub fn opacity_map_compact(
     data: &mut [u8],
-    levels: &mut [u32],
+    levels: &mut [u8],
     offsets: &mut [u32],
     omm_indices: &mut [i32],
     states: u32,
@@ -565,8 +566,10 @@ pub fn opacity_map_compact(
 
     // remap triangle indices to new indices or special indices
     for index in omm_indices {
-        assert!((*index as u32 as usize) < omm_count);
-        *index = remap[*index as usize];
+        // note: special indices are preserved
+        if *index >= 0 {
+            *index = remap[*index as usize];
+        }
     }
 
     next
@@ -624,7 +627,7 @@ mod test {
 
         // subdivision parameters
         const TARGET_EDGE: f32 = 2.5;
-        const MAX_LEVEL: u32 = 4;
+        const MAX_LEVEL: u8 = 4;
 
         // state histogram for testing
         let mut histogram = [[0; 4]; 2];
@@ -669,10 +672,6 @@ mod test {
                 assert!(tri < TRIANGLE_COUNT);
 
                 let uvs = [0, 1, 2].map(|j| UVS[INDICES[tri * 3 + j] as usize]);
-
-                // we can use mip 0 to rasterize for maximally conservative rasterization, or use the preferred mip for best performance
-                let mip = opacity_map_preferred_mip(levels[i], &uvs, TEXTURE_SIZE as u32, TEXTURE_SIZE as u32, 0);
-                assert!((0..=5).contains(&mip));
 
                 let data = &mut data[offsets[i] as usize..];
 
