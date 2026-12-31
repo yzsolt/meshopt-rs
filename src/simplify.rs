@@ -1143,6 +1143,8 @@ fn fill_vertex_quadrics(
     vertex_quadrics: &mut [Quadric],
     vertex_positions: &[Vector3],
     remap: &[u32],
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
+    sparse_remap: Option<&[u32]>,
     options: SimplificationOptions,
 ) {
     // by default, we use a very small weight to improve triangulation and numerical stability without affecting the shape or error
@@ -1159,7 +1161,12 @@ fn fill_vertex_quadrics(
             continue;
         }
 
-        let w = vertex_quadrics[i].w * factor;
+        // increase regularization weight for vertices marked as priority; for now we only examine the primary vertex
+        let ri = sparse_remap.map_or(i, |sparse_remap| sparse_remap[i] as usize);
+        let priority =
+            vertex_lock.is_some_and(|lock| lock[ri].contains(SimplificationVertexFlags::SimplifyVertexPriority));
+
+        let w = vertex_quadrics[i].w * if priority { 1.0 } else { factor };
 
         let q = Quadric::from_point(p.x, p.y, p.z, w);
 
@@ -2571,8 +2578,11 @@ bitflags! {
         /// Do not move this vertex.
         const SimplifyVertexLock = 1 << 0;
 
-        /// Experimental: Protect attribute discontinuity at this vertex; must be used together with [`SimplificationOptions::SimplifyPermissive`] option.
+        /// Protect attribute discontinuity at this vertex; must be used together with [`SimplificationOptions::SimplifyPermissive`] option.
         const SimplifyVertexProtect = 1 << 1;
+
+        /// Experimental: Increase priority for this vertex, making it more likely that it's preserved during simplification.
+        const SimplifyVertexPriority = 1 << 2;
     }
 }
 
@@ -2848,7 +2858,14 @@ where
         &vertex_positions,
         &remap,
     );
-    fill_vertex_quadrics(&mut vertex_quadrics, &vertex_positions, &remap, options);
+    fill_vertex_quadrics(
+        &mut vertex_quadrics,
+        &vertex_positions,
+        &remap,
+        vertex_lock,
+        sparse_remap,
+        options,
+    );
     fill_edge_quadrics(
         &mut vertex_quadrics,
         result,
