@@ -405,3 +405,93 @@ where
 pub fn decode_meshlet_raw(vertices: &mut [u32], triangles: &mut [u32], buffer: &[u8]) -> Result<(), DecodeError> {
     decode_meshlet(vertices, triangles, buffer)
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    use std::fmt::Debug;
+
+    const VERTICES: [u32; 7] = [5, 12, 140, 0, 12389, 123456789, 7];
+
+    #[rustfmt::skip]
+    const TRIANGLES: [u8; 5 * 3] = [
+        0, 1, 2,
+        2, 1, 3,
+        3, 5, 4,
+        2, 0, 6,
+        7, 7, 7,
+    ];
+
+    #[test]
+    fn test_encode_meshlet_bound() {
+        let bound = encode_meshlet_bound(7, 5);
+
+        let mut enc = [0u8; 256];
+        let size = encode_meshlet(&mut enc, &VERTICES, &TRIANGLES).unwrap();
+        assert!(size > 0 && size <= bound);
+
+        assert!(encode_meshlet(&mut enc[..size - 1], &VERTICES, &TRIANGLES).is_none());
+    }
+
+    fn validate_decode_meshlet<V, T>(data: &[u8], vertices: &[u32], triangles: &[u8])
+    where
+        V: MeshletVertex + Default + Debug + PartialEq,
+        T: MeshletTriangle + Default + Debug + PartialEq,
+    {
+        let mut rv = vec![V::default(); vertices.len()];
+        let mut rt = vec![T::default(); triangles.len() / 3];
+
+        assert!(decode_meshlet(&mut rv, &mut rt, data).is_ok());
+
+        for (r, v) in rv.iter().zip(vertices) {
+            assert_eq!(*r, V::from_index(*v));
+        }
+
+        for (tri, abc) in rt.iter().zip(triangles.as_chunks::<3>().0) {
+            let [a, b, c] = *abc;
+
+            let abc = T::from_packed(u32::from_le_bytes([a, b, c, 0]));
+            let bca = T::from_packed(u32::from_le_bytes([b, c, a, 0]));
+            let cba = T::from_packed(u32::from_le_bytes([c, a, b, 0]));
+
+            assert!(*tri == abc || *tri == bca || *tri == cba);
+        }
+    }
+
+    #[test]
+    fn test_decode_meshlet_safety() {
+        let mut buffer = [0u8; 256];
+        let size = encode_meshlet(&mut buffer, &VERTICES, &TRIANGLES).unwrap();
+        let enc = &buffer[..size];
+
+        validate_decode_meshlet::<u32, u32>(enc, &VERTICES, &TRIANGLES);
+        validate_decode_meshlet::<u32, [u8; 3]>(enc, &VERTICES, &TRIANGLES);
+        validate_decode_meshlet::<u16, u32>(enc, &VERTICES, &TRIANGLES);
+        validate_decode_meshlet::<u16, [u8; 3]>(enc, &VERTICES, &TRIANGLES);
+
+        // any truncated input should not be decodable; we check both prefix and suffix truncation
+        let mut rv = [0u32; 7];
+        let mut rt = [0u32; 5];
+
+        for i in 1..size {
+            assert!(decode_meshlet(&mut rv, &mut rt, &enc[..i]).is_err());
+            assert!(decode_meshlet(&mut rv, &mut rt, &enc[i..]).is_err());
+        }
+
+        let mut rvr = [0u32; 7];
+        let mut rtr = [0u32; 5];
+
+        for i in 1..size {
+            assert!(decode_meshlet_raw(&mut rvr, &mut rtr, &enc[..i]).is_err());
+            assert!(decode_meshlet_raw(&mut rvr, &mut rtr, &enc[i..]).is_err());
+        }
+
+        // otherwise, decode_meshlet and decode_meshlet_raw should agree
+        assert!(decode_meshlet(&mut rv, &mut rt, enc).is_ok());
+        assert!(decode_meshlet_raw(&mut rvr, &mut rtr, enc).is_ok());
+
+        assert_eq!(rv, rvr);
+        assert_eq!(rt, rtr);
+    }
+}
