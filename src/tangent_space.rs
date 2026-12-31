@@ -502,6 +502,42 @@ mod test {
     }
 
     #[test]
+    fn test_tangents_basic() {
+        const NL: [f32; 3] = [-0.28, 0.0, 0.96];
+        const NR: [f32; 3] = [0.28, 0.0, 0.96];
+
+        // unindexed quad with matching corner data for shared diagonal
+        let vertices = [
+            vertex([0.0, 0.0, 0.0], NL, [0.0, 0.0]), // diag 1
+            vertex([1.0, 0.0, 0.0], NR, [1.0, 0.0]),
+            vertex([1.0, 1.0, 0.0], NR, [1.0, 1.0]), // diag 2
+            vertex([0.0, 0.0, 0.0], NL, [0.0, 0.0]), // diag 1
+            vertex([1.0, 1.0, 0.0], NR, [1.0, 1.0]), // diag 2
+            vertex([0.0, 1.0, 0.0], NL, [0.0, 1.0]),
+        ];
+
+        // unindexed input
+        let mut tangents = [[0.0; 4]; 6];
+        generate_tangents(&mut tangents, None, &vertices, TangentOptions::empty());
+
+        // (1, 0, 0) reprojected onto tilted normals
+        const LEFT: [f32; 4] = [0.96, 0.0, 0.28, 1.0];
+        const RIGHT: [f32; 4] = [0.96, 0.0, -0.28, 1.0];
+
+        const EXPECTED: [[f32; 4]; 6] = [LEFT, RIGHT, RIGHT, LEFT, RIGHT, LEFT];
+
+        for (tangent, expected) in tangents.iter().zip(&EXPECTED) {
+            for k in 0..4 {
+                assert!((tangent[k] - expected[k]).abs() < 1e-3);
+            }
+        }
+
+        // shared vertices get the same tangent vector
+        assert_eq!(tangents[0], tangents[3]); // diag 1
+        assert_eq!(tangents[2], tangents[4]); // diag 2
+    }
+
+    #[test]
     fn test_tangent_degenerate() {
         const N: [f32; 3] = [0.0, 0.0, 1.0];
 
