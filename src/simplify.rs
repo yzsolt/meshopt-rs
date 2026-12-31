@@ -577,7 +577,7 @@ struct Collapse {
 
 #[derive(Clone, Copy, Default, Debug)]
 struct Quadric {
-    // a00*x^2 + a11*y^2 + a22*z^2 + 2*(a10*xy + a20*xz + a21*yz) + b0*x + b1*y + b2*z + c
+    // a00*x^2 + a11*y^2 + a22*z^2 + 2*a10*xy + 2*a20*xz + 2*a21*yz + 2*b0*x + 2*b1*y + 2*b2*z + c
     a00: f32,
     a11: f32,
     a22: f32,
@@ -625,6 +625,22 @@ impl Quadric {
             b1: b * dw,
             b2: c * dw,
             c: d * dw,
+            w,
+        }
+    }
+
+    fn from_point(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self {
+            a00: w,
+            a11: w,
+            a22: w,
+            a10: 0.0,
+            a20: 0.0,
+            a21: 0.0,
+            b0: -x * w,
+            b1: -y * w,
+            b2: -z * w,
+            c: (x * x + y * y + z * z) * w,
             w,
         }
     }
@@ -860,6 +876,32 @@ fn fill_face_quadrics(vertex_quadrics: &mut [Quadric], indices: &[u32], vertex_p
         vertex_quadrics[remap[i0] as usize] += q;
         vertex_quadrics[remap[i1] as usize] += q;
         vertex_quadrics[remap[i2] as usize] += q;
+    }
+}
+
+fn fill_vertex_quadrics(
+    vertex_quadrics: &mut [Quadric],
+    vertex_positions: &[Vector3],
+    remap: &[u32],
+    options: SimplificationOptions,
+) {
+    // by default, we use a very small weight to improve triangulation and numerical stability without affecting the shape or error
+    let factor = if options.contains(SimplificationOptions::SimplifyRegularize) {
+        1e-1
+    } else {
+        1e-7
+    };
+
+    for (i, p) in vertex_positions.iter().enumerate() {
+        if remap[i] as usize != i {
+            continue;
+        }
+
+        let w = vertex_quadrics[i].w * factor;
+
+        let q = Quadric::from_point(p.x, p.y, p.z, w);
+
+        vertex_quadrics[i] += q;
     }
 }
 
@@ -1999,6 +2041,9 @@ bitflags! {
 
         /// Remove disconnected parts of the mesh during simplification incrementally, regardless of the topological restrictions inside components.
         const SimplifyPrune = 1 << 3;
+
+        /// Experimental: Produce more regular triangle sizes and shapes during simplification, at some cost to geometric quality.
+        const SimplifyRegularize = 1 << 4;
     }
 }
 
@@ -2193,6 +2238,7 @@ where
     };
 
     fill_face_quadrics(&mut vertex_quadrics, result, &vertex_positions, &remap);
+    fill_vertex_quadrics(&mut vertex_quadrics, &vertex_positions, &remap, options);
     fill_edge_quadrics(
         &mut vertex_quadrics,
         result,
@@ -2928,7 +2974,7 @@ mod test {
             ),
             3
         );
-        assert_eq!(error, 0.0);
+        assert!(error < 1e-4);
         assert_eq!(&dst[0..expected.len()], expected);
     }
 
@@ -3837,9 +3883,9 @@ mod test {
         // 6 7 8 (same position)
         #[rustfmt::skip]
         let mut ib = [
+            3, 2, 4,
             0, 2, 1,
             1, 2, 3,
-            3, 2, 4,
             2, 5, 4,
             6, 7, 8,
         ];
@@ -3879,7 +3925,7 @@ mod test {
             ),
             expected.len()
         );
-        assert_eq!(error, 0.0);
+        assert!(error < 1e-4);
         assert_eq!(&dst[0..expected.len()], expected);
 
         // re-run prune with and without sparsity on a small subset to make sure the component code correctly handles sparse subsets
