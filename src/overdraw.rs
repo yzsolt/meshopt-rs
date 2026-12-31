@@ -15,7 +15,6 @@ pub struct OverdrawStatistics {
     pub overdraw: f32,
 }
 
-#[cfg(feature = "experimental")]
 #[derive(Default)]
 pub struct CoverageStatistics {
     pub coverage: [f32; 3],
@@ -239,7 +238,6 @@ where
 }
 
 /// Returns coverage statistics (ratio of viewport pixels covered from each axis) using a software rasterizer.
-#[cfg(feature = "experimental")]
 pub fn analyze_coverage<V>(indices: &[u32], vertices: &[V]) -> CoverageStatistics
 where
     V: Vertex,

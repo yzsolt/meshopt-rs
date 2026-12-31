@@ -3136,7 +3136,6 @@ where
 ///
 /// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
-#[cfg(feature = "experimental")]
 pub fn simplify_prune<V>(destination: &mut [u32], indices: &[u32], vertices: &[V], target_error: f32) -> usize
 where
     V: Vertex,
@@ -4442,7 +4441,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_prune_func() {
         #[rustfmt::skip]
         let ib = [

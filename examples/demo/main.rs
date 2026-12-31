@@ -418,13 +418,7 @@ where
     let start = Instant::now();
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(pv.len(), std::mem::size_of::<PV>())];
-    #[cfg(feature = "experimental")]
     let vb_size = encode_vertex_buffer_level(&mut vbuf, pv, version, level).unwrap();
-    #[cfg(not(feature = "experimental"))]
-    let vb_size = {
-        assert_eq!(level, 2); // only the default level is available
-        encode_vertex_buffer(&mut vbuf, pv, version).unwrap()
-    };
     vbuf.resize(vb_size, 0);
 
     let encode = start.elapsed();
@@ -1526,7 +1520,6 @@ fn provoking(mesh: &Mesh) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn spatial_cluster_mesh_points(mesh: &Mesh, cluster_size: usize) {
     let start = Instant::now();
 
@@ -1554,7 +1547,6 @@ fn spatial_cluster_mesh_points(mesh: &Mesh, cluster_size: usize) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn reindex_compare(vertices: &[DemoVertex], lhs: usize, rhs: usize) -> bool {
     let lv = &vertices[lhs];
     let rv = &vertices[rhs];
@@ -1568,7 +1560,6 @@ fn reindex_compare(vertices: &[DemoVertex], lhs: usize, rhs: usize) -> bool {
         && (lv.n[0] * rv.n[0] + lv.n[1] * rv.n[1] + lv.n[2] * rv.n[2] >= 0.9986 * (ln * rn).sqrt())
 }
 
-#[cfg(feature = "experimental")]
 fn reindex_fuzzy(mesh: &Mesh) {
     let mut pv = vec![PackedVertex::default(); mesh.vertices.len()];
     pack_mesh(&mut pv, &mesh.vertices);
@@ -1601,7 +1592,6 @@ fn reindex_fuzzy(mesh: &Mesh) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn coverage(mesh: &Mesh) {
     let start = Instant::now();
 
@@ -1682,12 +1672,9 @@ fn process(mesh: &Mesh) {
 
     spatial_sort_mesh_triangles(mesh);
 
-    #[cfg(feature = "experimental")]
     spatial_cluster_mesh_points(mesh, 64);
 
-    #[cfg(feature = "experimental")]
     reindex_fuzzy(mesh);
-    #[cfg(feature = "experimental")]
     coverage(mesh);
 }
 

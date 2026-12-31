@@ -6,7 +6,6 @@
 // John Hable. Variable Rate Shading with Visibility Buffer Rendering. 2024
 
 use crate::hash::BuildNoopHasher;
-#[cfg(feature = "experimental")]
 use crate::vertex::Vertex;
 use crate::{INVALID_INDEX, Stream};
 
@@ -185,14 +184,12 @@ pub fn generate_vertex_remap_multi(destination: &mut [u32], indices: Option<&[u3
     })
 }
 
-#[cfg(feature = "experimental")]
 struct CustomVertex<'a, V, F> {
     vertices: &'a [V],
     callback: &'a F,
     index: usize,
 }
 
-#[cfg(feature = "experimental")]
 impl<'a, V, F> PartialEq for CustomVertex<'a, V, F>
 where
     V: Vertex,
@@ -210,7 +207,6 @@ where
     }
 }
 
-#[cfg(feature = "experimental")]
 impl<'a, V, F> Eq for CustomVertex<'a, V, F>
 where
     V: Vertex,
@@ -218,7 +214,6 @@ where
 {
 }
 
-#[cfg(feature = "experimental")]
 impl<'a, V, F> std::hash::Hash for CustomVertex<'a, V, F>
 where
     V: Vertex,
@@ -252,7 +247,6 @@ where
 /// * `destination`: must contain enough space for the resulting remap table (`vertices.len()` elements)
 /// * `indices`: can be `None` if the input is unindexed
 /// * `callback`: should return `true` if vertices with specified indices are equivalent; use `|_, _| true` if no additional equality check is needed
-#[cfg(feature = "experimental")]
 pub fn generate_vertex_remap_custom<V, F>(
     destination: &mut [u32],
     indices: Option<&[u32]>,
@@ -747,7 +741,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_remap_custom() {
         const VB: [[f32; 3]; 6] = [
             [0.0, 0.0, 0.0],

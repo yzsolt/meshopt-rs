@@ -69,7 +69,6 @@ fn radix_sort_10(destination: &mut [u32], source: &[u32], keys: &[u16]) {
     }
 }
 
-#[cfg(feature = "experimental")]
 fn compute_histogram(hist: &mut [[u32; 2]; 256], data: &[u16]) {
     // compute 2 8-bit histograms in parallel
     for id in data {
@@ -94,7 +93,6 @@ fn compute_histogram(hist: &mut [[u32; 2]; 256], data: &[u16]) {
     assert!(sum.iter().all(|s| *s as usize == data.len()));
 }
 
-#[cfg(feature = "experimental")]
 fn radix_pass(destination: &mut [u32], source: &[u32], keys: &[u16], hist: &mut [[u32; 2]; 256], pass: usize) {
     let bitoff = pass * 8;
 
@@ -107,7 +105,6 @@ fn radix_pass(destination: &mut [u32], source: &[u32], keys: &[u16], hist: &mut 
     }
 }
 
-#[cfg(feature = "experimental")]
 fn partition_points(target: &mut [u32], order: &[u32], sides: &[u8], split: usize) {
     let mut l = 0;
     let mut r = split;
@@ -123,7 +120,6 @@ fn partition_points(target: &mut [u32], order: &[u32], sides: &[u8], split: usiz
     assert!(l == split && r == order.len());
 }
 
-#[cfg(feature = "experimental")]
 fn split_points(
     destination: &mut [u32],
     axes: [&mut [u32]; 3],
@@ -296,7 +292,6 @@ where
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the resulting index buffer (`vertices.len()` elements)
-#[cfg(feature = "experimental")]
 pub fn spatial_cluster_points<V>(destination: &mut [u32], vertices: &[V], cluster_size: usize)
 where
     V: Vertex,
@@ -340,11 +335,9 @@ where
 
 #[cfg(test)]
 mod test {
-    #[cfg(feature = "experimental")]
     use super::*;
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_spatial_cluster_points() {
         // two groups of points far apart, interleaved
         let vb: Vec<_> = (0..10).map(|i| [(i % 2) as f32 * 100.0 + i as f32, 0.0, 0.0]).collect();

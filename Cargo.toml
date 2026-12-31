@@ -47,5 +47,4 @@ harness = false
 
 [[bin]]
 name = "codec_bench"
-required-features = ["experimental"]
 path = "bin/codec_bench.rs"
