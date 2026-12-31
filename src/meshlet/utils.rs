@@ -38,7 +38,12 @@ pub struct Bounds {
     pub cone_cutoff_s8: i8,
 }
 
-fn compute_bounding_sphere<Point>(points: &[Point], radii: Option<&[f32]>, axis_count: usize) -> [f32; 4]
+fn compute_bounding_sphere<Point>(
+    points: &[Point],
+    radii: Option<&[f32]>,
+    axis_count: usize,
+    indices: Option<&[u32]>,
+) -> [f32; 4]
 where
     Point: Vertex,
 {
@@ -56,9 +61,12 @@ where
         [0.57735026, 0.57735026, -0.57735026],
     ];
 
-    assert!(!points.is_empty());
+    let count = indices.map_or(points.len(), |indices| indices.len());
+
+    assert!(count > 0);
     assert!(axis_count <= AXES.len());
 
+    let index_at = |i: usize| indices.map_or(i, |indices| indices[i] as usize);
     let radius_at = |i: usize| radii.map_or(0.0, |radii| radii[i]);
 
     // find extremum points along all axes; for each axis we get a pair of points with min/max coordinates
@@ -67,9 +75,10 @@ where
     let mut tmin = [f32::MAX; 7];
     let mut tmax = [-f32::MAX; 7];
 
-    for (i, p) in points.iter().enumerate() {
-        let p = p.pos();
-        let r = radius_at(i);
+    for i in 0..count {
+        let v = index_at(i);
+        let p = points[v].pos();
+        let r = radius_at(v);
 
         for axis in 0..axis_count {
             let ax = &AXES[axis];
@@ -79,11 +88,11 @@ where
             let tpmax = tp + r;
 
             if tpmin < tmin[axis] {
-                pmin[axis] = i;
+                pmin[axis] = v;
                 tmin[axis] = tpmin;
             }
             if tpmax > tmax[axis] {
-                pmax[axis] = i;
+                pmax[axis] = v;
                 tmax[axis] = tpmax;
             }
         }
@@ -132,9 +141,10 @@ where
     let mut radius = paxisdr / 2.0;
 
     // iteratively adjust the sphere up until all points fit
-    for (i, p) in points.iter().enumerate() {
-        let p = p.pos();
-        let r = radius_at(i);
+    for i in 0..count {
+        let v = index_at(i);
+        let p = points[v].pos();
+        let r = radius_at(v);
 
         let d2 = (p[0] - center[0]) * (p[0] - center[0])
             + (p[1] - center[1]) * (p[1] - center[1])
@@ -154,53 +164,28 @@ where
     [center[0], center[1], center[2], radius]
 }
 
-/// Creates bounding volumes that can be used for frustum, backface and occlusion culling.
-///
-/// For backface culling with orthographic projection, use the following formula to reject backfacing clusters:
-/// ```glsl
-/// dot(view, cone_axis) >= cone_cutoff
-/// ```
-///
-/// For perspective projection, you can use the formula that needs cone apex in addition to axis & cutoff:
-/// ```glsl
-/// dot(normalize(cone_apex - camera_position), cone_axis) >= cone_cutoff
-/// ```
-///
-/// Alternatively, you can use the formula that doesn't need cone apex and uses bounding sphere instead:
-/// ```glsl
-/// dot(normalize(center - camera_position), cone_axis) >= cone_cutoff + radius / length(center - camera_position)
-/// ```
-/// or an equivalent formula that doesn't have a singularity at center = camera_position:
-/// ```glsl
-/// dot(center - camera_position, cone_axis) >= cone_cutoff * length(center - camera_position) + radius
-/// ```
-///
-/// The formula that uses the apex is slightly more accurate but needs the apex; if you are already using bounding sphere
-/// to do frustum/occlusion culling, the formula that doesn't use the apex may be preferable (for derivation see
-/// Real-Time Rendering 4th Edition, section 19.3).
-///
-/// # Arguments
-///
-/// * `indices`: `indices.len() / 3` must not exceed implementation limits (<= 512)
-/// * `vertices`: should specify all vertices in the entire mesh, not cluster or meshlet
-pub fn compute_cluster_bounds<V>(indices: &[u32], vertices: &[V]) -> Bounds
+#[derive(Clone, Copy, Default)]
+struct Plane {
+    n: [f32; 3],
+    d: f32,
+}
+
+impl Vertex for Plane {
+    fn pos(&self) -> [f32; 3] {
+        self.n
+    }
+}
+
+fn compute_cluster_bounds_inner<V>(indices: &[u32], corners: &[u32], vertices: &[V]) -> Bounds
 where
     V: Vertex,
 {
-    assert!(indices.len().is_multiple_of(3));
-    assert!(indices.len() / 3 <= MESHLET_MAX_TRIANGLES);
-
-    // compute triangle normals and gather triangle corners
-    let mut normals: [[f32; 3]; MESHLET_MAX_TRIANGLES] = [Default::default(); MESHLET_MAX_TRIANGLES];
-    let mut corners: [[[f32; 3]; 3]; MESHLET_MAX_TRIANGLES] = [Default::default(); MESHLET_MAX_TRIANGLES];
+    // compute triangle normals (.d completes plane equation)
+    let mut normals = [Plane::default(); MESHLET_MAX_TRIANGLES];
     let mut triangles = 0;
-
-    let vertex_count = vertices.len();
 
     for abc in indices.chunks_exact(3) {
         let (a, b, c) = (abc[0] as usize, abc[1] as usize, abc[2] as usize);
-
-        assert!(a < vertex_count && b < vertex_count && c < vertex_count);
 
         let p0 = vertices[a].pos();
         let p1 = vertices[b].pos();
@@ -220,15 +205,15 @@ where
             continue;
         }
 
-        // record triangle normals & corners for future use; normal and corner 0 define a plane equation
-        normals[triangles][0] = normalx / area;
-        normals[triangles][1] = normaly / area;
-        normals[triangles][2] = normalz / area;
+        let normalx = normalx / area;
+        let normaly = normaly / area;
+        let normalz = normalz / area;
 
-        corners[triangles][0].copy_from_slice(&p0);
-        corners[triangles][1].copy_from_slice(&p1);
-        corners[triangles][2].copy_from_slice(&p2);
-
+        // record triangle normals; normal and corner 0 define a plane equation
+        normals[triangles] = Plane {
+            n: [normalx, normaly, normalz],
+            d: -(normalx * p0[0] + normaly * p0[1] + normalz * p0[2]),
+        };
         triangles += 1;
     }
 
@@ -240,12 +225,12 @@ where
     }
 
     // compute cluster bounding sphere; we'll use the center to determine normal cone apex as well
-    let psphere = compute_bounding_sphere(corners[0..triangles].as_flattened(), None, 7);
+    let psphere = compute_bounding_sphere(vertices, None, 7, Some(corners));
 
     let center = [psphere[0], psphere[1], psphere[2]];
 
     // treating triangle normals as points, find the bounding sphere - the sphere center determines the optimal cone axis
-    let nsphere = compute_bounding_sphere(&normals[0..triangles], None, 3);
+    let nsphere = compute_bounding_sphere(&normals[0..triangles], None, 3, None);
 
     let mut axis = [nsphere[0], nsphere[1], nsphere[2]];
     let axislength = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
@@ -258,7 +243,7 @@ where
     // compute a tight cone around all normals, mindp = cos(angle/2)
     let mut mindp = 1.0;
 
-    for normal in &normals[0..triangles] {
+    for Plane { n: normal, .. } in &normals[0..triangles] {
         let dp = normal[0] * axis[0] + normal[1] * axis[1] + normal[2] * axis[2];
 
         mindp = dp.min(mindp);
@@ -280,16 +265,10 @@ where
     let mut maxt = 0.0;
 
     // we need to find the point on center-t*axis ray that lies in negative half-space of all triangles
-    for i in 0..triangles {
+    for Plane { n: normal, d } in &normals[0..triangles] {
         // dot(center-t*axis-corner, trinormal) = 0
         // dot(center-corner, trinormal) - t * dot(axis, trinormal) = 0
-        let corner = corners[i][0];
-        let cx = center[0] - corner[0];
-        let cy = center[1] - corner[1];
-        let cz = center[2] - corner[2];
-
-        let normal = normals[i];
-        let dc = cx * normal[0] + cy * normal[1] + cz * normal[2];
+        let dc = center[0] * normal[0] + center[1] * normal[1] + center[2] * normal[2] + d;
         let dn = axis[0] * normal[0] + axis[1] * normal[1] + axis[2] * normal[2];
 
         // dn should be larger than mindp cutoff above
@@ -338,6 +317,61 @@ where
 
 /// Creates bounding volumes that can be used for frustum, backface and occlusion culling.
 ///
+/// For backface culling with orthographic projection, use the following formula to reject backfacing clusters:
+/// ```glsl
+/// dot(view, cone_axis) >= cone_cutoff
+/// ```
+///
+/// For perspective projection, you can use the formula that needs cone apex in addition to axis & cutoff:
+/// ```glsl
+/// dot(normalize(cone_apex - camera_position), cone_axis) >= cone_cutoff
+/// ```
+///
+/// Alternatively, you can use the formula that doesn't need cone apex and uses bounding sphere instead:
+/// ```glsl
+/// dot(normalize(center - camera_position), cone_axis) >= cone_cutoff + radius / length(center - camera_position)
+/// ```
+/// or an equivalent formula that doesn't have a singularity at center = camera_position:
+/// ```glsl
+/// dot(center - camera_position, cone_axis) >= cone_cutoff * length(center - camera_position) + radius
+/// ```
+///
+/// The formula that uses the apex is slightly more accurate but needs the apex; if you are already using bounding sphere
+/// to do frustum/occlusion culling, the formula that doesn't use the apex may be preferable (for derivation see
+/// Real-Time Rendering 4th Edition, section 19.3).
+///
+/// # Arguments
+///
+/// * `indices`: should have at most 256 unique vertex indices, `indices.len() / 3` must not exceed implementation limits (<= 512)
+/// * `vertices`: should specify all vertices in the entire mesh, not cluster or meshlet
+pub fn compute_cluster_bounds<V>(indices: &[u32], vertices: &[V]) -> Bounds
+where
+    V: Vertex,
+{
+    assert!(indices.len().is_multiple_of(3));
+    assert!(indices.len() / 3 <= MESHLET_MAX_TRIANGLES);
+
+    let mut cache = [u32::MAX; 512];
+
+    let mut corners = [0u32; MESHLET_MAX_TRIANGLES * 3 + 1]; // +1 for branchless slot
+    let mut corner_count = 0;
+
+    for v in indices {
+        assert!((*v as usize) < vertices.len());
+
+        let c = &mut cache[*v as usize & 511];
+
+        // branchless append if vertex isn't in cache
+        corners[corner_count] = *v;
+        corner_count += (*c != *v) as usize;
+        *c = *v;
+    }
+
+    compute_cluster_bounds_inner(indices, &corners[0..corner_count], vertices)
+}
+
+/// Creates bounding volumes that can be used for frustum, backface and occlusion culling.
+///
 /// Same as [compute_cluster_bounds] but with meshlets as input.
 pub fn compute_meshlet_bounds<V>(meshlet_vertices: &[u32], meshlet_triangles: &[u8], vertices: &[V]) -> Bounds
 where
@@ -349,15 +383,24 @@ where
     assert!(triangle_count <= MESHLET_MAX_TRIANGLES);
 
     let mut indices = [0u32; MESHLET_MAX_TRIANGLES * 3];
+    let mut corner_count = 0;
 
-    for (i, index) in meshlet_triangles.iter().enumerate() {
-        let index = meshlet_vertices[*index as usize];
+    for (i, t) in meshlet_triangles.iter().enumerate() {
+        let t = *t as usize;
+        let index = meshlet_vertices[t];
         assert!((index as usize) < vertices.len());
 
         indices[i] = index;
+
+        // meshlet_vertices should only contain vertices used by triangle indices, which is the case for any well formed meshlet
+        corner_count = corner_count.max(t + 1);
     }
 
-    compute_cluster_bounds(&indices[0..meshlet_triangles.len()], vertices)
+    compute_cluster_bounds_inner(
+        &indices[0..meshlet_triangles.len()],
+        &meshlet_vertices[0..corner_count],
+        vertices,
+    )
 }
 
 /// Creates bounding sphere around a set of points or a set of spheres; returns the center and radius of the sphere, with other fields of the result set to 0.
@@ -378,7 +421,7 @@ where
         return bounds;
     }
 
-    let psphere = compute_bounding_sphere(positions, radii, 7);
+    let psphere = compute_bounding_sphere(positions, radii, 7, None);
 
     bounds.center = [psphere[0], psphere[1], psphere[2]];
     bounds.radius = psphere[3];
