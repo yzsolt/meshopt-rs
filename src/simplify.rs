@@ -105,19 +105,15 @@ mod hash {
     #[derive(Clone)]
     pub struct VertexPosition(pub [f32; 3]);
 
-    impl VertexPosition {
-        const BYTES: usize = std::mem::size_of::<Self>();
-
-        fn as_bytes(&self) -> &[u8] {
-            let bytes: &[u8; Self::BYTES] = unsafe { std::mem::transmute(&self.0) };
-            bytes
-        }
-    }
-
     impl Hash for VertexPosition {
         fn hash<H: Hasher>(&self, state: &mut H) {
             let [x, y, z] = self.0;
             let [x, y, z] = [f32::to_bits(x), f32::to_bits(y), f32::to_bits(z)];
+
+            // replace negative zero with zero
+            let x = if x == 0x80000000 { 0 } else { x };
+            let y = if y == 0x80000000 { 0 } else { y };
+            let z = if z == 0x80000000 { 0 } else { z };
 
             // scramble bits to make sure that integer coordinates have entropy in lower bits
             let x = x ^ (x >> 17);
@@ -131,7 +127,7 @@ mod hash {
 
     impl PartialEq for VertexPosition {
         fn eq(&self, other: &Self) -> bool {
-            self.as_bytes() == other.as_bytes()
+            self.0 == other.0
         }
     }
 
@@ -2707,6 +2703,23 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_position_remap_negative_zero() {
+        let vb = [
+            [0.0, 1.0, 0.0],
+            [-0.0, 1.0, 0.0],
+            [0.0, -1.0, -0.0],
+            [0.0, -1.0, 0.0],
+        ];
+
+        let mut remap = [0u32; 4];
+        let mut wedge = [0u32; 4];
+        build_position_remap(&mut remap, &mut wedge, &vb, vb.len(), None);
+
+        assert_eq!(remap, [0, 0, 2, 2]);
+        assert_eq!(wedge, [1, 0, 3, 2]);
+    }
 
     struct TestVertex {
         x: f32,
