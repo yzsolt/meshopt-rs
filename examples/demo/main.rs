@@ -438,14 +438,14 @@ fn compress_data<T>(data: &[T]) -> usize {
     cursor_dst
 }
 
-fn encode_index(mesh: &Mesh, desc: char) {
+fn encode_index(indices: &[u32], vertex_count: usize, desc: char) {
     // allocate result outside of the timing loop to exclude memset() from decode timing
-    let mut result = vec![0; mesh.indices.len()];
+    let mut result = vec![0; indices.len()];
 
     let start = Instant::now();
 
-    let mut buffer = vec![0; encode_index_buffer_bound(mesh.indices.len(), mesh.vertices.len())];
-    let size = encode_index_buffer(&mut buffer, &mesh.indices, IndexEncodingVersion::default()).unwrap();
+    let mut buffer = vec![0; encode_index_buffer_bound(indices.len(), vertex_count)];
+    let size = encode_index_buffer(&mut buffer, indices, IndexEncodingVersion::default()).unwrap();
     buffer.resize(size, 0);
 
     let encode = start.elapsed();
@@ -458,7 +458,7 @@ fn encode_index(mesh: &Mesh, desc: char) {
 
     let csize = compress_data(&buffer);
 
-    for (i, triangle) in mesh.indices.chunks_exact(3).enumerate() {
+    for (i, triangle) in indices.chunks_exact(3).enumerate() {
         let mut r = [0; 3];
         r.copy_from_slice(&result[i * 3..i * 3 + 3]);
 
@@ -474,13 +474,17 @@ fn encode_index(mesh: &Mesh, desc: char) {
     println!(
         "IdxCodec{}: {:.1} bits/triangle (post-deflate {:.1} bits/triangle); encode {:.2} msec ({:.3} GB/s), decode {:.2} msec ({:.2} GB/s)",
         desc,
-        (buffer.len() * 8) as f64 / (mesh.indices.len() / 3) as f64,
-        (csize * 8) as f64 / (mesh.indices.len() / 3) as f64,
+        (buffer.len() * 8) as f64 / (indices.len() / 3) as f64,
+        (csize * 8) as f64 / (indices.len() / 3) as f64,
         encode.as_micros() as f64 / 1000.0,
-        ((result.len() * 4) as f64 / (1 << 30) as f64) / encode.as_secs_f64(),
+        ((result.len() * 4) as f64 / 1e9) / encode.as_secs_f64(),
         decode.as_micros() as f64 / 1000.0,
-        ((result.len() * 4) as f64 / (1 << 30) as f64) / decode.as_secs_f64(),
+        ((result.len() * 4) as f64 / 1e9) / decode.as_secs_f64(),
     );
+}
+
+fn encode_index_mesh(mesh: &Mesh, desc: char) {
+    encode_index(&mesh.indices, mesh.vertices.len(), desc);
 }
 
 fn encode_index_sequence1(data: &[u32], vertex_count: usize, desc: char) {
@@ -511,9 +515,9 @@ fn encode_index_sequence1(data: &[u32], vertex_count: usize, desc: char) {
         (buffer.len() * 8) as f64 / data.len() as f64,
         (csize * 8) as f64 / data.len() as f64,
         encode.as_micros() as f64 / 1000.0,
-        ((result.len() * 4) as f64 / (1 << 30) as f64) / encode.as_secs_f64(),
+        ((result.len() * 4) as f64 / 1e9) / encode.as_secs_f64(),
         decode.as_micros() as f64 / 1000.0,
-        ((result.len() * 4) as f64 / (1 << 30) as f64) / decode.as_secs_f64(),
+        ((result.len() * 4) as f64 / 1e9) / decode.as_secs_f64(),
     );
 }
 
@@ -580,9 +584,9 @@ where
         (vbuf.len() * 8) as f64 / pv.len() as f64,
         (csize * 8) as f64 / pv.len() as f64,
         encode.as_micros() as f64 / 1000.0,
-        ((result.len() * std::mem::size_of::<PV>()) as f64 / (1 << 30) as f64) / encode.as_secs_f64(),
+        ((result.len() * std::mem::size_of::<PV>()) as f64 / 1e9) / encode.as_secs_f64(),
         decode.as_micros() as f64 / 1000.0,
-        ((result.len() * std::mem::size_of::<PV>()) as f64 / (1 << 30) as f64) / decode.as_secs_f64(),
+        ((result.len() * std::mem::size_of::<PV>()) as f64 / 1e9) / decode.as_secs_f64(),
     );
 }
 
@@ -936,6 +940,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
         &mut partition,
         &cluster_indices,
         &cluster_sizes,
+        Some(&mesh.vertices),
         mesh.vertices.len(),
         TARGET_GROUP_SIZE,
     );
@@ -1125,13 +1130,19 @@ fn follow(parents: &mut [u32], mut index: u32) -> u32 {
     index
 }
 
-fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
+fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
     // NVidia-recommends 64/126; we round 126 down to a multiple of 4
     // alternatively we also test uniform configuration with 64/64 which is better for AMD
     const MAX_VERTICES: usize = 64;
 
     let max_triangles = if uniform { 64 } else { 124 };
-    let min_triangles = if uniform { 24 } else { 32 }; // only used in flex mode
+    let min_triangles = if spatial {
+        16
+    } else if uniform {
+        24
+    } else {
+        32
+    }; // only used in flex/spatial modes
 
     // note: should be set to 0 unless cone culling is used at runtime!
     let cone_weight = if flex { -1.0 } else { 0.25 };
@@ -1170,6 +1181,21 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
             max_triangles,
             cone_weight,
             split_factor,
+        )
+    } else if spatial {
+        #[cfg(not(feature = "experimental"))]
+        unreachable!("raytracing optimized clusters are experimental");
+        #[cfg(feature = "experimental")]
+        build_meshlets_spatial(
+            &mut meshlets,
+            &mut meshlet_vertices,
+            &mut meshlet_triangles,
+            &mesh.indices,
+            &mesh.vertices,
+            MAX_VERTICES,
+            min_triangles,
+            max_triangles,
+            0.0,
         )
     } else {
         // note: equivalent to the call of build_meshlets_flex() with non-negative cone_weight and split_factor = 0
@@ -1234,7 +1260,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
         }
 
         // union-find vertices to check if the meshlet is connected
-        let mut parents = [0u32; MAX_VERTICES];
+        let mut parents = [0u32; 256];
         for j in 0..m.vertex_count {
             parents[j as usize] = j;
         }
@@ -1266,6 +1292,8 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
             'S'
         } else if flex {
             'F'
+        } else if spatial {
+            'X'
         } else if uniform {
             'U'
         } else {
@@ -1368,7 +1396,6 @@ fn spatial_sort_mesh(mesh: &Mesh) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn spatial_sort_mesh_triangles(mesh: &Mesh) {
     let mut copy = mesh.clone();
 
@@ -1542,7 +1569,6 @@ fn tessellation_adjacency(mesh: &Mesh) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn provoking(mesh: &Mesh) {
     let start = Instant::now();
 
@@ -1592,6 +1618,98 @@ fn provoking(mesh: &Mesh) {
     );
 }
 
+#[cfg(feature = "experimental")]
+fn spatial_cluster_mesh_points(mesh: &Mesh, cluster_size: usize) {
+    let start = Instant::now();
+
+    let mut index = vec![0u32; mesh.vertices.len()];
+    spatial_cluster_points(&mut index, &mesh.vertices, cluster_size);
+
+    let duration = start.elapsed();
+
+    let mut pv = vec![PackedVertexOct::default(); mesh.vertices.len()];
+    pack_mesh_oct(&mut pv, &mesh.vertices);
+
+    let pvo: Vec<_> = index.iter().map(|i| pv[*i as usize]).collect();
+
+    let mut vbuf = vec![0; encode_vertex_buffer_bound(mesh.vertices.len(), std::mem::size_of::<PackedVertexOct>())];
+    let vb_size = encode_vertex_buffer(&mut vbuf, &pvo, VertexEncodingVersion::V1).unwrap();
+    vbuf.resize(vb_size, 0);
+
+    let csize = compress_data(&vbuf);
+
+    println!(
+        "SpatialCP: {:.1} bits/vertex (post-deflate {:.1} bits/vertex); sort {:.2} msec",
+        (vbuf.len() * 8) as f64 / mesh.vertices.len() as f64,
+        (csize * 8) as f64 / mesh.vertices.len() as f64,
+        duration.as_micros() as f64 / 1000.0
+    );
+}
+
+#[cfg(feature = "experimental")]
+fn reindex_compare(vertices: &[DemoVertex], lhs: usize, rhs: usize) -> bool {
+    let lv = &vertices[lhs];
+    let rv = &vertices[rhs];
+
+    let ln = lv.n[0] * lv.n[0] + lv.n[1] * lv.n[1] + lv.n[2] * lv.n[2];
+    let rn = rv.n[0] * rv.n[0] + rv.n[1] * rv.n[1] + rv.n[2] * rv.n[2];
+
+    // 1/1024px UV tolerance, 3 degree normal tolerance
+    (lv.t[0] - rv.t[0]).abs() < 1e-3
+        && (lv.t[1] - rv.t[1]).abs() < 1e-3
+        && (lv.n[0] * rv.n[0] + lv.n[1] * rv.n[1] + lv.n[2] * rv.n[2] >= 0.9986 * (ln * rn).sqrt())
+}
+
+#[cfg(feature = "experimental")]
+fn reindex_fuzzy(mesh: &Mesh) {
+    let mut pv = vec![PackedVertex::default(); mesh.vertices.len()];
+    pack_mesh(&mut pv, &mesh.vertices);
+
+    let mut remap = vec![0u32; mesh.vertices.len()];
+
+    let start = Instant::now();
+
+    let up = generate_vertex_remap(&mut remap, Some(&mesh.indices), &Stream::from_slice(&pv));
+
+    let middle = Instant::now();
+
+    let uf = generate_vertex_remap_custom(&mut remap, Some(&mesh.indices), &mesh.vertices, |lhs, rhs| {
+        reindex_compare(&mesh.vertices, lhs, rhs)
+    });
+
+    let end = Instant::now();
+
+    println!(
+        "ReindexQ : {} vertices => {} unique vertices in {:.2} msec",
+        mesh.vertices.len(),
+        up,
+        (middle - start).as_micros() as f64 / 1000.0
+    );
+    println!(
+        "ReindexF : {} vertices => {} unique vertices in {:.2} msec",
+        mesh.vertices.len(),
+        uf,
+        (end - middle).as_micros() as f64 / 1000.0
+    );
+}
+
+#[cfg(feature = "experimental")]
+fn coverage(mesh: &Mesh) {
+    let start = Instant::now();
+
+    let cs = analyze_coverage(&mesh.indices, &mesh.vertices);
+
+    let duration = start.elapsed();
+
+    println!(
+        "Coverage : X {:.1}% Y {:.1}% Z {:.1}% in {:.2} msec",
+        cs.coverage[0] * 100.0,
+        cs.coverage[1] * 100.0,
+        cs.coverage[2] * 100.0,
+        duration.as_micros() as f64 / 1000.0
+    );
+}
+
 fn process(mesh: &Mesh) {
     optimize(mesh, "Original", |_| {});
     optimize(mesh, "Random", opt_random_shuffle);
@@ -1617,21 +1735,24 @@ fn process(mesh: &Mesh) {
     stripify_mesh(&copy, /* use_restart= */ true, 'R');
     stripify_mesh(&copystrip, /* use_restart= */ true, 'S');
 
-    meshlets(&copy, /* scan= */ true, false, false);
-    meshlets(&copy, /* scan= */ false, false, false);
-    meshlets(&copy, /* scan= */ false, /* uniform= */ true, false);
+    meshlets(&copy, /* scan= */ true, false, false, false);
+    meshlets(&copy, /* scan= */ false, false, false, false);
+    meshlets(&copy, /* scan= */ false, /* uniform= */ true, false, false);
     #[cfg(feature = "experimental")]
     meshlets(
-        &copy, /* scan= */ false, /* uniform= */ false, /* flex= */ true,
+        &copy, /* scan= */ false, /* uniform= */ false, /* flex= */ true, false,
+    );
+    #[cfg(feature = "experimental")]
+    meshlets(
+        &copy, /* scan= */ false, /* uniform= */ true, /* flex= */ false, /* spatial= */ true,
     );
 
     shadow(&copy);
     tessellation_adjacency(&copy);
-    #[cfg(feature = "experimental")]
     provoking(&copy);
 
-    encode_index(&copy, ' ');
-    encode_index(&copystrip, 'S');
+    encode_index_mesh(&copy, ' ');
+    encode_index_mesh(&copystrip, 'S');
 
     let mut strip = vec![0; stripify_bound(copystrip.indices.len())];
     let size = stripify(&mut strip, &copystrip.indices, copystrip.vertices.len(), 0);
@@ -1656,21 +1777,20 @@ fn process(mesh: &Mesh) {
 
     spatial_sort_mesh(mesh);
 
-    #[cfg(feature = "experimental")]
     spatial_sort_mesh_triangles(mesh);
+
+    #[cfg(feature = "experimental")]
+    spatial_cluster_mesh_points(mesh, 64);
+
+    #[cfg(feature = "experimental")]
+    reindex_fuzzy(mesh);
+    #[cfg(feature = "experimental")]
+    coverage(mesh);
 }
 
-fn process_dev(mesh: &Mesh) {
-    meshlets(
-        mesh, /* scan= */ false, /* uniform= */ false, /* flex= */ false,
-    );
-    meshlets(
-        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ false,
-    );
+fn process_dev(#[allow(unused)] mesh: &Mesh) {
     #[cfg(feature = "experimental")]
-    meshlets(
-        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ true,
-    );
+    simplify_mesh_clusters(mesh, 0.2);
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {

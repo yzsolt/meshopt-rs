@@ -64,7 +64,7 @@ pub fn stripify(destination: &mut [u32], indices: &[u32], vertex_count: usize, r
     let mut valence = vec![0u8; vertex_count];
 
     for index in indices {
-        valence[*index as usize] += 1;
+        valence[*index as usize] = valence[*index as usize].wrapping_add(1);
     }
 
     let mut next: i32 = -1;
@@ -95,9 +95,9 @@ pub fn stripify(destination: &mut [u32], indices: &[u32], vertex_count: usize, r
             buffer_size -= 1;
 
             // update vertex valences for strip start heuristic
-            valence[abc[0] as usize] -= 1;
-            valence[abc[1] as usize] -= 1;
-            valence[abc[2] as usize] -= 1;
+            valence[abc[0] as usize] = valence[abc[0] as usize].wrapping_sub(1);
+            valence[abc[1] as usize] = valence[abc[1] as usize].wrapping_sub(1);
+            valence[abc[2] as usize] = valence[abc[2] as usize].wrapping_sub(1);
 
             // find next triangle (note that edge order flips on every iteration)
             // in some cases we need to perform a swap to pick a different outgoing triangle edge
@@ -150,9 +150,9 @@ pub fn stripify(destination: &mut [u32], indices: &[u32], vertex_count: usize, r
             buffer_size -= 1;
 
             // update vertex valences for strip start heuristic
-            valence[abc[0] as usize] -= 1;
-            valence[abc[1] as usize] -= 1;
-            valence[abc[2] as usize] -= 1;
+            valence[abc[0] as usize] = valence[abc[0] as usize].wrapping_sub(1);
+            valence[abc[1] as usize] = valence[abc[1] as usize].wrapping_sub(1);
+            valence[abc[2] as usize] = valence[abc[2] as usize].wrapping_sub(1);
 
             // we need to pre-rotate the triangle so that we will find a match in the existing buffer on the next iteration
             let ea = find_strip_next(&buffer[0..buffer_size], (abc[2], abc[1]));
@@ -274,4 +274,24 @@ pub fn unstripify_bound(index_count: usize) -> usize {
     assert!(index_count == 0 || index_count >= 3);
 
     if index_count == 0 { 0 } else { (index_count - 2) * 3 }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::INVALID_INDEX;
+
+    #[test]
+    fn test_stripify_high_valence() {
+        // triangle fan where the valence of the center vertex doesn't fit into 8 bits
+        let indices: Vec<u32> = (1..=300).flat_map(|i| [0, i, i + 1]).collect();
+
+        let mut strip = vec![0; stripify_bound(indices.len())];
+        let strip_size = stripify(&mut strip, &indices, 302, INVALID_INDEX);
+
+        let mut result = vec![0; unstripify_bound(strip_size)];
+        let result_size = unstripify(&mut result, &strip[..strip_size], INVALID_INDEX);
+
+        assert_eq!(result_size, indices.len());
+    }
 }

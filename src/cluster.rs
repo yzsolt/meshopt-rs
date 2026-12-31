@@ -1,5 +1,12 @@
 //! Meshlet building and cluster bounds generation
 
+// This work is based on:
+// Graham Wihlidal. Optimizing the Graphics Pipeline with Compute. 2016
+// Matthaeus Chajdas. GeometryFX 1.2 - Cluster Culling. 2016
+// Jack Ritter. An Efficient Bounding Sphere. 1990
+// Thomas Larsson. Fast and Tight Fitting Bounding Spheres. 2008
+// Ingo Wald, Vlastimil Havran. On building fast kd-Trees for Ray Tracing, and on doing that in O(N log N). 2006
+
 use crate::quantize::quantize_snorm;
 use crate::util::zero_inverse;
 use crate::vertex::{TriangleAdjacency, Vertex, build_triangle_adjacency};
@@ -15,6 +22,10 @@ const MESHLET_MAX_TRIANGLES: usize = 512;
 /// We keep a limited number of seed triangles and add a few triangles per finished meshlet
 const MESHLET_MAX_SEEDS: usize = 256;
 const MESHLET_ADD_SEEDS: usize = 4;
+
+/// To avoid excessive recursion for malformed inputs, we limit the maximum depth of the tree
+#[cfg(feature = "experimental")]
+const MESHLET_MAX_TREE_DEPTH: i32 = 50;
 
 /// Bounds returned by `compute_cluster/meshlet_bounds`.
 ///
@@ -145,31 +156,53 @@ fn build_triangle_adjacency_sparse(adjacency: &mut TriangleAdjacency, indices: &
     }
 }
 
-fn compute_bounding_sphere<Point>(points: &[Point], radii: Option<&[f32]>) -> [f32; 4]
+fn compute_bounding_sphere<Point>(points: &[Point], radii: Option<&[f32]>, axis_count: usize) -> [f32; 4]
 where
     Point: Vertex,
 {
+    #[rustfmt::skip]
+    const AXES: [[f32; 3]; 7] = [
+        // X, Y, Z
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+
+        // XYZ, -XYZ, X-YZ, XY-Z; normalized to unit length
+        [0.57735026, 0.57735026, 0.57735026],
+        [-0.57735026, 0.57735026, 0.57735026],
+        [0.57735026, -0.57735026, 0.57735026],
+        [0.57735026, 0.57735026, -0.57735026],
+    ];
+
     assert!(!points.is_empty());
+    assert!(axis_count <= AXES.len());
 
     let radius_at = |i: usize| radii.map_or(0.0, |radii| radii[i]);
 
-    // find extremum points along all 3 axes; for each axis we get a pair of points with min/max coordinates
-    let mut pmin = [0usize; 3];
-    let mut pmax = [0usize; 3];
+    // find extremum points along all axes; for each axis we get a pair of points with min/max coordinates
+    let mut pmin = [0usize; 7];
+    let mut pmax = [0usize; 7];
+    let mut tmin = [f32::MAX; 7];
+    let mut tmax = [-f32::MAX; 7];
 
     for (i, p) in points.iter().enumerate() {
         let p = p.pos();
         let r = radius_at(i);
 
-        for axis in 0..3 {
-            let bmin = points[pmin[axis]].pos()[axis] - radius_at(pmin[axis]);
-            let bmax = points[pmax[axis]].pos()[axis] + radius_at(pmax[axis]);
+        for axis in 0..axis_count {
+            let ax = &AXES[axis];
 
-            if p[axis] - r < bmin {
+            let tp = ax[0] * p[0] + ax[1] * p[1] + ax[2] * p[2];
+            let tpmin = tp - r;
+            let tpmax = tp + r;
+
+            if tpmin < tmin[axis] {
                 pmin[axis] = i;
+                tmin[axis] = tpmin;
             }
-            if p[axis] + r > bmax {
+            if tpmax > tmax[axis] {
                 pmax[axis] = i;
+                tmax[axis] = tpmax;
             }
         }
     }
@@ -178,7 +211,7 @@ where
     let mut paxis = 0;
     let mut paxisdr = 0.0;
 
-    for axis in 0..3 {
+    for axis in 0..axis_count {
         let p1 = points[pmin[axis]].pos();
         let p2 = points[pmax[axis]].pos();
         let r1 = radius_at(pmin[axis]);
@@ -628,6 +661,432 @@ fn kd_tree_nearest<Point>(
             }
         }
     }
+}
+
+#[cfg(feature = "experimental")]
+#[derive(Clone, Default)]
+struct BvhBox {
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+#[cfg(feature = "experimental")]
+fn box_merge(box_: &mut BvhBox, other: &BvhBox) {
+    for k in 0..3 {
+        box_.min[k] = if other.min[k] < box_.min[k] {
+            other.min[k]
+        } else {
+            box_.min[k]
+        };
+        box_.max[k] = if other.max[k] > box_.max[k] {
+            other.max[k]
+        } else {
+            box_.max[k]
+        };
+    }
+}
+
+#[cfg(feature = "experimental")]
+#[inline(always)]
+fn box_surface(box_: &BvhBox) -> f32 {
+    let sx = box_.max[0] - box_.min[0];
+    let sy = box_.max[1] - box_.min[1];
+    let sz = box_.max[2] - box_.min[2];
+    sx * sy + sx * sz + sy * sz
+}
+
+#[cfg(feature = "experimental")]
+#[inline(always)]
+fn radix_float(v: u32) -> u32 {
+    // if sign bit is 0, flip sign bit
+    // if sign bit is 1, flip everything
+    let mask = ((v as i32) >> 31) as u32 | 0x80000000;
+    v ^ mask
+}
+
+#[cfg(feature = "experimental")]
+fn compute_histogram(hist: &mut [[u32; 3]; 1024], data: &[f32]) {
+    // compute 3 10-bit histograms in parallel (dropping 2 LSB)
+    for v in data {
+        let id = radix_float(v.to_bits()) as usize;
+
+        hist[(id >> 2) & 1023][0] += 1;
+        hist[(id >> 12) & 1023][1] += 1;
+        hist[(id >> 22) & 1023][2] += 1;
+    }
+
+    let mut sum = [0; 3];
+
+    // replace histogram data with prefix histogram sums in-place
+    for h in hist {
+        let sav = *h;
+
+        h.copy_from_slice(&sum);
+
+        sum[0] += sav[0];
+        sum[1] += sav[1];
+        sum[2] += sav[2];
+    }
+
+    assert!(sum.iter().all(|s| *s as usize == data.len()));
+}
+
+#[cfg(feature = "experimental")]
+fn radix_pass(destination: &mut [u32], source: &[u32], keys: &[f32], hist: &mut [[u32; 3]; 1024], pass: usize) {
+    let bitoff = pass * 10 + 2; // drop 2 LSB to be able to use 3 10-bit passes
+
+    for s in source {
+        let id = (radix_float(keys[*s as usize].to_bits()) >> bitoff) & 1023;
+
+        let h = &mut hist[id as usize][pass];
+        destination[*h as usize] = *s;
+        *h += 1;
+    }
+}
+
+#[cfg(feature = "experimental")]
+fn bvh_prepare<V>(boxes: &mut [BvhBox], centroids: &mut [f32], indices: &[u32], face_count: usize, vertices: &[V])
+where
+    V: Vertex,
+{
+    for i in 0..face_count {
+        let a = indices[i * 3 + 0] as usize;
+        let b = indices[i * 3 + 1] as usize;
+        let c = indices[i * 3 + 2] as usize;
+        assert!(a < vertices.len() && b < vertices.len() && c < vertices.len());
+
+        let va = vertices[a].pos();
+        let vb = vertices[b].pos();
+        let vc = vertices[c].pos();
+
+        let box_ = &mut boxes[i];
+
+        for k in 0..3 {
+            box_.min[k] = if va[k] < vb[k] { va[k] } else { vb[k] };
+            box_.min[k] = if vc[k] < box_.min[k] { vc[k] } else { box_.min[k] };
+
+            box_.max[k] = if va[k] > vb[k] { va[k] } else { vb[k] };
+            box_.max[k] = if vc[k] > box_.max[k] { vc[k] } else { box_.max[k] };
+
+            centroids[i + face_count * k] = (box_.min[k] + box_.max[k]) / 2.0;
+        }
+    }
+}
+
+#[cfg(feature = "experimental")]
+fn bvh_pack_leaf(boundary: &mut [u8], order: &[u32], used: &mut [i16], indices: &[u32], max_vertices: usize) -> bool {
+    // count number of unique vertices
+    let mut used_vertices = 0;
+    for index in order {
+        let index = *index as usize;
+        let a = indices[index * 3 + 0] as usize;
+        let b = indices[index * 3 + 1] as usize;
+        let c = indices[index * 3 + 2] as usize;
+
+        used_vertices += (used[a] < 0) as usize + (used[b] < 0) as usize + (used[c] < 0) as usize;
+        used[a] = 1;
+        used[b] = 1;
+        used[c] = 1;
+    }
+
+    // reset used[] for future invocations
+    for index in order {
+        let index = *index as usize;
+        let a = indices[index * 3 + 0] as usize;
+        let b = indices[index * 3 + 1] as usize;
+        let c = indices[index * 3 + 2] as usize;
+
+        used[a] = UNUSED;
+        used[b] = UNUSED;
+        used[c] = UNUSED;
+    }
+
+    if used_vertices > max_vertices {
+        return false;
+    }
+
+    // mark meshlet boundary for future reassembly
+    assert!(!order.is_empty());
+
+    boundary[0] = 1;
+    boundary[1..order.len()].fill(0);
+
+    true
+}
+
+#[cfg(feature = "experimental")]
+fn bvh_pack_tail(
+    boundary: &mut [u8],
+    order: &[u32],
+    used: &mut [i16],
+    indices: &[u32],
+    max_vertices: usize,
+    max_triangles: usize,
+) {
+    let count = order.len();
+    let mut i = 0;
+
+    while i < count {
+        let chunk = if i + max_triangles <= count {
+            max_triangles
+        } else {
+            count - i
+        };
+
+        if bvh_pack_leaf(&mut boundary[i..], &order[i..i + chunk], used, indices, max_vertices) {
+            i += chunk;
+            continue;
+        }
+
+        // chunk is vertex bound, split it into smaller meshlets
+        assert!(chunk > max_vertices / 3);
+
+        bvh_pack_leaf(
+            &mut boundary[i..],
+            &order[i..i + max_vertices / 3],
+            used,
+            indices,
+            max_vertices,
+        );
+        i += max_vertices / 3;
+    }
+}
+
+#[cfg(feature = "experimental")]
+fn bvh_divisible(count: usize, min: usize, max: usize) -> bool {
+    // count is representable as a sum of values in [min..max] if if it in range of [k*min..k*min+k*(max-min)]
+    // equivalent to ceil(count / max) <= floor(count / min), but the form below allows using idiv (see nv_cluster_builder)
+    // we avoid expensive integer divisions in the common case where min is <= max/2
+    if min * 2 <= max {
+        count >= min
+    } else {
+        count % min <= (count / min) * (max - min)
+    }
+}
+
+#[cfg(feature = "experimental")]
+#[allow(clippy::too_many_arguments)]
+fn bvh_pivot(
+    boxes: &[BvhBox],
+    order: &[u32],
+    costs: &mut [f32],
+    step: usize,
+    min: usize,
+    max: usize,
+    fill: f32,
+    out_cost: &mut f32,
+) -> usize {
+    let count = order.len();
+
+    let mut accuml = boxes[order[0] as usize].clone();
+    let mut accumr = boxes[order[count - 1] as usize].clone();
+
+    // accumulate SAH cost in forward and backward directions
+    for i in 0..count {
+        box_merge(&mut accuml, &boxes[order[i] as usize]);
+        box_merge(&mut accumr, &boxes[order[count - 1 - i] as usize]);
+
+        costs[i] = box_surface(&accuml);
+        costs[i + count] = box_surface(&accumr);
+    }
+
+    let aligned = count >= min * 2 && bvh_divisible(count, min, max);
+    let end = if aligned { count - min } else { count - 1 };
+
+    let rmaxf = 1.0 / max as i32 as f32;
+
+    // find best split that minimizes SAH
+    let mut bestsplit = 0;
+    let mut bestcost = f32::MAX;
+
+    for i in (min - 1..end).step_by(step) {
+        let lsplit = i + 1;
+        let rsplit = count - (i + 1);
+
+        if !bvh_divisible(lsplit, min, max) {
+            continue;
+        }
+        if aligned && !bvh_divisible(rsplit, min, max) {
+            continue;
+        }
+
+        // costs[x] = inclusive surface area of boxes[0..x]
+        // costs[count-1-x] = inclusive surface area of boxes[x..count-1]
+        let larea = costs[i];
+        let rarea = costs[(count - 1 - (i + 1)) + count];
+        let mut cost = larea * lsplit as i32 as f32 + rarea * rsplit as i32 as f32;
+
+        if cost > bestcost {
+            continue;
+        }
+
+        // fill cost; use floating point math to avoid expensive integer modulo
+        let lrest = ((lsplit + max - 1) as i32 as f32 * rmaxf) as i32 * max as i32 - lsplit as i32;
+        let rrest = ((rsplit + max - 1) as i32 as f32 * rmaxf) as i32 * max as i32 - rsplit as i32;
+
+        cost += fill * (lrest as f32 * larea + rrest as f32 * rarea);
+
+        if cost < bestcost {
+            bestcost = cost;
+            bestsplit = i + 1;
+        }
+    }
+
+    *out_cost = bestcost;
+    bestsplit
+}
+
+#[cfg(feature = "experimental")]
+fn bvh_partition(target: &mut [u32], order: &[u32], sides: &[u8], split: usize) {
+    let mut l = 0;
+    let mut r = split;
+
+    for index in order {
+        let side = sides[*index as usize] as usize;
+        target[if side != 0 { r } else { l }] = *index;
+        l += 1;
+        l -= side;
+        r += side;
+    }
+
+    assert!(l == split && r == order.len());
+}
+
+/// Scratch memory used by `bvh_split`; the contents aren't preserved between the calls
+#[cfg(feature = "experimental")]
+struct BvhScratch {
+    /// 2 floats per triangle for SAH costs
+    costs: Vec<f32>,
+    /// 1 uint per triangle for partitioning
+    temp: Vec<u32>,
+    /// 1 byte per triangle for partitioning
+    sides: Vec<u8>,
+}
+
+#[cfg(feature = "experimental")]
+#[allow(clippy::too_many_arguments)]
+fn bvh_split(
+    boxes: &[BvhBox],
+    axes: [&mut [u32]; 3],
+    boundary: &mut [u8],
+    depth: i32,
+    scratch: &mut BvhScratch,
+    used: &mut [i16],
+    indices: &[u32],
+    max_vertices: usize,
+    min_triangles: usize,
+    max_triangles: usize,
+    fill_weight: f32,
+) {
+    let count = axes[0].len();
+
+    if depth >= MESHLET_MAX_TREE_DEPTH {
+        return bvh_pack_tail(boundary, axes[0], used, indices, max_vertices, max_triangles);
+    }
+
+    if count <= max_triangles && bvh_pack_leaf(boundary, axes[0], used, indices, max_vertices) {
+        return;
+    }
+
+    // we can use step=1 unconditionally but to reduce the cost for min=max case we use step=max
+    let step = if min_triangles == max_triangles && count > max_triangles {
+        max_triangles
+    } else {
+        1
+    };
+
+    // if we could not pack the meshlet, we must be vertex bound
+    let mint = if count <= max_triangles && max_vertices / 3 < min_triangles {
+        max_vertices / 3
+    } else {
+        min_triangles
+    };
+
+    // only use fill weight if we are optimizing for triangle count
+    let fill = if count <= max_triangles { 0.0 } else { fill_weight };
+
+    // find best split that minimizes SAH
+    let mut bestk = None;
+    let mut bestsplit = 0;
+    let mut bestcost = f32::MAX;
+
+    for k in 0..3 {
+        let mut axiscost = f32::MAX;
+        let axissplit = bvh_pivot(
+            boxes,
+            axes[k],
+            &mut scratch.costs,
+            step,
+            mint,
+            max_triangles,
+            fill,
+            &mut axiscost,
+        );
+
+        if axissplit != 0 && axiscost < bestcost {
+            bestk = Some(k);
+            bestcost = axiscost;
+            bestsplit = axissplit;
+        }
+    }
+
+    // this may happen if SAH costs along the admissible splits are NaN
+    let Some(bestk) = bestk else {
+        return bvh_pack_tail(boundary, axes[0], used, indices, max_vertices, max_triangles);
+    };
+
+    // mark sides of split for partitioning
+    for index in &axes[bestk][..bestsplit] {
+        scratch.sides[*index as usize] = 0;
+    }
+
+    for index in &axes[bestk][bestsplit..] {
+        scratch.sides[*index as usize] = 1;
+    }
+
+    // partition all axes into two sides, maintaining order
+    for k in 0..3 {
+        if k == bestk {
+            continue;
+        }
+
+        let temp = &mut scratch.temp[..count];
+        temp.copy_from_slice(axes[k]);
+        bvh_partition(axes[k], temp, &scratch.sides, bestsplit);
+    }
+
+    let [orderx, ordery, orderz] = axes;
+    let (orderxl, orderxr) = orderx.split_at_mut(bestsplit);
+    let (orderyl, orderyr) = ordery.split_at_mut(bestsplit);
+    let (orderzl, orderzr) = orderz.split_at_mut(bestsplit);
+    let (boundaryl, boundaryr) = boundary.split_at_mut(bestsplit);
+
+    bvh_split(
+        boxes,
+        [orderxl, orderyl, orderzl],
+        boundaryl,
+        depth + 1,
+        scratch,
+        used,
+        indices,
+        max_vertices,
+        min_triangles,
+        max_triangles,
+        fill_weight,
+    );
+    bvh_split(
+        boxes,
+        [orderxr, orderyr, orderzr],
+        boundaryr,
+        depth + 1,
+        scratch,
+        used,
+        indices,
+        max_vertices,
+        min_triangles,
+        max_triangles,
+        fill_weight,
+    );
 }
 
 /// Returns worst case size requirement for [build_meshlets].
@@ -1239,6 +1698,158 @@ where
     )
 }
 
+/// Meshlet builder that produces clusters optimized for raytracing.
+///
+/// Splits the mesh into a set of meshlets, similarly to [build_meshlets], but optimizes cluster subdivision for raytracing and allows to specify minimum and maximum number of triangles per meshlet.
+///
+/// # Arguments
+///
+/// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound] using `min_triangles` (not max!)
+/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
+/// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
+/// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`; both `min_triangles` and `max_triangles` must be divisible by 4)
+/// * `fill_weight`: allows to prioritize clusters that are closer to maximum size at some cost to SAH quality; 0.5 is a safe default
+#[cfg(feature = "experimental")]
+#[allow(clippy::too_many_arguments)]
+pub fn build_meshlets_spatial<V>(
+    meshlets: &mut [Meshlet],
+    meshlet_vertices: &mut [u32],
+    meshlet_triangles: &mut [u8],
+    indices: &[u32],
+    vertices: &[V],
+    max_vertices: usize,
+    min_triangles: usize,
+    max_triangles: usize,
+    fill_weight: f32,
+) -> usize
+where
+    V: Vertex,
+{
+    assert!(indices.len().is_multiple_of(3));
+
+    assert!((3..=MESHLET_MAX_VERTICES).contains(&max_vertices));
+    assert!(min_triangles >= 1 && min_triangles <= max_triangles && max_triangles <= MESHLET_MAX_TRIANGLES);
+    assert!(min_triangles.is_multiple_of(4) && max_triangles.is_multiple_of(4)); // ensures the caller will compute output space properly as index data is 4b aligned
+
+    if indices.is_empty() {
+        return 0;
+    }
+
+    let face_count = indices.len() / 3;
+
+    // compute bounding boxes and centroids for sorting
+    let mut boxes = vec![BvhBox::default(); face_count];
+    let mut centroids = vec![0f32; face_count * 3];
+    bvh_prepare(&mut boxes, &mut centroids, indices, face_count, vertices);
+
+    let mut axes = vec![0u32; face_count * 3];
+    let mut temp = vec![0u32; face_count];
+
+    for (order, keys) in axes
+        .chunks_exact_mut(face_count)
+        .zip(centroids.chunks_exact(face_count))
+    {
+        let mut hist = [[0u32; 3]; 1024];
+        compute_histogram(&mut hist, keys);
+
+        // 3-pass radix sort computes the resulting order into axes
+        for (i, t) in temp.iter_mut().enumerate() {
+            *t = i as u32;
+        }
+
+        radix_pass(order, &temp, keys, &mut hist, 0);
+        radix_pass(&mut temp, order, keys, &mut hist, 1);
+        radix_pass(order, &temp, keys, &mut hist, 2);
+    }
+
+    // index of the vertex in the meshlet, `UNUSED` if the vertex isn't used
+    let mut used = vec![UNUSED; vertices.len()];
+
+    let mut boundary = vec![0u8; face_count];
+
+    let mut scratch = BvhScratch {
+        costs: vec![0.0; face_count * 2],
+        temp,
+        sides: vec![0; face_count],
+    };
+
+    let (orderx, orderyz) = axes.split_at_mut(face_count);
+    let (ordery, orderz) = orderyz.split_at_mut(face_count);
+
+    bvh_split(
+        &boxes,
+        [orderx, ordery, orderz],
+        &mut boundary,
+        0,
+        &mut scratch,
+        &mut used,
+        indices,
+        max_vertices,
+        min_triangles,
+        max_triangles,
+        fill_weight,
+    );
+
+    // compute the desired number of meshlets; note that on some meshes with a lot of vertex bound clusters this might go over the bound
+    let mut meshlet_count = 0;
+    for b in &boundary {
+        assert!(*b <= 1);
+        meshlet_count += *b as usize;
+    }
+
+    let meshlet_bound = build_meshlets_bound(indices.len(), max_vertices, min_triangles);
+
+    // pack triangles into meshlets according to the order and boundaries marked by bvh_split
+    let mut meshlet = Meshlet::default();
+    let mut meshlet_offset = 0;
+    let mut meshlet_pending = meshlet_count;
+
+    for i in 0..face_count {
+        assert!(boundary[i] <= 1);
+        let mut split = i > 0 && boundary[i] == 1;
+
+        // while we are over the limit, we ignore boundary[] data and disable splits until we free up enough space
+        if split && meshlet_count > meshlet_bound && meshlet_offset + meshlet_pending >= meshlet_bound {
+            split = false;
+        }
+
+        let index = orderx[i] as usize;
+        assert!(index < face_count);
+
+        let abc = [
+            indices[index * 3 + 0],
+            indices[index * 3 + 1],
+            indices[index * 3 + 2],
+        ];
+
+        // appends triangle to the meshlet and writes previous meshlet to the output if full
+        meshlet_offset += append_meshlet(
+            &mut meshlet,
+            abc,
+            &mut used,
+            meshlets,
+            meshlet_vertices,
+            meshlet_triangles,
+            meshlet_offset,
+            max_vertices,
+            max_triangles,
+            split,
+        ) as usize;
+        meshlet_pending -= boundary[i] as usize;
+    }
+
+    if meshlet.triangle_count > 0 {
+        finish_meshlet(&meshlet, meshlet_triangles);
+
+        meshlets[meshlet_offset] = meshlet;
+        meshlet_offset += 1;
+    }
+
+    assert!(meshlet_offset <= meshlet_bound);
+
+    meshlet_offset
+}
+
 /// Creates bounding volumes that can be used for frustum, backface and occlusion culling.
 ///
 /// For backface culling with orthographic projection, use the following formula to reject backfacing clusters:
@@ -1325,12 +1936,12 @@ where
     }
 
     // compute cluster bounding sphere; we'll use the center to determine normal cone apex as well
-    let psphere = compute_bounding_sphere(corners[0..triangles].as_flattened(), None);
+    let psphere = compute_bounding_sphere(corners[0..triangles].as_flattened(), None, 7);
 
     let center = [psphere[0], psphere[1], psphere[2]];
 
     // treating triangle normals as points, find the bounding sphere - the sphere center determines the optimal cone axis
-    let nsphere = compute_bounding_sphere(&normals[0..triangles], None);
+    let nsphere = compute_bounding_sphere(&normals[0..triangles], None, 3);
 
     let mut axis = [nsphere[0], nsphere[1], nsphere[2]];
     let axislength = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
@@ -1464,7 +2075,7 @@ where
         return bounds;
     }
 
-    let psphere = compute_bounding_sphere(positions, radii);
+    let psphere = compute_bounding_sphere(positions, radii, 7);
 
     bounds.center = [psphere[0], psphere[1], psphere[2]];
     bounds.radius = psphere[3];
@@ -1636,14 +2247,8 @@ mod test {
         ];
         let vbr = [0.0, 1.0, 2.0, 3.0];
 
-        // without the radius, the center is somewhere inside the tetrahedron
-        // note that we currently compute a somewhat suboptimal sphere here due to the tetrahedron being perfecly axis aligned
+        // without the radius, the center is inside the tetrahedron
         let bounds = compute_sphere_bounds(&vb, None);
-        assert!(bounds.radius < 0.97);
-
-        // forcing a better initial guess for the center by using different radii produces a close to optimal sphere
-        let eps = [1e-3, 2e-3, 3e-3, 4e-3];
-        let bounds = compute_sphere_bounds(&vb, Some(&eps));
         assert!((bounds.center[0] - 0.5).abs() < 1e-2);
         assert!((bounds.center[1] - 0.5).abs() < 1e-2);
         assert!((bounds.center[2] - 0.5).abs() < 1e-2);
@@ -1784,6 +2389,94 @@ mod test {
                 assert_eq!(m.vertex_count as usize, 8 / count);
             }
         }
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_meshlets_spatial() {
+        // two tetrahedrons far apart
+        #[rustfmt::skip]
+        let vb = vb_from_slice(&[
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+            10.0, 0.0, 0.0, 11.0, 0.0, 0.0, 10.0, 1.0, 0.0, 10.0, 0.0, 1.0,
+        ]);
+
+        #[rustfmt::skip]
+        let ib = [
+            0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2,
+            4, 5, 6, 4, 6, 7, 4, 7, 5, 5, 7, 6,
+        ];
+
+        // up to 2 meshlets with min_triangles=4
+        assert_eq!(build_meshlets_bound(2 * 4 * 3, 16, 4), 2);
+
+        let mut ml = [Meshlet::default(), Meshlet::default()];
+        let mut mv = [0u32; 2 * 16];
+        let mut mt = [0u8; 2 * 8 * 3]; // 2 meshlets with up to 8 triangles
+
+        // with strict limits, we should get one meshlet (maxt=8) or two (maxt=4)
+        assert_eq!(
+            build_meshlets_spatial(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 8, 8, 0.0),
+            1
+        );
+        assert_eq!(ml[0].triangle_count, 8);
+        assert_eq!(ml[0].vertex_count, 8);
+
+        assert_eq!(
+            build_meshlets_spatial(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 4, 0.0),
+            2
+        );
+        assert_eq!(ml[0].triangle_count, 4);
+        assert_eq!(ml[0].vertex_count, 4);
+        assert_eq!(ml[1].triangle_count, 4);
+        assert_eq!(ml[1].vertex_count, 4);
+
+        // with maxv=4 we should get two meshlets since we can't accomodate both
+        assert_eq!(
+            build_meshlets_spatial(&mut ml, &mut mv, &mut mt, &ib, &vb, 4, 4, 8, 0.0),
+            2
+        );
+        assert_eq!(ml[0].triangle_count, 4);
+        assert_eq!(ml[0].vertex_count, 4);
+        assert_eq!(ml[1].triangle_count, 4);
+        assert_eq!(ml[1].vertex_count, 4);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_meshlets_spatial_deep() {
+        const N: usize = 400;
+        const MAX_VERTICES: usize = 4;
+        const MAX_TRIANGLES: usize = 4;
+
+        let mut vb = vec![[0f32; 3]; N + 1];
+        let mut ib = [0u32; N * 3];
+
+        for i in 0..N {
+            vb[i + 1] = [1.2f32.powf(i as f32); 3];
+
+            ib[i * 3 + 0] = 0;
+            ib[i * 3 + 1] = i as u32 + 1;
+            ib[i * 3 + 2] = i as u32 + 1;
+        }
+
+        let max_meshlets = build_meshlets_bound(N * 3, MAX_VERTICES, MAX_TRIANGLES);
+        let mut ml = vec![Meshlet::default(); max_meshlets];
+        let mut mv = vec![0u32; max_meshlets * MAX_VERTICES];
+        let mut mt = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
+
+        let result = build_meshlets_spatial(
+            &mut ml,
+            &mut mv,
+            &mut mt,
+            &ib,
+            &vb,
+            MAX_VERTICES,
+            MAX_TRIANGLES,
+            MAX_TRIANGLES,
+            0.0,
+        );
+        assert_eq!(result, N);
     }
 
     #[test]

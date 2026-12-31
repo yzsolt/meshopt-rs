@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v0.23 is covered except SIMD and WASM support, and later versions are ported in incremental steps.
+`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v0.24 is covered except SIMD and WASM support, and later versions are ported in incremental steps.
 
 **Follow the original implementation as closely as possible**: similar naming, code structure, comments and doc comments, so that upstream changes stay easy to port. Don't restructure an algorithm just to make it more idiomatic. The port proceeds manually, commit by commit in upstream order (a merged upstream PR can be one step), preserving the original logic and naming. Porting commits use the same `area: Message` subject style (`vertexcodec:`, `simplifier:`, `demo:`).
 
@@ -53,9 +53,9 @@ Upstream's C++ files map to modules here, with functions losing the `meshopt_` p
 | --- | --- |
 | `indexgenerator`, `indexcodec` | `index::generator`, `index::buffer` + `index::sequence` |
 | `vertexcodec`, `vertexfilter` | `vertex::buffer`, `vertex::filter` |
-| `vcacheoptimizer` + `vcacheanalyzer` | `vertex::cache` |
-| `vfetchoptimizer` + `vfetchanalyzer` | `vertex::fetch` |
-| `overdrawoptimizer` + `overdrawanalyzer` | `overdraw` |
+| `vcacheoptimizer` + `indexanalyzer` | `vertex::cache` |
+| `vfetchoptimizer` + `indexanalyzer` | `vertex::fetch` |
+| `overdrawoptimizer` + `rasterizer` | `overdraw` |
 | `clusterizer`, `partition`, `simplifier`, `spatialorder`, `stripifier`, `quantization` | `cluster`, `partition`, `simplify`, `spatial_order`, `stripify`, `quantize` |
 
 Upstream's raw pointer + stride parameters are replaced by two abstractions:

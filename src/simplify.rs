@@ -105,19 +105,15 @@ mod hash {
     #[derive(Clone)]
     pub struct VertexPosition(pub [f32; 3]);
 
-    impl VertexPosition {
-        const BYTES: usize = std::mem::size_of::<Self>();
-
-        fn as_bytes(&self) -> &[u8] {
-            let bytes: &[u8; Self::BYTES] = unsafe { std::mem::transmute(&self.0) };
-            bytes
-        }
-    }
-
     impl Hash for VertexPosition {
         fn hash<H: Hasher>(&self, state: &mut H) {
             let [x, y, z] = self.0;
             let [x, y, z] = [f32::to_bits(x), f32::to_bits(y), f32::to_bits(z)];
+
+            // replace negative zero with zero
+            let x = if x == 0x80000000 { 0 } else { x };
+            let y = if y == 0x80000000 { 0 } else { y };
+            let z = if z == 0x80000000 { 0 } else { z };
 
             // scramble bits to make sure that integer coordinates have entropy in lower bits
             let x = x ^ (x >> 17);
@@ -131,7 +127,7 @@ mod hash {
 
     impl PartialEq for VertexPosition {
         fn eq(&self, other: &Self) -> bool {
-            self.as_bytes() == other.as_bytes()
+            self.0 == other.0
         }
     }
 
@@ -149,7 +145,7 @@ mod hash {
 
 fn build_position_remap<V, const ATTR_COUNT: usize>(
     remap: &mut [u32],
-    wedge: &mut [u32],
+    wedge: Option<&mut [u32]>,
     vertices: &[V],
     vertex_count: usize,
     sparse_remap: Option<&[u32]>,
@@ -175,6 +171,10 @@ fn build_position_remap<V, const ATTR_COUNT: usize>(
             }
         };
     }
+
+    let Some(wedge) = wedge else {
+        return;
+    };
 
     // build wedge table: for each vertex, which other vertex is the next wedge that also maps to the same vertex?
     // entries in table form a (cyclic) wedge loop per vertex; for manifold vertices, wedge[i] == remap[i] == i
@@ -2064,9 +2064,10 @@ where
     update_edge_adjacency(&mut adjacency, result, vertex_count, None);
 
     // build position remap that maps each vertex to the one with identical position
+    // wedge table stores next vertex with identical position for each vertex
     let mut remap = vec![0u32; vertex_count];
     let mut wedge = vec![0u32; vertex_count];
-    build_position_remap(&mut remap, &mut wedge, vertices, vertex_count, sparse_remap);
+    build_position_remap(&mut remap, Some(&mut wedge), vertices, vertex_count, sparse_remap);
 
     // classify vertices; vertex kind determines collapse rules, see `CAN_COLLAPSE`
     let mut vertex_kind = vec![VertexKind::Manifold; vertex_count];
@@ -2527,6 +2528,51 @@ where
     write
 }
 
+/// Reduces the number of triangles in the mesh by removing small isolated parts of the mesh.
+///
+/// Returns the number of indices after simplification, with destination containing new index data.
+/// The resulting index buffer references vertices from the original vertex buffer.
+/// If the original vertex data isn't required, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+///
+/// # Arguments
+///
+/// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements
+/// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
+#[cfg(feature = "experimental")]
+pub fn simplify_prune<V>(destination: &mut [u32], indices: &[u32], vertices: &[V], target_error: f32) -> usize
+where
+    V: Vertex,
+{
+    assert!(indices.len().is_multiple_of(3));
+    assert!(target_error >= 0.0);
+
+    let result = &mut destination[..indices.len()];
+    result.copy_from_slice(indices);
+
+    // build position remap that maps each vertex to the one with identical position
+    let mut remap = vec![0u32; vertices.len()];
+    build_position_remap(&mut remap, None, vertices, vertices.len(), None);
+
+    let mut vertex_positions = vec![Vector3::default(); vertices.len()];
+    rescale_positions(&mut vertex_positions, vertices, None);
+
+    let mut components = vec![0u32; vertices.len()];
+    let component_count = build_components(&mut components, vertices.len(), indices, &remap);
+
+    let mut component_errors = vec![0f32; component_count * 4]; // overallocate for temporary use inside measure_components
+    measure_components(&mut component_errors, component_count, &components, &vertex_positions);
+
+    let mut component_nexterror = 0.0;
+    prune_components(
+        result,
+        &components,
+        &component_errors,
+        component_count,
+        target_error * target_error,
+        &mut component_nexterror,
+    )
+}
+
 /// Reduces the number of points in the cloud to reach the given target.
 ///
 /// Returns the number of points after simplification, with destination containing new index data.
@@ -2707,6 +2753,23 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_position_remap_negative_zero() {
+        let vb = [
+            [0.0, 1.0, 0.0],
+            [-0.0, 1.0, 0.0],
+            [0.0, -1.0, -0.0],
+            [0.0, -1.0, 0.0],
+        ];
+
+        let mut remap = [0u32; 4];
+        let mut wedge = [0u32; 4];
+        build_position_remap(&mut remap, Some(&mut wedge), &vb, vb.len(), None);
+
+        assert_eq!(remap, [0, 0, 2, 2]);
+        assert_eq!(wedge, [1, 0, 3, 2]);
+    }
 
     struct TestVertex {
         x: f32,
@@ -3734,5 +3797,34 @@ mod test {
             expected.len()
         );
         assert_eq!(&dst[0..expected.len()], expected);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_simplify_prune_func() {
+        #[rustfmt::skip]
+        let ib = [
+            0, 1, 2,
+            3, 4, 5,
+            6, 7, 8,
+        ];
+
+        #[rustfmt::skip]
+        let vb = vb_from_slice(&[
+            0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0,
+            0.0, 2.0, 1.0,
+            2.0, 0.0, 1.0,
+            0.0, 0.0, 2.0,
+            0.0, 4.0, 2.0,
+            4.0, 0.0, 2.0,
+        ]);
+
+        let mut dst = [0u32; 9];
+
+        assert_eq!(simplify_prune(&mut dst, &ib, &vb, 0.5), 3);
+        assert_eq!(dst[..3], [6, 7, 8]);
     }
 }
