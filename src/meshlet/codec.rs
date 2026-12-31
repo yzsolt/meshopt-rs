@@ -290,8 +290,6 @@ fn decode_vertices<V: MeshletVertex>(
 ) -> Result<usize, DecodeError> {
     let mut last: u32 = u32::MAX;
 
-    const MASKS: [u32; 5] = [0, 0xff, 0xffff, 0xffffff, 0xffffffff];
-
     for (group, code4) in vertices.chunks_mut(4).zip(ctrl) {
         if data > bound {
             return Err(DecodeError::UnexpectedEof);
@@ -302,7 +300,8 @@ fn decode_vertices<V: MeshletVertex>(
             let length = if *code4 == 0xff { 4 } else { code as usize };
 
             // branchlessly read up to 4 bytes
-            let v = u32::from_le_bytes(buffer[data..data + 4].try_into().unwrap()) & MASKS[length];
+            let mask = if length == 4 { !0 } else { (1 << (8 * length)) - 1 };
+            let v = u32::from_le_bytes(buffer[data..data + 4].try_into().unwrap()) & mask;
 
             // unzigzag + 1
             let d = (v >> 1) ^ (v & 1).wrapping_neg();
