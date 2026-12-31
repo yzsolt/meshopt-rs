@@ -53,9 +53,9 @@ Upstream's C++ files map to modules here, with functions losing the `meshopt_` p
 | --- | --- |
 | `indexgenerator`, `indexcodec` | `index::generator`, `index::buffer` + `index::sequence` |
 | `vertexcodec`, `vertexfilter` | `vertex::buffer`, `vertex::filter` |
-| `vcacheoptimizer` + `vcacheanalyzer` | `vertex::cache` |
-| `vfetchoptimizer` + `vfetchanalyzer` | `vertex::fetch` |
-| `overdrawoptimizer` + `overdrawanalyzer` | `overdraw` |
+| `vcacheoptimizer` + `indexanalyzer` | `vertex::cache` |
+| `vfetchoptimizer` + `indexanalyzer` | `vertex::fetch` |
+| `overdrawoptimizer` + `rasterizer` | `overdraw` |
 | `clusterizer`, `partition`, `simplifier`, `spatialorder`, `stripifier`, `quantization` | `cluster`, `partition`, `simplify`, `spatial_order`, `stripify`, `quantize` |
 
 Upstream's raw pointer + stride parameters are replaced by two abstractions:

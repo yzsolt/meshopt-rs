@@ -1,4 +1,4 @@
-//! Overdraw analysis and optimization
+//! Overdraw analysis and optimization, coverage analysis
 
 use crate::Vector3;
 use crate::quantize::quantize_unorm;
@@ -13,6 +13,14 @@ pub struct OverdrawStatistics {
     pub pixels_shaded: u32,
     /// Shaded pixels / covered pixels; best case is 1.0
     pub overdraw: f32,
+}
+
+#[cfg(feature = "experimental")]
+#[derive(Default)]
+pub struct CoverageStatistics {
+    pub coverage: [f32; 3],
+    /// Viewport size in mesh coordinates
+    pub extent: f32,
 }
 
 struct OverdrawBuffer {
@@ -38,8 +46,8 @@ fn compute_depth_gradients(v1: Vector3, v2: Vector3, v3: Vector3) -> (f32, f32, 
     let det = (v2.x - v1.x) * (v3.y - v1.y) - (v2.y - v1.y) * (v3.x - v1.x);
     let invdet = zero_inverse(det);
 
-    let dzdx = (v2.z - v1.z) * (v3.y - v1.y) - (v2.y - v1.y) * (v3.z - v1.z) * invdet;
-    let dzdy = (v2.x - v1.x) * (v3.z - v1.z) - (v2.z - v1.z) * (v3.x - v1.x) * invdet;
+    let dzdx = ((v2.z - v1.z) * (v3.y - v1.y) - (v2.y - v1.y) * (v3.z - v1.z)) * invdet;
+    let dzdy = ((v2.x - v1.x) * (v3.z - v1.z) - (v2.z - v1.z) * (v3.x - v1.x)) * invdet;
 
     (det, dzdx, dzdy)
 }
@@ -74,7 +82,7 @@ fn rasterize(buffer: &mut OverdrawBuffer, mut v1: Vector3, mut v2: Vector3, mut 
     // bounding rectangle, clipped against viewport
     // since we rasterize pixels with covered centers, min >0.5 should round up
     // as for max, due to top-left filling convention we will never rasterize right/bottom edges
-    // so max >= 0.5 should round down
+    // so max >= 0.5 should round down for inclusive bounds, and up for exclusive (in our case)
     let minx = ((x1.min(x2.min(x3)) + 7) >> 4).max(0);
     let maxx = ((x1.max(x2.max(x3)) + 7) >> 4).min(VIEWPORT as i32);
     let miny = ((y1.min(y2.min(y3)) + 7) >> 4).max(0);
@@ -138,22 +146,13 @@ fn rasterize(buffer: &mut OverdrawBuffer, mut v1: Vector3, mut v2: Vector3, mut 
     }
 }
 
-/// Returns overdraw statistics using a software rasterizer.
-///
-/// Results may not match actual GPU performance.
-pub fn analyze_overdraw<V>(indices: &[u32], vertices: &[V]) -> OverdrawStatistics
+fn transform_triangles<V>(triangles: &mut [f32], indices: &[u32], vertices: &[V]) -> f32
 where
     V: Vertex,
 {
-    assert!(indices.len().is_multiple_of(3));
-
-    let mut result = OverdrawStatistics::default();
-
     let (minv, extent) = calc_pos_extents(vertices.iter().map(|v| v.pos()));
 
     let scale = VIEWPORT as f32 / extent;
-
-    let mut triangles = vec![0.0; indices.len() * 3];
 
     for (i, index) in indices.iter().enumerate() {
         let index = *index as usize;
@@ -165,38 +164,58 @@ where
         triangles[i * 3 + 2] = (v[2] - minv[2]) * scale;
     }
 
+    extent
+}
+
+fn rasterize_triangles(buffer: &mut OverdrawBuffer, triangles: &[f32], axis: usize) {
+    for vn in triangles.chunks_exact(9) {
+        let vn0 = &vn[0..3];
+        let vn1 = &vn[3..6];
+        let vn2 = &vn[6..9];
+
+        match axis {
+            0 => rasterize(
+                buffer,
+                Vector3::new(vn0[2], vn0[1], vn0[0]),
+                Vector3::new(vn1[2], vn1[1], vn1[0]),
+                Vector3::new(vn2[2], vn2[1], vn2[0]),
+            ),
+            1 => rasterize(
+                buffer,
+                Vector3::new(vn0[0], vn0[2], vn0[1]),
+                Vector3::new(vn1[0], vn1[2], vn1[1]),
+                Vector3::new(vn2[0], vn2[2], vn2[1]),
+            ),
+            2 => rasterize(
+                buffer,
+                Vector3::new(vn0[1], vn0[0], vn0[2]),
+                Vector3::new(vn1[1], vn1[0], vn1[2]),
+                Vector3::new(vn2[1], vn2[0], vn2[2]),
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Returns overdraw statistics using a software rasterizer.
+///
+/// Results may not match actual GPU performance.
+pub fn analyze_overdraw<V>(indices: &[u32], vertices: &[V]) -> OverdrawStatistics
+where
+    V: Vertex,
+{
+    assert!(indices.len().is_multiple_of(3));
+
+    let mut result = OverdrawStatistics::default();
+
+    let mut triangles = vec![0.0; indices.len() * 3];
+    transform_triangles(&mut triangles, indices, vertices);
+
     let mut buffer = Box::default();
 
     for axis in 0..3 {
         *buffer = OverdrawBuffer::default();
-
-        for vn in triangles.chunks_exact(9) {
-            let vn0 = &vn[0..3];
-            let vn1 = &vn[3..6];
-            let vn2 = &vn[6..9];
-
-            match axis {
-                0 => rasterize(
-                    &mut buffer,
-                    Vector3::new(vn0[2], vn0[1], vn0[0]),
-                    Vector3::new(vn1[2], vn1[1], vn1[0]),
-                    Vector3::new(vn2[2], vn2[1], vn2[0]),
-                ),
-                1 => rasterize(
-                    &mut buffer,
-                    Vector3::new(vn0[0], vn0[2], vn0[1]),
-                    Vector3::new(vn1[0], vn1[2], vn1[1]),
-                    Vector3::new(vn2[0], vn2[2], vn2[1]),
-                ),
-                2 => rasterize(
-                    &mut buffer,
-                    Vector3::new(vn0[1], vn0[0], vn0[2]),
-                    Vector3::new(vn1[1], vn1[0], vn1[2]),
-                    Vector3::new(vn2[1], vn2[0], vn2[2]),
-                ),
-                _ => unreachable!(),
-            }
-        }
+        rasterize_triangles(&mut buffer, &triangles, axis);
 
         for y in 0..VIEWPORT {
             for x in 0..VIEWPORT {
@@ -215,6 +234,41 @@ where
     } else {
         0.0
     };
+
+    result
+}
+
+/// Returns coverage statistics (ratio of viewport pixels covered from each axis) using a software rasterizer.
+#[cfg(feature = "experimental")]
+pub fn analyze_coverage<V>(indices: &[u32], vertices: &[V]) -> CoverageStatistics
+where
+    V: Vertex,
+{
+    assert!(indices.len().is_multiple_of(3));
+
+    let mut result = CoverageStatistics::default();
+
+    let mut triangles = vec![0.0; indices.len() * 3];
+    let extent = transform_triangles(&mut triangles, indices, vertices);
+
+    let mut buffer = Box::default();
+
+    for axis in 0..3 {
+        *buffer = OverdrawBuffer::default();
+        rasterize_triangles(&mut buffer, &triangles, axis);
+
+        let mut covered: u32 = 0;
+
+        for y in 0..VIEWPORT {
+            for x in 0..VIEWPORT {
+                covered += ((buffer.overdraw[y][x][0] | buffer.overdraw[y][x][1]) > 0) as u32;
+            }
+        }
+
+        result.coverage[axis] = covered as f32 / (VIEWPORT * VIEWPORT) as f32;
+    }
+
+    result.extent = extent;
 
     result
 }

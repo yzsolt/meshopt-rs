@@ -1639,6 +1639,23 @@ fn reindex_fuzzy(mesh: &Mesh) {
     );
 }
 
+#[cfg(feature = "experimental")]
+fn coverage(mesh: &Mesh) {
+    let start = Instant::now();
+
+    let cs = analyze_coverage(&mesh.indices, &mesh.vertices);
+
+    let duration = start.elapsed();
+
+    println!(
+        "Coverage : X {:.1}% Y {:.1}% Z {:.1}% in {:.2} msec",
+        cs.coverage[0] * 100.0,
+        cs.coverage[1] * 100.0,
+        cs.coverage[2] * 100.0,
+        duration.as_micros() as f64 / 1000.0
+    );
+}
+
 fn process(mesh: &Mesh) {
     optimize(mesh, "Original", |_| {});
     optimize(mesh, "Random", opt_random_shuffle);
@@ -1708,6 +1725,8 @@ fn process(mesh: &Mesh) {
 
     #[cfg(feature = "experimental")]
     reindex_fuzzy(mesh);
+    #[cfg(feature = "experimental")]
+    coverage(mesh);
 }
 
 fn process_dev(mesh: &Mesh) {

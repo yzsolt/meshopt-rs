@@ -74,7 +74,10 @@ pub(crate) fn calc_pos_extents(vertices: impl Iterator<Item = [f32; 3]>) -> ([f3
         }
     }
 
-    let extent = (maxv[0] - minv[0]).max(maxv[1] - minv[1]).max(maxv[2] - minv[2]);
+    let extent = 0f32
+        .max(maxv[0] - minv[0])
+        .max(maxv[1] - minv[1])
+        .max(maxv[2] - minv[2]);
 
     (minv, extent)
 }
