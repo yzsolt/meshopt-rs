@@ -446,7 +446,7 @@ pub fn generate_tessellation_index_buffer(destination: &mut [u32], indices: &[u3
 
 /// Generates index buffer that can be used for visibility buffer rendering and returns the size of the reorder table
 ///
-/// Each triangle's provoking vertex index is equal to primitive id; this allows passing it to the fragment shader using nointerpolate attribute.
+/// Each triangle's provoking vertex index is equal to primitive id; this allows passing it to the fragment shader using flat/nointerpolation attribute.
 /// This is important for performance on hardware where primitive id can't be accessed efficiently in fragment shader.
 /// The reorder table stores the original vertex id for each vertex in the new index buffer, and should be used in the vertex shader to load vertex data.
 /// The provoking vertex is assumed to be the first vertex in the triangle; if this is not the case (OpenGL), rotate each triangle (abc -> bca) before rendering.
