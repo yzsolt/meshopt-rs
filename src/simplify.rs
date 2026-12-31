@@ -2231,7 +2231,6 @@ fn compute_vertex_ids(
     }
 }
 
-#[cfg(feature = "experimental")]
 fn count_triangles(vertex_ids: &[VertexId], indices: &[u32]) -> usize {
     let mut result = 0;
 
@@ -2288,7 +2287,6 @@ fn count_vertex_cells(table: &mut HashMap<VertexId, u32, BuildNoopHasher>, verte
     result
 }
 
-#[cfg(feature = "experimental")]
 fn fill_cell_quadrics(
     cell_quadrics: &mut [Quadric],
     indices: &[u32],
@@ -2357,7 +2355,6 @@ fn fill_cell_reservoirs<V>(
     }
 }
 
-#[cfg(feature = "experimental")]
 fn fill_cell_remap(
     cell_remap: &mut [u32],
     cell_errors: &mut [f32],
@@ -2410,7 +2407,6 @@ fn fill_cell_remap2<V>(
     }
 }
 
-#[cfg(feature = "experimental")]
 fn filter_triangles(
     destination: &mut [u32],
     tritable: &mut HashMap<hash::VertexPosition, u32, BuildNoopHasher>,
@@ -3053,7 +3049,6 @@ where
 /// * `vertex_lock`: when `Some`, it should have a value for each vertex; vertices that can't be moved should set [`SimplificationVertexFlags::SimplifyVertexLock`] consistently for all indices with the same position
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
 /// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
-#[cfg(feature = "experimental")]
 pub fn simplify_sloppy<V>(
     destination: &mut [u32],
     indices: &[u32],
@@ -3611,7 +3606,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_sloppy_stuck() {
         let mut dst = vec![0; 16];
 
@@ -3626,7 +3620,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_sloppy_locks() {
         // 0
         // 1 2
