@@ -11,6 +11,8 @@ pub mod cluster;
 mod hash;
 pub mod index;
 pub mod meshlet;
+#[cfg(feature = "experimental")]
+pub mod opacity_map;
 pub mod overdraw;
 pub mod partition;
 pub mod quantize;
