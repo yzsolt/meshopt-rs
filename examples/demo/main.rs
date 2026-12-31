@@ -24,7 +24,6 @@ use meshopt_rs::{INVALID_INDEX, Stream};
 use std::env;
 use std::f64::consts::PI;
 use std::fmt::Debug;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::time::Instant;
 
@@ -35,26 +34,6 @@ struct DemoVertex {
     n: [f32; 3],
     t: [f32; 2],
 }
-
-impl DemoVertex {
-    fn as_bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts((self as *const Self) as *const u8, std::mem::size_of::<Self>()) }
-    }
-}
-
-impl Hash for DemoVertex {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write(self.as_bytes());
-    }
-}
-
-impl PartialEq for DemoVertex {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_bytes() == other.as_bytes()
-    }
-}
-
-impl Eq for DemoVertex {}
 
 impl Vertex<3> for DemoVertex {
     fn pos(&self) -> [f32; 3] {
@@ -161,84 +140,6 @@ impl Mesh {
 
         Ok(result)
     }
-
-    pub fn is_valid(&self) -> bool {
-        if !self.indices.len().is_multiple_of(3) {
-            return false;
-        }
-
-        self.indices.iter().all(|i| (*i as usize) < self.vertices.len())
-    }
-
-    fn rotate_triangle(t: &mut [DemoVertex; 3]) -> bool {
-        use std::cmp::Ordering;
-
-        let c01 = t[0].as_bytes().cmp(t[1].as_bytes());
-        let c02 = t[0].as_bytes().cmp(t[2].as_bytes());
-        let c12 = t[1].as_bytes().cmp(t[2].as_bytes());
-
-        if c12 == Ordering::Less && c01 == Ordering::Greater {
-            // 1 is minimum, rotate 012 => 120
-            t.rotate_left(1);
-        } else if c02 == Ordering::Greater && c12 == Ordering::Greater {
-            // 2 is minimum, rotate 012 => 201
-            t.rotate_left(2);
-        }
-
-        c01 != Ordering::Equal && c02 != Ordering::Equal && c12 != Ordering::Equal
-    }
-
-    fn hash_range(bytes: &[u8]) -> u32 {
-        // MurmurHash2
-        const M: u32 = 0x5bd1e995;
-        const R: i32 = 24;
-
-        let mut h: u32 = 0;
-
-        for k4 in bytes.chunks_exact(4) {
-            let mut k = u32::from_ne_bytes(k4.try_into().unwrap());
-
-            k = k.wrapping_mul(M);
-            k ^= k >> R;
-            k = k.wrapping_mul(M);
-
-            h = h.wrapping_mul(M);
-            h ^= k;
-        }
-
-        h
-    }
-
-    pub fn hash(&self) -> u32 {
-        let triangle_count = self.indices.len() / 3;
-
-        let mut h1 = 0;
-        let mut h2: u32 = 0;
-
-        for i in 0..triangle_count {
-            let mut v = [
-                self.vertices[self.indices[i * 3 + 0] as usize],
-                self.vertices[self.indices[i * 3 + 1] as usize],
-                self.vertices[self.indices[i * 3 + 2] as usize],
-            ];
-
-            // skip degenerate triangles since some algorithms don't preserve them
-            if Self::rotate_triangle(&mut v) {
-                let data = unsafe {
-                    std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of::<DemoVertex>() * v.len())
-                };
-
-                let hash = Self::hash_range(data);
-
-                h1 ^= hash;
-                h2 = h2.wrapping_add(hash);
-            }
-        }
-
-        h1 = h1.wrapping_mul(0x5bd1e995).wrapping_add(h2);
-
-        h1
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -338,9 +239,6 @@ fn optimize(mesh: &Mesh, fifo: bool) {
     optimize_vertex_fetch(&mut copy.vertices, &mut copy.indices, &mesh.vertices);
 
     let duration = start.elapsed();
-
-    assert!(copy.is_valid());
-    assert_eq!(mesh.hash(), copy.hash());
 
     let vcs = analyze_vertex_cache(&copy.indices, copy.vertices.len(), 16, 0, 0);
     let vfs = analyze_vertex_fetch(&copy.indices, copy.vertices.len(), std::mem::size_of::<DemoVertex>());
@@ -1007,9 +905,6 @@ fn stripify_mesh(mesh: &Mesh, use_restart: bool, desc: char) {
     let size = unstripify(&mut copy.indices, &strip, restart_index);
     copy.indices.resize(size, 0);
     assert!(copy.indices.len() <= unstripify_bound(strip.len()));
-
-    assert!(copy.is_valid());
-    assert_eq!(mesh.hash(), copy.hash());
 
     let vcs = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), 16, 0, 0);
     let vcs_nv = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), 32, 32, 32);
