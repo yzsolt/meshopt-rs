@@ -1674,7 +1674,7 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
 
         // we limit the error in each pass based on the error of optimal last collapse; since many collapses will be locked
         // as they will share vertices with other successfull collapses, we need to increase the acceptable error by some factor
-        let error_goal = if edge_collapse_goal < collapses.len() {
+        let error_goal = if edge_collapse_goal < collapse_count {
             1.5 * collapses[collapse_order[edge_collapse_goal] as usize].u.error()
         } else {
             f32::MAX
@@ -3677,6 +3677,64 @@ mod test {
 
         // simplifying down to 0 points results in 0 immediately
         assert_eq!(simplify_points(&mut dst, &vb, 0, 0.0), 0);
+    }
+
+    // performs collapses (v0, v1, error) between disconnected manifold vertices
+    fn perform_test_collapses(
+        collapses: &[(u32, u32, f32)],
+        collapse_count: usize,
+        triangle_collapse_goal: usize,
+        mut result_error: f32,
+    ) -> usize {
+        const VERTEX_COUNT: usize = 9;
+
+        let collapses: Vec<_> = collapses
+            .iter()
+            .map(|(v0, v1, error)| {
+                let mut u = CollapseUnion::default();
+                u.set_error(*error);
+                Collapse { v0: *v0, v1: *v1, u }
+            })
+            .collect();
+        let collapse_order: Vec<_> = (0..collapses.len() as u32).collect();
+        let identity: Vec<_> = (0..VERTEX_COUNT as u32).collect();
+        let adjacency = EdgeAdjacency {
+            offsets: vec![0; VERTEX_COUNT + 1],
+            data: Vec::new(),
+        };
+
+        perform_edge_collapses::<0>(
+            &mut identity.clone(),
+            &mut [false; VERTEX_COUNT],
+            &collapses,
+            collapse_count,
+            &collapse_order,
+            &identity,
+            &identity,
+            &[VertexKind::Manifold; VERTEX_COUNT],
+            &[INVALID_INDEX; VERTEX_COUNT],
+            &[INVALID_INDEX; VERTEX_COUNT],
+            &[Vector3::default(); VERTEX_COUNT],
+            &adjacency,
+            triangle_collapse_goal,
+            f32::MAX,
+            &mut result_error,
+        )
+    }
+
+    #[test]
+    fn test_perform_edge_collapses_goal_bound() {
+        // the second collapse has a higher error, but there aren't enough collapses in this pass to establish an error goal
+        // entries after `collapse_count` are left over from a previous pass and must be ignored
+        let collapses = [
+            (0, 1, 1.0),
+            (2, 3, 2.0),
+            (0, 1, 0.0),
+            (0, 1, 0.0),
+            (0, 1, 0.0),
+        ];
+
+        assert_eq!(perform_test_collapses(&collapses, 2, 8, 0.0), 2);
     }
 
     #[test]
