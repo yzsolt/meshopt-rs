@@ -448,9 +448,6 @@ fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reord
         // this is an example of how to trim the vertex/triangle arrays when copying data out to GPU storage
         meshlet_vertices.truncate((last.vertex_offset + last.vertex_count) as usize);
         meshlet_triangles.truncate((last.triangle_offset + last.triangle_count * 3) as usize);
-
-        // TODO: over-allocate meshlet_vertices to multiple of 3 to make optimize_vertex_fetch below work without assertions
-        meshlet_vertices.resize(meshlet_vertices.len().next_multiple_of(3), 0);
     }
 
     let mut cbuf = vec![0; encode_meshlet_bound(max_vertices, max_triangles)];
