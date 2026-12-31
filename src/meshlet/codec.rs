@@ -139,7 +139,7 @@ fn encode_vertices(ctrl: &mut [u8], data: &mut [u8], vertices: &[u32]) -> usize 
 
     let mut offset = 0;
 
-    let mut last: u32 = 0;
+    let mut last: u32 = u32::MAX;
 
     for (i, vertex) in vertices.iter().enumerate() {
         let d = vertex.wrapping_sub(last).wrapping_sub(1);
@@ -236,7 +236,7 @@ fn decode_vertices(
     mut data: usize,
     bound: usize,
 ) -> Result<usize, DecodeError> {
-    let mut last: u32 = 0;
+    let mut last: u32 = u32::MAX;
 
     const MASKS: [u32; 4] = [0, 0xff, 0xffff, 0xffffffff];
     const LENGTHS: [usize; 4] = [0, 1, 2, 4];
@@ -319,15 +319,17 @@ pub fn encode_meshlet(buffer: &mut [u8], vertices: &[u32], triangles: &[u8]) -> 
     dst.fill(0);
 
     // fixed-size data last; it can be located from buffer end during decoding
-    let (dst, buffer) = buffer.split_at_mut(codes_size);
-    dst.copy_from_slice(&codes[..codes_size]);
-    buffer[..ctrl_size].copy_from_slice(&ctrl[..ctrl_size]);
+    let (dst, buffer) = buffer.split_at_mut(ctrl_size);
+    dst.copy_from_slice(&ctrl[..ctrl_size]);
+    buffer[..codes_size].copy_from_slice(&codes[..codes_size]);
 
     Some(result)
 }
 
 /// Experimental: Meshlet decoder (work in progress; data format and APIs are subject to change)
 pub fn decode_meshlet(vertices: &mut [u32], triangles: &mut [u32], buffer: &[u8]) -> Result<(), DecodeError> {
+    assert!(triangles.len() <= 256 && vertices.len() <= 256);
+
     // layout must match encoding
     let codes_size = triangles.len().div_ceil(2);
     let ctrl_size = vertices.len().div_ceil(4);
@@ -338,11 +340,11 @@ pub fn decode_meshlet(vertices: &mut [u32], triangles: &mut [u32], buffer: &[u8]
     }
 
     let end = buffer.len();
-    let ctrl = end - ctrl_size;
-    let codes = ctrl - codes_size;
+    let codes = end - codes_size;
+    let ctrl = codes - ctrl_size;
 
     // gap ensures we have at least 16 bytes available after bound; this allows decoders to over-read safely
-    let bound = codes - gap_size;
+    let bound = ctrl - gap_size;
     assert!(bound + 16 <= buffer.len());
 
     let data = decode_vertices(vertices, &buffer[ctrl..], buffer, 0, bound)?;
