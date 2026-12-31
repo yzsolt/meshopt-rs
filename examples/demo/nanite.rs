@@ -1,5 +1,5 @@
-//! This is a playground for experimenting with algorithms necessary for Nanite like hierarchical clustering
-//! The code is not optimized, not robust, and not intended for production use.
+//! This is a playground for experimenting with Nanite like hierarchical clustering built on top of meshoptimizer.
+//! The code is not intended for direct production use but can serve as a reference.
 
 // For reference, see the original Nanite paper:
 // Brian Karis. Nanite: A Deep Dive. 2021
