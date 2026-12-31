@@ -442,13 +442,15 @@ fn append_meshlet(
     result
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 struct KdNode {
     node_type: KdNodeType,
+    /// * leaves: number of points including this one
+    /// * branches: left subtree = skip 1, right subtree = skip 1 + children
     children: u32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum KdNodeType {
     Branch { axis: u8, split: f32 },
     Leaf { index: u32 },
@@ -485,7 +487,7 @@ fn kd_tree_build_leaf(offset: usize, nodes: &mut [KdNode], indices: &[u32]) -> u
 
     *result = KdNode {
         node_type: KdNodeType::Leaf { index: indices[0] },
-        children: (indices.len() - 1) as u32,
+        children: indices.len() as u32,
     };
 
     // all remaining points are stored in nodes immediately following the leaf
@@ -565,6 +567,7 @@ where
     let next_offset = kd_tree_build(offset + 1, nodes, points, &mut indices[0..middle], leaf_size);
 
     // distance to the right subtree is represented explicitly
+    assert!(next_offset - offset > 1);
     {
         let result = &mut nodes[offset];
         result.children = (next_offset - offset - 1) as u32;
@@ -575,7 +578,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn kd_tree_nearest<Point>(
-    nodes: &[KdNode],
+    nodes: &mut [KdNode],
     root: u32,
     points: &[Point],
     emitted_flags: &[bool],
@@ -585,16 +588,24 @@ fn kd_tree_nearest<Point>(
 ) where
     Point: Vertex,
 {
-    let node = &nodes[root as usize];
+    let KdNode { node_type, children } = nodes[root as usize];
 
-    match node.node_type {
+    if children == 0 {
+        return;
+    }
+
+    match node_type {
         KdNodeType::Leaf { .. } => {
-            for i in 0..=node.children {
+            let mut inactive = true;
+
+            for i in 0..children {
                 match nodes[root as usize + i as usize].node_type {
                     KdNodeType::Leaf { index } => {
                         if emitted_flags[index as usize] {
                             continue;
                         }
+
+                        inactive = false;
 
                         let point: [f32; 3] = points[index as usize].pos();
 
@@ -611,12 +622,23 @@ fn kd_tree_nearest<Point>(
                     KdNodeType::Branch { .. } => panic!(),
                 }
             }
+
+            // deactivate leaves that no longer have items to emit
+            if inactive {
+                nodes[root as usize].children = 0;
+            }
         }
         KdNodeType::Branch { axis, split } => {
             // branch; we order recursion to process the node that search position is in first
             let delta = position[axis as usize] - split;
-            let first = if delta <= 0.0 { 0 } else { node.children };
-            let second = first ^ node.children;
+            let first = if delta <= 0.0 { 0 } else { children };
+            let second = first ^ children;
+
+            // deactivate branches that no longer have items to emit to accelerate traversal
+            // note that we do this *before* recursing which delays deactivation but keeps tail calls
+            if (nodes[(root + 1 + first) as usize].children | nodes[(root + 1 + second) as usize].children) == 0 {
+                nodes[root as usize].children = 0;
+            }
 
             kd_tree_nearest(nodes, root + 1 + first, points, emitted_flags, position, result, limit);
 
@@ -1512,7 +1534,7 @@ where
             let mut distance = f32::MAX;
 
             kd_tree_nearest(
-                &nodes,
+                &mut nodes,
                 0,
                 &triangles,
                 &emitted_flags,
