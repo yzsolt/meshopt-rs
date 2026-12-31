@@ -632,16 +632,15 @@ pub fn optimize_meshlet_level(meshlet_vertices: &mut [u32], meshlet_triangles: &
     optimize_meshlet_inner(meshlet_vertices, meshlet_triangles, level);
 }
 
-/// Experimental: Extracts meshlet-local vertex and triangle indices from absolute cluster indices.
+/// Extracts meshlet-local vertex and triangle indices from absolute cluster indices.
 ///
 /// Fills `triangles` and `vertices` such that `vertices[triangles[i]] == indices[i]`, and returns the number of unique vertices.
 ///
 /// # Arguments
 ///
-/// * `vertices`: must contain enough space for the unique vertices, worst case is 256 elements
-/// * `triangles`: must contain enough space for `indices.len()` elements
+/// * `vertices`: must contain enough space for the resulting references (up to 256 elements)
+/// * `triangles`: must contain enough space for local indices (`indices.len()` elements)
 /// * `indices`: should have at most 256 unique vertex indices, `indices.len() / 3` must not exceed implementation limits (<= 512)
-#[cfg(feature = "experimental")]
 pub fn extract_meshlet_indices(vertices: &mut [u32], triangles: &mut [u8], indices: &[u32]) -> usize {
     assert!(indices.len().is_multiple_of(3));
     assert!(indices.len() / 3 <= MESHLET_MAX_TRIANGLES);
@@ -693,7 +692,6 @@ pub fn extract_meshlet_indices(vertices: &mut [u32], triangles: &mut [u8], indic
 mod test {
     use super::*;
 
-    #[cfg(feature = "experimental")]
     #[test]
     fn test_extract_meshlet() {
         // 15 and 1039 collide in low 10 bits

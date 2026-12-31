@@ -7,15 +7,13 @@
 // For reference, see the original Nanite paper:
 // Brian Karis. Nanite: A Deep Dive. 2021
 
-#[cfg(feature = "experimental")]
-use meshopt_rs::meshlet::utils::extract_meshlet_indices;
 use meshopt_rs::{
     cluster::{
         Meshlet, build_meshlets_bound, build_meshlets_flex, build_meshlets_spatial, compute_cluster_bounds,
         compute_sphere_bounds,
     },
     index::generator::generate_position_remap,
-    meshlet::utils::optimize_meshlet_level,
+    meshlet::utils::{extract_meshlet_indices, optimize_meshlet_level},
     partition::partition_clusters,
     simplify::{
         SimplificationOptions, SimplificationVertexFlags, simplify_scale, simplify_sloppy, simplify_with_attributes,
@@ -748,7 +746,6 @@ where
 // extract meshlet-local indices from cluster indices produced by clod_build
 // fills triangles and vertices such that vertices[triangles[i]] == indices[i]
 // returns number of unique vertices (which will be equal to ClodCluster::vertex_count)
-#[cfg(feature = "experimental")]
 pub fn clod_local_indices(vertices: &mut [u32], triangles: &mut [u8], indices: &[u32]) -> usize {
     extract_meshlet_indices(vertices, triangles, indices)
 }
