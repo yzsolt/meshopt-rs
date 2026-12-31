@@ -241,84 +241,6 @@ impl Mesh {
     }
 }
 
-const CACHE_SIZE: usize = 16;
-
-fn opt_random_shuffle(mesh: &mut Mesh) {
-    let triangle_count = mesh.indices.len() / 3;
-
-    let indices = &mut mesh.indices;
-
-    let mut rng: u32 = 0;
-
-    for i in (0..triangle_count).rev() {
-        // Fisher-Yates shuffle
-        let j = rng as usize % (i + 1);
-
-        indices.swap(3 * j + 0, 3 * i + 0);
-        indices.swap(3 * j + 1, 3 * i + 1);
-        indices.swap(3 * j + 2, 3 * i + 2);
-
-        // LCG RNG, constants from Numerical Recipes
-        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-    }
-}
-
-fn opt_cache(mesh: &mut Mesh) {
-    let indices_copy = mesh.indices.clone();
-    optimize_vertex_cache(&mut mesh.indices, &indices_copy, mesh.vertices.len());
-}
-
-fn opt_cache_fifo(mesh: &mut Mesh) {
-    let indices_copy = mesh.indices.clone();
-    optimize_vertex_cache_fifo(&mut mesh.indices, &indices_copy, mesh.vertices.len(), CACHE_SIZE as u32);
-}
-
-fn opt_cache_strip(mesh: &mut Mesh) {
-    let indices_copy = mesh.indices.clone();
-    optimize_vertex_cache_strip(&mut mesh.indices, &indices_copy, mesh.vertices.len());
-}
-
-fn opt_overdraw(mesh: &mut Mesh) {
-    // use worst-case ACMR threshold so that overdraw optimizer can sort *all* triangles
-    // warning: this significantly deteriorates the vertex cache efficiency so it is not advised; look at `opt_complete` for the recommended method
-    const TRESHOLD: f32 = 3.0;
-
-    let mut result = vec![0; mesh.indices.len()];
-    optimize_overdraw(&mut result, &mesh.indices, &mesh.vertices, TRESHOLD);
-    mesh.indices = result;
-}
-
-fn opt_fetch(mesh: &mut Mesh) {
-    let vertices_copy = mesh.vertices.clone();
-    optimize_vertex_fetch(&mut mesh.vertices, &mut mesh.indices, &vertices_copy);
-}
-
-fn opt_fetch_remap(mesh: &mut Mesh) {
-    // this produces results equivalent to `opt_fetch`, but can be used to remap multiple vertex streams
-    let mut remap = vec![0; mesh.vertices.len()];
-    optimize_vertex_fetch_remap(&mut remap, &mesh.indices);
-
-    remap_index_buffer(&mut mesh.indices, &remap);
-
-    let vertices_copy = mesh.vertices.clone();
-    remap_vertex_buffer(&mut mesh.vertices, &vertices_copy, &remap);
-}
-
-fn opt_complete(mesh: &mut Mesh) {
-    // vertex cache optimization should go first as it provides starting order for overdraw
-    let indices_copy = mesh.indices.clone();
-    optimize_vertex_cache(&mut mesh.indices, &indices_copy, mesh.vertices.len());
-
-    // reorder indices for overdraw, balancing overdraw and vertex cache efficiency
-    const TRESHOLD: f32 = 1.01; // allow up to 1% worse ACMR to get more reordering opportunities for overdraw
-    let indices_copy = mesh.indices.clone();
-    optimize_overdraw(&mut mesh.indices, &indices_copy, &mesh.vertices, TRESHOLD);
-
-    // vertex fetch optimization should go last as it depends on the final index order
-    let vertices_copy = mesh.vertices.clone();
-    optimize_vertex_fetch(&mut mesh.vertices, &mut mesh.indices, &vertices_copy);
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[repr(C)]
 struct PackedVertex {
@@ -388,19 +310,39 @@ fn pack_mesh_oct(pv: &mut [PackedVertexOct], vertices: &[DemoVertex]) {
     }
 }
 
-fn optimize<F>(mesh: &Mesh, name: &str, f: F)
-where
-    F: FnOnce(&mut Mesh),
-{
+fn optimize(mesh: &Mesh, fifo: bool) {
     let mut copy = mesh.clone();
+    // note: we assume that the mesh is already optimally indexed (via `Mesh::load`); if that is not the case, you'd need to reindex first
+
     let start = Instant::now();
-    f(&mut copy);
+
+    // vertex cache optimization should go first as it provides starting order for overdraw
+    // note: fifo optimization is not recommended as a default, since it produces worse results, but it's faster to run so it can be useful for procedural meshes
+    if fifo {
+        optimize_vertex_cache_fifo(
+            &mut copy.indices,
+            &mesh.indices,
+            copy.vertices.len(),
+            /* cache_size= */ 16,
+        );
+    } else {
+        optimize_vertex_cache(&mut copy.indices, &mesh.indices, copy.vertices.len());
+    }
+
+    // reorder indices for overdraw, balancing overdraw and vertex cache efficiency
+    const THRESHOLD: f32 = 1.01; // allow up to 1% worse ACMR to get more reordering opportunities for overdraw
+    let indices_copy = copy.indices.clone();
+    optimize_overdraw(&mut copy.indices, &indices_copy, &copy.vertices, THRESHOLD);
+
+    // vertex fetch optimization should go last as it depends on the final index order
+    optimize_vertex_fetch(&mut copy.vertices, &mut copy.indices, &mesh.vertices);
+
     let duration = start.elapsed();
 
     assert!(copy.is_valid());
     assert_eq!(mesh.hash(), copy.hash());
 
-    let vcs = analyze_vertex_cache(&copy.indices, copy.vertices.len(), CACHE_SIZE, 0, 0);
+    let vcs = analyze_vertex_cache(&copy.indices, copy.vertices.len(), 16, 0, 0);
     let vfs = analyze_vertex_fetch(&copy.indices, copy.vertices.len(), std::mem::size_of::<DemoVertex>());
     let os = analyze_overdraw(&copy.indices, &copy.vertices);
 
@@ -409,8 +351,8 @@ where
     let vcs_intel = analyze_vertex_cache(&copy.indices, copy.vertices.len(), 128, 0, 0);
 
     println!(
-        "{:9}: ACMR {:.6} ATVR {:.6} (NV {:.6} AMD {:.6} Intel {:.6}) Overfetch {:.6} Overdraw {:.6} in {:.2} msec",
-        name,
+        "Optimize{}: ACMR {:.6} ATVR {:.6} (NV {:.6} AMD {:.6} Intel {:.6}) overfetch {:.6} overdraw {:.6} in {:.2} msec",
+        if fifo { "F" } else { " " },
         vcs.acmr,
         vcs.atvr,
         vcs_nv.atvr,
@@ -849,7 +791,7 @@ fn simplify_mesh_complete(mesh: &Mesh) {
         let vcs_0 = analyze_vertex_cache(
             &indices[offset0..offset0 + lod_index_counts[0]],
             vertices.len(),
-            CACHE_SIZE,
+            16,
             0,
             0,
         );
@@ -862,7 +804,7 @@ fn simplify_mesh_complete(mesh: &Mesh) {
         let vcs_n = analyze_vertex_cache(
             &indices[offsetn..offsetn + lod_index_counts[LOD_COUNT - 1]],
             vertices.len(),
-            CACHE_SIZE,
+            16,
             0,
             0,
         );
@@ -1069,7 +1011,7 @@ fn stripify_mesh(mesh: &Mesh, use_restart: bool, desc: char) {
     assert!(copy.is_valid());
     assert_eq!(mesh.hash(), copy.hash());
 
-    let vcs = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), CACHE_SIZE, 0, 0);
+    let vcs = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), 16, 0, 0);
     let vcs_nv = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), 32, 32, 32);
     let vcs_amd = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), 14, 64, 128);
     let vcs_intel = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), 128, 0, 0);
@@ -1108,8 +1050,8 @@ fn shadow(mesh: &Mesh) {
     let input = shadow_indices.clone();
     optimize_vertex_cache(&mut shadow_indices, &input, mesh.vertices.len());
 
-    let vcs = analyze_vertex_cache(&mesh.indices, mesh.vertices.len(), CACHE_SIZE, 0, 0);
-    let vcss = analyze_vertex_cache(&shadow_indices, mesh.vertices.len(), CACHE_SIZE, 0, 0);
+    let vcs = analyze_vertex_cache(&mesh.indices, mesh.vertices.len(), 16, 0, 0);
+    let vcss = analyze_vertex_cache(&shadow_indices, mesh.vertices.len(), 16, 0, 0);
 
     let mut shadow_flags = vec![0; mesh.vertices.len()];
     let mut shadow_vertices = 0;
@@ -1720,15 +1662,8 @@ fn coverage(mesh: &Mesh) {
 }
 
 fn process(mesh: &Mesh) {
-    optimize(mesh, "Original", |_| {});
-    optimize(mesh, "Random", opt_random_shuffle);
-    optimize(mesh, "Cache", opt_cache);
-    optimize(mesh, "CacheFifo", opt_cache_fifo);
-    optimize(mesh, "CacheStrp", opt_cache_strip);
-    optimize(mesh, "Overdraw", opt_overdraw);
-    optimize(mesh, "Fetch", opt_fetch);
-    optimize(mesh, "FetchMap", opt_fetch_remap);
-    optimize(mesh, "Complete", opt_complete);
+    optimize(mesh, false);
+    optimize(mesh, /* fifo= */ true);
 
     let mut copy = mesh.clone();
     optimize_vertex_cache(&mut copy.indices, &mesh.indices, copy.vertices.len());
