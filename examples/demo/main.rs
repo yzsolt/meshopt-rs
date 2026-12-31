@@ -24,7 +24,6 @@ use meshopt_rs::{INVALID_INDEX, Stream};
 use std::env;
 use std::f64::consts::PI;
 use std::fmt::Debug;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::time::Instant;
 
@@ -36,26 +35,6 @@ struct DemoVertex {
     t: [f32; 2],
 }
 
-impl DemoVertex {
-    fn as_bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts((self as *const Self) as *const u8, std::mem::size_of::<Self>()) }
-    }
-}
-
-impl Hash for DemoVertex {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write(self.as_bytes());
-    }
-}
-
-impl PartialEq for DemoVertex {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_bytes() == other.as_bytes()
-    }
-}
-
-impl Eq for DemoVertex {}
-
 impl Vertex<3> for DemoVertex {
     fn pos(&self) -> [f32; 3] {
         self.p
@@ -63,6 +42,17 @@ impl Vertex<3> for DemoVertex {
 
     fn attrs(&self) -> [f32; 3] {
         self.n
+    }
+}
+
+#[cfg(feature = "experimental")]
+impl VertexMut<3> for DemoVertex {
+    fn set_pos(&mut self, pos: [f32; 3]) {
+        self.p = pos;
+    }
+
+    fn set_attrs(&mut self, attrs: [f32; 3]) {
+        self.n = attrs;
     }
 }
 
@@ -89,6 +79,9 @@ impl Mesh {
             path.clone(),
             &tobj::LoadOptions {
                 triangulate: true,
+                // faces with two vertices can't be triangulated
+                ignore_points: true,
+                ignore_lines: true,
                 ..Default::default()
             },
         )?;
@@ -128,9 +121,15 @@ impl Mesh {
         let start = Instant::now();
 
         let total_indices = indices.len();
-        let mut remap = vec![0; total_indices];
-
         let mut result = Mesh::default();
+
+        // empty mesh
+        if total_indices == 0 {
+            println!("Mesh {:?} is empty, skipping", path);
+            return Ok(result);
+        }
+
+        let mut remap = vec![0; total_indices];
 
         let total_vertices = generate_vertex_remap(&mut remap, None, &Stream::from_slice(&vertices));
 
@@ -152,162 +151,6 @@ impl Mesh {
 
         Ok(result)
     }
-
-    pub fn is_valid(&self) -> bool {
-        if !self.indices.len().is_multiple_of(3) {
-            return false;
-        }
-
-        self.indices.iter().all(|i| (*i as usize) < self.vertices.len())
-    }
-
-    fn rotate_triangle(t: &mut [DemoVertex; 3]) -> bool {
-        use std::cmp::Ordering;
-
-        let c01 = t[0].as_bytes().cmp(t[1].as_bytes());
-        let c02 = t[0].as_bytes().cmp(t[2].as_bytes());
-        let c12 = t[1].as_bytes().cmp(t[2].as_bytes());
-
-        if c12 == Ordering::Less && c01 == Ordering::Greater {
-            // 1 is minimum, rotate 012 => 120
-            t.rotate_left(1);
-        } else if c02 == Ordering::Greater && c12 == Ordering::Greater {
-            // 2 is minimum, rotate 012 => 201
-            t.rotate_left(2);
-        }
-
-        c01 != Ordering::Equal && c02 != Ordering::Equal && c12 != Ordering::Equal
-    }
-
-    fn hash_range(bytes: &[u8]) -> u32 {
-        // MurmurHash2
-        const M: u32 = 0x5bd1e995;
-        const R: i32 = 24;
-
-        let mut h: u32 = 0;
-
-        for k4 in bytes.chunks_exact(4) {
-            let mut k = u32::from_ne_bytes(k4.try_into().unwrap());
-
-            k = k.wrapping_mul(M);
-            k ^= k >> R;
-            k = k.wrapping_mul(M);
-
-            h = h.wrapping_mul(M);
-            h ^= k;
-        }
-
-        h
-    }
-
-    pub fn hash(&self) -> u32 {
-        let triangle_count = self.indices.len() / 3;
-
-        let mut h1 = 0;
-        let mut h2: u32 = 0;
-
-        for i in 0..triangle_count {
-            let mut v = [
-                self.vertices[self.indices[i * 3 + 0] as usize],
-                self.vertices[self.indices[i * 3 + 1] as usize],
-                self.vertices[self.indices[i * 3 + 2] as usize],
-            ];
-
-            // skip degenerate triangles since some algorithms don't preserve them
-            if Self::rotate_triangle(&mut v) {
-                let data = unsafe {
-                    std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of::<DemoVertex>() * v.len())
-                };
-
-                let hash = Self::hash_range(data);
-
-                h1 ^= hash;
-                h2 = h2.wrapping_add(hash);
-            }
-        }
-
-        h1 = h1.wrapping_mul(0x5bd1e995).wrapping_add(h2);
-
-        h1
-    }
-}
-
-const CACHE_SIZE: usize = 16;
-
-fn opt_random_shuffle(mesh: &mut Mesh) {
-    let triangle_count = mesh.indices.len() / 3;
-
-    let indices = &mut mesh.indices;
-
-    let mut rng: u32 = 0;
-
-    for i in (0..triangle_count).rev() {
-        // Fisher-Yates shuffle
-        let j = rng as usize % (i + 1);
-
-        indices.swap(3 * j + 0, 3 * i + 0);
-        indices.swap(3 * j + 1, 3 * i + 1);
-        indices.swap(3 * j + 2, 3 * i + 2);
-
-        // LCG RNG, constants from Numerical Recipes
-        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-    }
-}
-
-fn opt_cache(mesh: &mut Mesh) {
-    let indices_copy = mesh.indices.clone();
-    optimize_vertex_cache(&mut mesh.indices, &indices_copy, mesh.vertices.len());
-}
-
-fn opt_cache_fifo(mesh: &mut Mesh) {
-    let indices_copy = mesh.indices.clone();
-    optimize_vertex_cache_fifo(&mut mesh.indices, &indices_copy, mesh.vertices.len(), CACHE_SIZE as u32);
-}
-
-fn opt_cache_strip(mesh: &mut Mesh) {
-    let indices_copy = mesh.indices.clone();
-    optimize_vertex_cache_strip(&mut mesh.indices, &indices_copy, mesh.vertices.len());
-}
-
-fn opt_overdraw(mesh: &mut Mesh) {
-    // use worst-case ACMR threshold so that overdraw optimizer can sort *all* triangles
-    // warning: this significantly deteriorates the vertex cache efficiency so it is not advised; look at `opt_complete` for the recommended method
-    const TRESHOLD: f32 = 3.0;
-
-    let mut result = vec![0; mesh.indices.len()];
-    optimize_overdraw(&mut result, &mesh.indices, &mesh.vertices, TRESHOLD);
-    mesh.indices = result;
-}
-
-fn opt_fetch(mesh: &mut Mesh) {
-    let vertices_copy = mesh.vertices.clone();
-    optimize_vertex_fetch(&mut mesh.vertices, &mut mesh.indices, &vertices_copy);
-}
-
-fn opt_fetch_remap(mesh: &mut Mesh) {
-    // this produces results equivalent to `opt_fetch`, but can be used to remap multiple vertex streams
-    let mut remap = vec![0; mesh.vertices.len()];
-    optimize_vertex_fetch_remap(&mut remap, &mesh.indices);
-
-    remap_index_buffer(&mut mesh.indices, &remap);
-
-    let vertices_copy = mesh.vertices.clone();
-    remap_vertex_buffer(&mut mesh.vertices, &vertices_copy, &remap);
-}
-
-fn opt_complete(mesh: &mut Mesh) {
-    // vertex cache optimization should go first as it provides starting order for overdraw
-    let indices_copy = mesh.indices.clone();
-    optimize_vertex_cache(&mut mesh.indices, &indices_copy, mesh.vertices.len());
-
-    // reorder indices for overdraw, balancing overdraw and vertex cache efficiency
-    const TRESHOLD: f32 = 1.01; // allow up to 1% worse ACMR to get more reordering opportunities for overdraw
-    let indices_copy = mesh.indices.clone();
-    optimize_overdraw(&mut mesh.indices, &indices_copy, &mesh.vertices, TRESHOLD);
-
-    // vertex fetch optimization should go last as it depends on the final index order
-    let vertices_copy = mesh.vertices.clone();
-    optimize_vertex_fetch(&mut mesh.vertices, &mut mesh.indices, &vertices_copy);
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -379,19 +222,36 @@ fn pack_mesh_oct(pv: &mut [PackedVertexOct], vertices: &[DemoVertex]) {
     }
 }
 
-fn optimize<F>(mesh: &Mesh, name: &str, f: F)
-where
-    F: FnOnce(&mut Mesh),
-{
+fn optimize(mesh: &Mesh, fifo: bool) {
     let mut copy = mesh.clone();
+    // note: we assume that the mesh is already optimally indexed (via `Mesh::load`); if that is not the case, you'd need to reindex first
+
     let start = Instant::now();
-    f(&mut copy);
+
+    // vertex cache optimization should go first as it provides starting order for overdraw
+    // note: fifo optimization is not recommended as a default, since it produces worse results, but it's faster to run so it can be useful for procedural meshes
+    if fifo {
+        optimize_vertex_cache_fifo(
+            &mut copy.indices,
+            &mesh.indices,
+            copy.vertices.len(),
+            /* cache_size= */ 16,
+        );
+    } else {
+        optimize_vertex_cache(&mut copy.indices, &mesh.indices, copy.vertices.len());
+    }
+
+    // reorder indices for overdraw, balancing overdraw and vertex cache efficiency
+    const THRESHOLD: f32 = 1.01; // allow up to 1% worse ACMR to get more reordering opportunities for overdraw
+    let indices_copy = copy.indices.clone();
+    optimize_overdraw(&mut copy.indices, &indices_copy, &copy.vertices, THRESHOLD);
+
+    // vertex fetch optimization should go last as it depends on the final index order
+    optimize_vertex_fetch(&mut copy.vertices, &mut copy.indices, &mesh.vertices);
+
     let duration = start.elapsed();
 
-    assert!(copy.is_valid());
-    assert_eq!(mesh.hash(), copy.hash());
-
-    let vcs = analyze_vertex_cache(&copy.indices, copy.vertices.len(), CACHE_SIZE, 0, 0);
+    let vcs = analyze_vertex_cache(&copy.indices, copy.vertices.len(), 16, 0, 0);
     let vfs = analyze_vertex_fetch(&copy.indices, copy.vertices.len(), std::mem::size_of::<DemoVertex>());
     let os = analyze_overdraw(&copy.indices, &copy.vertices);
 
@@ -400,8 +260,8 @@ where
     let vcs_intel = analyze_vertex_cache(&copy.indices, copy.vertices.len(), 128, 0, 0);
 
     println!(
-        "{:9}: ACMR {:.6} ATVR {:.6} (NV {:.6} AMD {:.6} Intel {:.6}) Overfetch {:.6} Overdraw {:.6} in {:.2} msec",
-        name,
+        "Optimize{}: ACMR {:.6} ATVR {:.6} (NV {:.6} AMD {:.6} Intel {:.6}) overfetch {:.6} overdraw {:.6} in {:.2} msec",
+        if fifo { "F" } else { " " },
         vcs.acmr,
         vcs.atvr,
         vcs_nv.atvr,
@@ -558,13 +418,7 @@ where
     let start = Instant::now();
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(pv.len(), std::mem::size_of::<PV>())];
-    #[cfg(feature = "experimental")]
     let vb_size = encode_vertex_buffer_level(&mut vbuf, pv, version, level).unwrap();
-    #[cfg(not(feature = "experimental"))]
-    let vb_size = {
-        assert_eq!(level, 2); // only the default level is available
-        encode_vertex_buffer(&mut vbuf, pv, version).unwrap()
-    };
     vbuf.resize(vb_size, 0);
 
     let encode = start.elapsed();
@@ -672,6 +526,56 @@ fn simplify_attr(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
 }
 
 #[cfg(feature = "experimental")]
+fn simplify_update(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
+    let start = Instant::now();
+
+    let target_index_count = (mesh.indices.len() as f32 * threshold) as usize;
+    let target_error = 1e-2;
+    let mut result_error = 0.0;
+
+    const NRM_WEIGHT: f32 = 0.5;
+    const ATTR_WEIGHTS: [f32; 3] = [NRM_WEIGHT, NRM_WEIGHT, NRM_WEIGHT];
+
+    let mut lod = mesh.clone(); // start from the original mesh
+    let size = simplify_with_update::<DemoVertex, 3>(
+        &mut lod.indices,
+        &mut lod.vertices,
+        &ATTR_WEIGHTS,
+        None,
+        target_index_count,
+        target_error,
+        options,
+        Some(&mut result_error),
+    );
+    lod.indices.truncate(size);
+
+    let size = optimize_vertex_fetch(&mut lod.vertices, &mut lod.indices, &mesh.vertices);
+    lod.vertices.truncate(size);
+
+    for v in &mut lod.vertices {
+        // update normals
+        let nl = (v.n[0] * v.n[0] + v.n[1] * v.n[1] + v.n[2] * v.n[2]).sqrt();
+
+        if nl > 0.0 {
+            v.n[0] /= nl;
+            v.n[1] /= nl;
+            v.n[2] /= nl;
+        }
+    }
+
+    let duration = start.elapsed();
+
+    println!(
+        "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec",
+        "SimplifyUpdt",
+        mesh.indices.len() / 3,
+        lod.indices.len() / 3,
+        result_error * 100.0,
+        duration.as_micros() as f64 / 1000.0
+    );
+}
+
+#[cfg(feature = "experimental")]
 fn simplify_mesh_sloppy(mesh: &Mesh, threshold: f32) {
     let mut lod = Mesh::default();
 
@@ -686,6 +590,7 @@ fn simplify_mesh_sloppy(mesh: &Mesh, threshold: f32) {
         &mut lod.indices,
         &mesh.indices,
         &mesh.vertices,
+        None,
         target_index_count,
         target_error,
         Some(&mut result_error),
@@ -840,7 +745,7 @@ fn simplify_mesh_complete(mesh: &Mesh) {
         let vcs_0 = analyze_vertex_cache(
             &indices[offset0..offset0 + lod_index_counts[0]],
             vertices.len(),
-            CACHE_SIZE,
+            16,
             0,
             0,
         );
@@ -853,7 +758,7 @@ fn simplify_mesh_complete(mesh: &Mesh) {
         let vcs_n = analyze_vertex_cache(
             &indices[offsetn..offsetn + lod_index_counts[LOD_COUNT - 1]],
             vertices.len(),
-            CACHE_SIZE,
+            16,
             0,
             0,
         );
@@ -915,25 +820,25 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
 
     let middle = Instant::now();
 
+    // generate position remap; we'll use that to partition clusters using position-only adjacency
+    let mut remap = vec![0u32; mesh.vertices.len()];
+    generate_position_remap(&mut remap, &mesh.vertices);
+
     // partition clusters in groups; each group will be simplified separately and the boundaries between groups will be preserved
     let mut cluster_indices = Vec::with_capacity(mesh.indices.len()); // slight underestimate, vector should realloc once
     let mut cluster_sizes = vec![0u32; meshlets.len()];
 
     for (m, cluster_size) in meshlets.iter().zip(cluster_sizes.iter_mut()) {
         for j in 0..m.triangle_count * 3 {
-            cluster_indices.push(
-                meshlet_vertices
-                    [m.vertex_offset as usize + meshlet_triangles[(m.triangle_offset + j) as usize] as usize],
-            );
+            let v = meshlet_vertices
+                [m.vertex_offset as usize + meshlet_triangles[(m.triangle_offset + j) as usize] as usize];
+
+            // use the first vertex with equivalent position so that cluster adjacency ignores attribute seams
+            cluster_indices.push(remap[v as usize]);
         }
 
         *cluster_size = m.triangle_count * 3;
     }
-
-    // makes sure clusters are partitioned using position-only adjacency
-    let position_stream = Stream::from_slice_with_subset(&mesh.vertices, 0..std::mem::size_of::<f32>() * 3);
-    let cluster_indices_copy = cluster_indices.clone();
-    generate_shadow_index_buffer(&mut cluster_indices, &cluster_indices_copy, &position_stream);
 
     let mut partition = vec![0u32; meshlets.len()];
     let partition_count = partition_clusters(
@@ -1057,10 +962,7 @@ fn stripify_mesh(mesh: &Mesh, use_restart: bool, desc: char) {
     copy.indices.resize(size, 0);
     assert!(copy.indices.len() <= unstripify_bound(strip.len()));
 
-    assert!(copy.is_valid());
-    assert_eq!(mesh.hash(), copy.hash());
-
-    let vcs = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), CACHE_SIZE, 0, 0);
+    let vcs = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), 16, 0, 0);
     let vcs_nv = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), 32, 32, 32);
     let vcs_amd = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), 14, 64, 128);
     let vcs_intel = analyze_vertex_cache(&copy.indices, mesh.vertices.len(), 128, 0, 0);
@@ -1099,8 +1001,8 @@ fn shadow(mesh: &Mesh) {
     let input = shadow_indices.clone();
     optimize_vertex_cache(&mut shadow_indices, &input, mesh.vertices.len());
 
-    let vcs = analyze_vertex_cache(&mesh.indices, mesh.vertices.len(), CACHE_SIZE, 0, 0);
-    let vcss = analyze_vertex_cache(&shadow_indices, mesh.vertices.len(), CACHE_SIZE, 0, 0);
+    let vcs = analyze_vertex_cache(&mesh.indices, mesh.vertices.len(), 16, 0, 0);
+    let vcss = analyze_vertex_cache(&shadow_indices, mesh.vertices.len(), 16, 0, 0);
 
     let mut shadow_flags = vec![0; mesh.vertices.len()];
     let mut shadow_vertices = 0;
@@ -1618,7 +1520,6 @@ fn provoking(mesh: &Mesh) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn spatial_cluster_mesh_points(mesh: &Mesh, cluster_size: usize) {
     let start = Instant::now();
 
@@ -1646,7 +1547,6 @@ fn spatial_cluster_mesh_points(mesh: &Mesh, cluster_size: usize) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn reindex_compare(vertices: &[DemoVertex], lhs: usize, rhs: usize) -> bool {
     let lv = &vertices[lhs];
     let rv = &vertices[rhs];
@@ -1660,7 +1560,6 @@ fn reindex_compare(vertices: &[DemoVertex], lhs: usize, rhs: usize) -> bool {
         && (lv.n[0] * rv.n[0] + lv.n[1] * rv.n[1] + lv.n[2] * rv.n[2] >= 0.9986 * (ln * rn).sqrt())
 }
 
-#[cfg(feature = "experimental")]
 fn reindex_fuzzy(mesh: &Mesh) {
     let mut pv = vec![PackedVertex::default(); mesh.vertices.len()];
     pack_mesh(&mut pv, &mesh.vertices);
@@ -1693,7 +1592,6 @@ fn reindex_fuzzy(mesh: &Mesh) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn coverage(mesh: &Mesh) {
     let start = Instant::now();
 
@@ -1711,15 +1609,8 @@ fn coverage(mesh: &Mesh) {
 }
 
 fn process(mesh: &Mesh) {
-    optimize(mesh, "Original", |_| {});
-    optimize(mesh, "Random", opt_random_shuffle);
-    optimize(mesh, "Cache", opt_cache);
-    optimize(mesh, "CacheFifo", opt_cache_fifo);
-    optimize(mesh, "CacheStrp", opt_cache_strip);
-    optimize(mesh, "Overdraw", opt_overdraw);
-    optimize(mesh, "Fetch", opt_fetch);
-    optimize(mesh, "FetchMap", opt_fetch_remap);
-    optimize(mesh, "Complete", opt_complete);
+    optimize(mesh, false);
+    optimize(mesh, /* fifo= */ true);
 
     let mut copy = mesh.clone();
     optimize_vertex_cache(&mut copy.indices, &mesh.indices, copy.vertices.len());
@@ -1768,6 +1659,9 @@ fn process(mesh: &Mesh) {
     simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
 
     simplify_attr(mesh, 0.2, SimplificationOptions::empty());
+    simplify_attr(mesh, 0.1, SimplificationOptions::SimplifyPermissive);
+    #[cfg(feature = "experimental")]
+    simplify_update(mesh, 0.2, SimplificationOptions::empty());
     #[cfg(feature = "experimental")]
     simplify_mesh_sloppy(mesh, 0.2);
     simplify_mesh_complete(mesh);
@@ -1779,18 +1673,19 @@ fn process(mesh: &Mesh) {
 
     spatial_sort_mesh_triangles(mesh);
 
-    #[cfg(feature = "experimental")]
     spatial_cluster_mesh_points(mesh, 64);
 
-    #[cfg(feature = "experimental")]
     reindex_fuzzy(mesh);
-    #[cfg(feature = "experimental")]
     coverage(mesh);
 }
 
 fn process_dev(#[allow(unused)] mesh: &Mesh) {
     #[cfg(feature = "experimental")]
-    simplify_mesh_clusters(mesh, 0.2);
+    simplify_update(
+        mesh,
+        0.1,
+        SimplificationOptions::SimplifyPrune | SimplificationOptions::SimplifyPermissive,
+    );
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {
@@ -1805,6 +1700,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for arg in args.iter().skip(if dev_mode || nanite { 1 } else { 0 }) {
         let mesh = Mesh::load(arg.clone())?;
+
+        if mesh.vertices.is_empty() {
+            continue;
+        }
 
         if dev_mode {
             process_dev(&mesh);

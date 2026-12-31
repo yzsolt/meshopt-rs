@@ -8,15 +8,16 @@ use std::env;
 use std::f32::consts::PI;
 use std::time::Instant;
 
+use crate::DemoVertex;
+
 use meshopt_rs::{
-    Stream,
     cluster::{
         Meshlet, build_meshlets_bound, build_meshlets_flex, build_meshlets_spatial, compute_cluster_bounds,
         compute_sphere_bounds, optimize_meshlet,
     },
-    index::generator::generate_vertex_remap_multi,
+    index::generator::generate_position_remap,
     partition::partition_clusters,
-    simplify::{SimplificationOptions, simplify, simplify_with_attributes},
+    simplify::{SimplificationOptions, SimplificationVertexFlags, simplify_sloppy, simplify_with_attributes},
     vertex::Vertex,
 };
 
@@ -41,6 +42,8 @@ const USE_LOCKS: bool = true;
 const USE_NORMALS: bool = true;
 const USE_RETRY: bool = true;
 const USE_SPATIAL: bool = false;
+const USE_PERMISSIVE_FALLBACK: bool = true;
+const USE_SLOPPY_FALLBACK: bool = false;
 const SIMPLIFY_THRESHOLD: f32 = 0.85;
 
 fn bounds(vertices: &[impl Vertex], indices: &[u32], error: f32) -> LodBounds {
@@ -196,7 +199,7 @@ fn partition(clusters: &[Cluster], pending: &[i32], remap: &[u32], vertices: &[i
     partitions
 }
 
-fn lock_boundary(locks: &mut [bool], groups: &[Vec<i32>], clusters: &[Cluster], remap: &[u32]) {
+fn lock_boundary(locks: &mut [SimplificationVertexFlags], groups: &[Vec<i32>], clusters: &[Cluster], remap: &[u32]) {
     // for each remapped vertex, keep track of index of the group it's in (or -2 if it's in multiple groups)
     let mut groupmap = vec![-1i32; locks.len()];
 
@@ -218,20 +221,26 @@ fn lock_boundary(locks: &mut [bool], groups: &[Vec<i32>], clusters: &[Cluster], 
         }
     }
 
-    // note: we need to consistently lock all vertices with the same position to avoid holes
     for i in 0..locks.len() {
         let r = remap[i];
 
-        locks[i] = (groupmap[r as usize] == -2) as bool;
+        let lock = if groupmap[r as usize] == -2 {
+            SimplificationVertexFlags::SimplifyVertexLock
+        } else {
+            SimplificationVertexFlags::empty()
+        };
+
+        // keep protect bit if set
+        locks[i] = lock | (locks[i] & SimplificationVertexFlags::SimplifyVertexProtect);
     }
 }
 
 fn simplify2<V>(
     vertices: &[V],
     indices: &[u32],
-    locks: Option<&[bool]>,
+    locks: Option<&[SimplificationVertexFlags]>,
     target_count: usize,
-    error: Option<&mut f32>,
+    mut error: Option<&mut f32>,
 ) -> Vec<u32>
 where
     V: Vertex<0> + Vertex<3>,
@@ -241,10 +250,31 @@ where
     }
 
     let mut lod = vec![0u32; indices.len()];
-    let options = SimplificationOptions::SimplifySparse | SimplificationOptions::SimplifyErrorAbsolute;
-    let normal_weights = [0.5f32, 0.5, 0.5];
-    let size = if USE_NORMALS {
-        simplify_with_attributes::<_, 3>(
+
+    let mut options = SimplificationOptions::SimplifySparse | SimplificationOptions::SimplifyErrorAbsolute;
+    if locks.is_none() {
+        options |= SimplificationOptions::SimplifyLockBorder;
+    }
+
+    let normal_weight = if USE_NORMALS { 0.5 } else { 0.0 };
+    let normal_weights = [normal_weight; 3];
+
+    let size = simplify_with_attributes::<_, 3>(
+        &mut lod,
+        indices,
+        vertices,
+        &normal_weights,
+        locks,
+        target_count,
+        f32::MAX,
+        options,
+        error.as_deref_mut(),
+    );
+    lod.truncate(size);
+
+    if lod.len() > target_count && USE_PERMISSIVE_FALLBACK {
+        lod.resize(indices.len(), 0);
+        let size = simplify_with_attributes::<_, 3>(
             &mut lod,
             indices,
             vertices,
@@ -252,53 +282,43 @@ where
             locks,
             target_count,
             f32::MAX,
-            options,
-            error,
-        )
-    } else if let Some(locks) = locks {
-        simplify_with_attributes(
-            &mut lod,
-            indices,
-            vertices,
-            &[],
-            Some(locks),
-            target_count,
-            f32::MAX,
-            options,
-            error,
-        )
-    } else {
-        simplify(
-            &mut lod,
-            indices,
-            vertices,
-            target_count,
-            f32::MAX,
-            options | SimplificationOptions::SimplifyLockBorder,
-            error,
-        )
-    };
-    lod.truncate(size);
+            options | SimplificationOptions::SimplifyPermissive,
+            error.as_deref_mut(),
+        );
+        lod.truncate(size);
+    }
+
+    if lod.len() > target_count && USE_SLOPPY_FALLBACK {
+        lod.resize(indices.len(), 0);
+        let size = simplify_sloppy(&mut lod, indices, vertices, locks, target_count, f32::MAX, error);
+        lod.truncate(size);
+    }
 
     lod
 }
 
-pub fn nanite<V>(vertices: &[V], indices: &[u32])
-where
-    V: Vertex<0> + Vertex<3>,
-{
+pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
     if env::var("CLRT").is_ok_and(|v| v.parse::<i32>().unwrap_or(0) != 0) {
         return clrt(vertices, indices);
     }
 
     let mut depth = 0;
-    let mut locks = vec![false; vertices.len()];
+    let mut locks = vec![SimplificationVertexFlags::empty(); vertices.len()];
 
     // for cluster connectivity, we need a position-only remap that maps vertices with the same position to the same index
-    // it's more efficient to build it once; unfortunately, meshopt_generateVertexRemap doesn't support stride so we need to use *Multi version
     let mut remap = vec![0u32; vertices.len()];
-    let position = Stream::from_slice_with_subset(vertices, 0..std::mem::size_of::<f32>() * 3);
-    generate_vertex_remap_multi(&mut remap, Some(indices), &[position]);
+    generate_position_remap(&mut remap, vertices);
+
+    // set up protect bits on UV seams for permissive mode
+    if USE_PERMISSIVE_FALLBACK {
+        for i in 0..vertices.len() {
+            let r = remap[i] as usize; // canonical vertex with the same position
+
+            if r != i && vertices[r].t != vertices[i].t {
+                locks[i] |= SimplificationVertexFlags::SimplifyVertexProtect;
+            }
+        }
+    }
 
     // initial clusterization splits the original mesh
     let mut clusters = clusterize(vertices, indices);
@@ -477,7 +497,7 @@ fn measure_components(parents: &mut [i32], indices: &[u32], remap: &[u32]) -> us
     roots
 }
 
-fn measure_unique(used: &mut [i32], indices: &[u32], locks: Option<&[bool]>) -> usize {
+fn measure_unique(used: &mut [i32], indices: &[u32], locks: Option<&[SimplificationVertexFlags]>) -> usize {
     for index in indices {
         used[*index as usize] = 1;
     }
@@ -486,14 +506,21 @@ fn measure_unique(used: &mut [i32], indices: &[u32], locks: Option<&[bool]>) -> 
 
     for index in indices {
         let v = *index as usize;
-        vertices += (used[v] != 0 && locks.is_none_or(|locks| locks[v])) as usize;
+        vertices += (used[v] != 0 && locks.is_none_or(|locks| !locks[v].is_empty())) as usize;
         used[v] = 0;
     }
 
     vertices
 }
 
-fn dump_metrics(level: i32, queue: &[Cluster], groups: &[Vec<i32>], remap: &[u32], locks: &[bool], retry: &[i32]) {
+fn dump_metrics(
+    level: i32,
+    queue: &[Cluster],
+    groups: &[Vec<i32>],
+    remap: &[u32],
+    locks: &[SimplificationVertexFlags],
+    retry: &[i32],
+) {
     let mut parents = vec![0i32; remap.len()];
 
     let mut clusters = 0;

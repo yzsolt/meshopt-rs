@@ -801,7 +801,7 @@ pub fn encode_vertex_buffer<Vertex>(
     encode_vertex_buffer_inner(buffer, vertices, version, ENCODE_DEFAULT_LEVEL)
 }
 
-/// Experimental: Encodes vertex data just like [encode_vertex_buffer], but allows to override compression level.
+/// Encodes vertex data just like [encode_vertex_buffer], but allows to override compression level.
 ///
 /// For compression level to take effect, the vertex encoding version must be set to [V1](VertexEncodingVersion::V1).
 /// The default compression level implied by [encode_vertex_buffer] is 2.
@@ -809,7 +809,6 @@ pub fn encode_vertex_buffer<Vertex>(
 /// # Arguments
 ///
 /// * `level`: should be in the range [0, 3] with 0 being the fastest and 3 being the slowest and producing the best compression ratio
-#[cfg(feature = "experimental")]
 pub fn encode_vertex_buffer_level<Vertex>(
     buffer: &mut [u8],
     vertices: &[Vertex],
@@ -1321,7 +1320,6 @@ mod test {
         assert_eq!(decoded, data);
     }
 
-    #[cfg(feature = "experimental")]
     #[rstest]
     #[case::v0(VertexEncodingVersion::V0)]
     #[case::v1(VertexEncodingVersion::V1)]
@@ -1344,7 +1342,6 @@ mod test {
         assert_eq!(decoded, data);
     }
 
-    #[cfg(feature = "experimental")]
     #[rstest]
     #[case::v0(VertexEncodingVersion::V0)]
     #[case::v1(VertexEncodingVersion::V1)]

@@ -2062,7 +2062,6 @@ where
 ///
 /// * `positions`: sphere centers (or points, if `radii` is `None`)
 /// * `radii`: when it's not `None`, it should have a non-negative radius for each element of `positions`
-#[cfg(feature = "experimental")]
 pub fn compute_sphere_bounds<V>(positions: &[V], radii: Option<&[f32]>) -> Bounds
 where
     V: Vertex,
@@ -2237,7 +2236,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_sphere_bounds() {
         let vb = [
             [0.0, 0.0, 0.0],

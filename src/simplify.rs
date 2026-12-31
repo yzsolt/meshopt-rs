@@ -7,6 +7,7 @@
 // Matthias Teschner, Bruno Heidelberger, Matthias Mueller, Danat Pomeranets, Markus Gross. Optimized Spatial Hashing for Collision Detection of Deformable Objects. 2003
 // Peter Van Sandt, Yannis Chronis, Jignesh M. Patel. Efficiently Searching In-Memory Sorted Arrays: Revenge of the Interpolation Search? 2019
 // Hugues Hoppe. New Quadric Metric for Simplifying Meshes with Appearance Attributes. 1999
+// Hugues Hoppe, Steve Marschner. Efficient Minimization of New Quadric Metric for Simplifying Meshes with Appearance Attributes. 2000
 
 use bitflags::bitflags;
 
@@ -14,6 +15,8 @@ use crate::INVALID_INDEX;
 use crate::Vector3;
 use crate::hash::BuildNoopHasher;
 use crate::util::zero_inverse;
+#[cfg(feature = "experimental")]
+use crate::vertex::VertexMut;
 use crate::vertex::{Vertex, calc_pos_extents};
 
 use std::collections::{HashMap, hash_map::Entry};
@@ -273,11 +276,13 @@ const CAN_COLLAPSE: [[bool; KIND_COUNT]; KIND_COUNT] = [
 // if a vertex is manifold or seam, adjoining edges are guaranteed to have an opposite edge
 // note that for seam edges, the opposite edge isn't present in the attribute-based topology
 // but is present if you consider a position-only mesh variant
+// while many complex collapses have the opposite edge, since complex vertices collapse to the
+// same wedge, keeping opposite edges separate improves the quality by considering both targets
 const HAS_OPPOSITE: [[bool; KIND_COUNT]; KIND_COUNT] = [
-    [true, true, true, false, true],
+    [true, true, true, true, true],
     [true, false, true, false, false],
     [true, true, true, false, true],
-    [false, false, false, false, false],
+    [true, false, false, false, false],
     [true, false, true, false, false],
 ];
 
@@ -290,6 +295,30 @@ fn has_edge(adjacency: &EdgeAdjacency, a: u32, b: u32) -> bool {
     edges.iter().any(|d| d.next == b)
 }
 
+fn has_edge_remap(adjacency: &EdgeAdjacency, a: u32, b: u32, remap: &[u32], wedge: &[u32]) -> bool {
+    let mut v = a as usize;
+
+    loop {
+        let start = adjacency.offsets[v] as usize;
+        let end = adjacency.offsets[v + 1] as usize;
+
+        if adjacency.data[start..end]
+            .iter()
+            .any(|edge| remap[edge.next as usize] == remap[b as usize])
+        {
+            return true;
+        }
+
+        v = wedge[v] as usize;
+
+        if v == a as usize {
+            break;
+        }
+    }
+
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_vertices(
     result: &mut [VertexKind],
@@ -299,7 +328,7 @@ fn classify_vertices(
     adjacency: &EdgeAdjacency,
     remap: &[u32],
     wedge: &[u32],
-    vertex_lock: Option<&[bool]>,
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
     sparse_remap: Option<&[u32]>,
     options: SimplificationOptions,
 ) {
@@ -356,6 +385,15 @@ fn classify_vertices(
                 // it's unclear if this is a problem in practice
                 if openi == INVALID_INDEX && openo == INVALID_INDEX {
                     result[i] = VertexKind::Manifold;
+                } else if openi != INVALID_INDEX
+                    && openo != INVALID_INDEX
+                    && remap[openi as usize] == remap[openo as usize]
+                    && openi != i as u32
+                {
+                    // classify half-seams as seams (the branch below would mis-classify them as borders)
+                    // half-seam is a single vertex that connects to both vertices of a potential seam
+                    // treating these as seams allows collapsing the "full" seam vertex onto them
+                    result[i] = VertexKind::Seam;
                 } else if openi != i as u32 && openo != i as u32 {
                     result[i] = VertexKind::Border;
                 } else {
@@ -421,14 +459,60 @@ fn classify_vertices(
         }
     }
 
+    if options.contains(SimplificationOptions::SimplifyPermissive) {
+        for i in 0..vertex_count {
+            if result[i] == VertexKind::Seam || result[i] == VertexKind::Locked {
+                if remap[i] as usize != i {
+                    // only process primary vertices; wedges will be updated to match the primary vertex
+                    result[i] = result[remap[i] as usize];
+                    continue;
+                }
+
+                let mut protect = false;
+
+                // vertex_lock may protect any wedge, not just the primary vertex, so we switch to complex only if no wedges are protected
+                let mut v = i;
+
+                loop {
+                    let rv = sparse_remap.map_or(v, |sparse_remap| sparse_remap[v] as usize);
+                    protect |= vertex_lock
+                        .is_some_and(|lock| lock[rv].contains(SimplificationVertexFlags::SimplifyVertexProtect));
+                    v = wedge[v] as usize;
+
+                    if v == i {
+                        break;
+                    }
+                }
+
+                // protect if any adjoining edge doesn't have an opposite edge (indicating vertex is on the border)
+                loop {
+                    let start = adjacency.offsets[v] as usize;
+                    let end = adjacency.offsets[v + 1] as usize;
+
+                    for edge in &adjacency.data[start..end] {
+                        protect |= !has_edge_remap(adjacency, edge.next, v as u32, remap, wedge);
+                    }
+
+                    v = wedge[v] as usize;
+
+                    if v == i {
+                        break;
+                    }
+                }
+
+                if !protect {
+                    result[i] = VertexKind::Complex;
+                }
+            }
+        }
+    }
+
     if let Some(vertex_lock) = vertex_lock {
         // vertex_lock may lock any wedge, not just the primary vertex, so we need to lock the primary vertex and relock any wedges
         for i in 0..vertex_count {
-            if vertex_lock[if let Some(sparse_remap) = sparse_remap {
-                sparse_remap[i] as usize
-            } else {
-                i
-            }] {
+            let ri = sparse_remap.map_or(i, |sparse_remap| sparse_remap[i] as usize);
+
+            if vertex_lock[ri].contains(SimplificationVertexFlags::SimplifyVertexLock) {
                 result[remap[i] as usize] = VertexKind::Locked;
             }
         }
@@ -459,6 +543,7 @@ fn rescale_positions<V, const ATTR_COUNT: usize>(
     result: &mut [Vector3],
     vertices: &[V],
     sparse_remap: Option<&[u32]>,
+    out_offset: Option<&mut [f32; 3]>,
 ) -> f32
 where
     V: Vertex<ATTR_COUNT>,
@@ -497,6 +582,10 @@ where
         pos.z = (pos.z - minv[2]) * scale;
     }
 
+    if let Some(out_offset) = out_offset {
+        *out_offset = minv;
+    }
+
     extent
 }
 
@@ -530,6 +619,56 @@ where
     }
 
     vertex_weighted_attrs
+}
+
+/// Data needed to update the original vertices after simplification
+#[cfg_attr(not(feature = "experimental"), allow(dead_code))]
+#[derive(Default)]
+struct VertexUpdate<const ATTR_COUNT: usize> {
+    vertex_positions: Vec<Vector3>,
+    vertex_attributes: Vec<[f32; ATTR_COUNT]>,
+    sparse_remap: Option<Vec<u32>>,
+    vertex_scale: f32,
+    vertex_offset: [f32; 3],
+    vertex_update: Vec<bool>,
+}
+
+#[cfg(feature = "experimental")]
+fn finalize_vertices<V, const ATTR_COUNT: usize>(
+    vertices: &mut [V],
+    attribute_weights: &[f32; ATTR_COUNT],
+    update: &VertexUpdate<ATTR_COUNT>,
+) where
+    V: VertexMut<ATTR_COUNT>,
+{
+    for (i, p) in update.vertex_positions.iter().enumerate() {
+        if !update.vertex_update[i] {
+            continue;
+        }
+
+        let ri = update.sparse_remap.as_ref().map_or(i, |remap| remap[i] as usize);
+        let v = &mut vertices[ri];
+
+        v.set_pos([
+            p.x * update.vertex_scale + update.vertex_offset[0],
+            p.y * update.vertex_scale + update.vertex_offset[1],
+            p.z * update.vertex_scale + update.vertex_offset[2],
+        ]);
+
+        if ATTR_COUNT > 0 {
+            let sa = &update.vertex_attributes[i];
+            let mut va = v.attrs();
+
+            for k in 0..ATTR_COUNT {
+                // attributes with zero weights are not updated
+                if attribute_weights[k] > 0.0 {
+                    va[k] = sa[k] / attribute_weights[k];
+                }
+            }
+
+            v.set_attrs(va);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -577,7 +716,7 @@ struct Collapse {
 
 #[derive(Clone, Copy, Default, Debug)]
 struct Quadric {
-    // a00*x^2 + a11*y^2 + a22*z^2 + 2*(a10*xy + a20*xz + a21*yz) + b0*x + b1*y + b2*z + c
+    // a00*x^2 + a11*y^2 + a22*z^2 + 2*a10*xy + 2*a20*xz + 2*a21*yz + 2*b0*x + 2*b1*y + 2*b2*z + c
     a00: f32,
     a11: f32,
     a22: f32,
@@ -625,6 +764,22 @@ impl Quadric {
             b1: b * dw,
             b2: c * dw,
             c: d * dw,
+            w,
+        }
+    }
+
+    fn from_point(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self {
+            a00: w,
+            a11: w,
+            a22: w,
+            a10: 0.0,
+            a20: 0.0,
+            a21: 0.0,
+            b0: -x * w,
+            b1: -y * w,
+            b2: -z * w,
+            c: (x * x + y * y + z * z) * w,
             w,
         }
     }
@@ -851,7 +1006,114 @@ struct Reservoir {
     w: f32,
 }
 
-fn fill_face_quadrics(vertex_quadrics: &mut [Quadric], indices: &[u32], vertex_positions: &[Vector3], remap: &[u32]) {
+fn quadric_volume_gradient(p0: &Vector3, p1: &Vector3, p2: &Vector3) -> QuadricGrad {
+    let p10 = Vector3::new(p1.x - p0.x, p1.y - p0.y, p1.z - p0.z);
+    let p20 = Vector3::new(p2.x - p0.x, p2.y - p0.y, p2.z - p0.z);
+
+    // normal = cross(p1 - p0, p2 - p0)
+    let mut normal = Vector3::new(
+        p10.y * p20.z - p10.z * p20.y,
+        p10.z * p20.x - p10.x * p20.z,
+        p10.x * p20.y - p10.y * p20.x,
+    );
+    let area = normal.normalize() * 0.5;
+
+    QuadricGrad {
+        gx: normal.x * area,
+        gy: normal.y * area,
+        gz: normal.z * area,
+        gw: (-p0.x * normal.x - p0.y * normal.y - p0.z * normal.z) * area,
+    }
+}
+
+fn quadric_solve(q: &Quadric, gv: &QuadricGrad) -> Option<Vector3> {
+    // solve A*p = -b where A is the quadric matrix and b is the linear term
+    let (a00, a11, a22) = (q.a00, q.a11, q.a22);
+    let (a10, a20, a21) = (q.a10, q.a20, q.a21);
+    let (x0, x1, x2) = (-q.b0, -q.b1, -q.b2);
+
+    let eps = 1e-6 * q.w;
+
+    // LDL decomposition: A = LDL^T
+    let d0 = a00;
+    let l10 = a10 / d0;
+    let l20 = a20 / d0;
+
+    let d1 = a11 - a10 * l10;
+    let dl21 = a21 - a20 * l10;
+    let l21 = dl21 / d1;
+
+    let d2 = a22 - a20 * l20 - dl21 * l21;
+
+    // solve L*y = x
+    let y0 = x0;
+    let y1 = x1 - l10 * y0;
+    let y2 = x2 - l20 * y0 - l21 * y1;
+
+    // solve D*z = y
+    let z0 = y0 / d0;
+    let z1 = y1 / d1;
+    let z2 = y2 / d2;
+
+    // augment system with linear constraint GV using Lagrange multiplier
+    let (a30, a31, a32) = (gv.gx, gv.gy, gv.gz);
+    let x3 = -gv.gw;
+
+    let l30 = a30 / d0;
+    let dl31 = a31 - a30 * l10;
+    let l31 = dl31 / d1;
+    let dl32 = a32 - a30 * l20 - dl31 * l21;
+    let l32 = dl32 / d2;
+    let d3 = 0.0 - a30 * l30 - dl31 * l31 - dl32 * l32;
+
+    let y3 = x3 - l30 * y0 - l31 * y1 - l32 * y2;
+    let z3 = if d3.abs() > eps { y3 / d3 } else { 0.0 }; // if d3 is zero, we can ignore the constraint
+
+    // substitute L^T*p = z
+    let lambda = z3;
+    let pz = z2 - l32 * lambda;
+    let py = z1 - l21 * pz - l31 * lambda;
+    let px = z0 - l10 * py - l20 * pz - l30 * lambda;
+
+    (d0.abs() > eps && d1.abs() > eps && d2.abs() > eps).then_some(Vector3::new(px, py, pz))
+}
+
+fn quadric_reduce_attributes<const ATTR_COUNT: usize>(q: &mut Quadric, a: &Quadric, g: &[QuadricGrad; ATTR_COUNT]) {
+    // update vertex quadric with attribute quadric; multiply by vertex weight to minimize normalized error
+    q.a00 += a.a00 * q.w;
+    q.a11 += a.a11 * q.w;
+    q.a22 += a.a22 * q.w;
+    q.a10 += a.a10 * q.w;
+    q.a20 += a.a20 * q.w;
+    q.a21 += a.a21 * q.w;
+    q.b0 += a.b0 * q.w;
+    q.b1 += a.b1 * q.w;
+    q.b2 += a.b2 * q.w;
+
+    let iaw = if a.w == 0.0 { 0.0 } else { q.w / a.w };
+
+    // update linear system based on attribute gradients (BB^T/a)
+    for g in g {
+        q.a00 -= (g.gx * g.gx) * iaw;
+        q.a11 -= (g.gy * g.gy) * iaw;
+        q.a22 -= (g.gz * g.gz) * iaw;
+        q.a10 -= (g.gx * g.gy) * iaw;
+        q.a20 -= (g.gx * g.gz) * iaw;
+        q.a21 -= (g.gy * g.gz) * iaw;
+
+        q.b0 -= (g.gx * g.gw) * iaw;
+        q.b1 -= (g.gy * g.gw) * iaw;
+        q.b2 -= (g.gz * g.gw) * iaw;
+    }
+}
+
+fn fill_face_quadrics(
+    vertex_quadrics: &mut [Quadric],
+    mut volume_gradients: Option<&mut [QuadricGrad]>,
+    indices: &[u32],
+    vertex_positions: &[Vector3],
+    remap: &[u32],
+) {
     for i in indices.chunks_exact(3) {
         let (i0, i1, i2) = (i[0] as usize, i[1] as usize, i[2] as usize);
 
@@ -860,6 +1122,40 @@ fn fill_face_quadrics(vertex_quadrics: &mut [Quadric], indices: &[u32], vertex_p
         vertex_quadrics[remap[i0] as usize] += q;
         vertex_quadrics[remap[i1] as usize] += q;
         vertex_quadrics[remap[i2] as usize] += q;
+
+        if let Some(volume_gradients) = volume_gradients.as_deref_mut() {
+            let gv = quadric_volume_gradient(&vertex_positions[i0], &vertex_positions[i1], &vertex_positions[i2]);
+
+            volume_gradients[remap[i0] as usize] += gv;
+            volume_gradients[remap[i1] as usize] += gv;
+            volume_gradients[remap[i2] as usize] += gv;
+        }
+    }
+}
+
+fn fill_vertex_quadrics(
+    vertex_quadrics: &mut [Quadric],
+    vertex_positions: &[Vector3],
+    remap: &[u32],
+    options: SimplificationOptions,
+) {
+    // by default, we use a very small weight to improve triangulation and numerical stability without affecting the shape or error
+    let factor = if options.contains(SimplificationOptions::SimplifyRegularize) {
+        1e-1
+    } else {
+        1e-7
+    };
+
+    for (i, p) in vertex_positions.iter().enumerate() {
+        if remap[i] as usize != i {
+            continue;
+        }
+
+        let w = vertex_quadrics[i].w * factor;
+
+        let q = Quadric::from_point(p.x, p.y, p.z, w);
+
+        vertex_quadrics[i] += q;
     }
 }
 
@@ -898,16 +1194,11 @@ fn fill_edge_quadrics(
                 continue;
             }
 
-            // seam edges should occur twice (i0->i1 and i1->i0) - skip redundant edges
-            if HAS_OPPOSITE[k0.index()][k1.index()] && remap[i1] > remap[i0] {
-                continue;
-            }
-
             let i2 = i[NEXT[e + 1]] as usize;
 
             // we try hard to maintain border edge geometry; seam edges can move more freely
             // due to topological restrictions on collapses, seam quadrics slightly improves collapse structure but aren't critical
-            const EDGE_WEIGHT_SEAM: f32 = 1.0;
+            const EDGE_WEIGHT_SEAM: f32 = 0.5; // applied twice due to opposite edges
             const EDGE_WEIGHT_BORDER: f32 = 10.0;
 
             let edge_weight = if k0 == VertexKind::Border || k1 == VertexKind::Border {
@@ -916,12 +1207,23 @@ fn fill_edge_quadrics(
                 EDGE_WEIGHT_SEAM
             };
 
-            let q = Quadric::from_triangle_edge(
+            let mut q = Quadric::from_triangle_edge(
                 &vertex_positions[i0],
                 &vertex_positions[i1],
                 &vertex_positions[i2],
                 edge_weight,
             );
+
+            let mut qt = Quadric::from_triangle(
+                &vertex_positions[i0],
+                &vertex_positions[i1],
+                &vertex_positions[i2],
+                edge_weight,
+            );
+
+            // mix edge quadric with triangle quadric to stabilize collapses in both directions; both quadrics inherit edge weight so that their error is added
+            qt.w = 0.0;
+            q += qt;
 
             vertex_quadrics[remap[i0] as usize] += q;
             vertex_quadrics[remap[i1] as usize] += q;
@@ -1028,6 +1330,47 @@ fn has_triangle_flips(
     false
 }
 
+fn has_triangle_flips_at(adjacency: &EdgeAdjacency, vertex_positions: &[Vector3], i0: usize, v1: &Vector3) -> bool {
+    let v0 = vertex_positions[i0];
+
+    let start = adjacency.offsets[i0] as usize;
+    let end = adjacency.offsets[i0 + 1] as usize;
+    let edges = &adjacency.data[start..end];
+
+    for edge in edges {
+        let (a, b) = (edge.next as usize, edge.prev as usize);
+
+        if has_triangle_flip(&vertex_positions[a], &vertex_positions[b], &v0, v1) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn get_neighborhood_radius(adjacency: &EdgeAdjacency, vertex_positions: &[Vector3], i0: usize) -> f32 {
+    let v0 = &vertex_positions[i0];
+
+    let start = adjacency.offsets[i0] as usize;
+    let end = adjacency.offsets[i0 + 1] as usize;
+    let edges = &adjacency.data[start..end];
+
+    let mut result = 0.0f32;
+
+    for edge in edges {
+        let va = &vertex_positions[edge.next as usize];
+        let vb = &vertex_positions[edge.prev as usize];
+
+        let da = (va.x - v0.x) * (va.x - v0.x) + (va.y - v0.y) * (va.y - v0.y) + (va.z - v0.z) * (va.z - v0.z);
+        let db = (vb.x - v0.x) * (vb.x - v0.x) + (vb.y - v0.y) * (vb.y - v0.y) + (vb.z - v0.z) * (vb.z - v0.z);
+
+        result = result.max(da);
+        result = result.max(db);
+    }
+
+    result.sqrt()
+}
+
 fn bound_edge_collapses(adjacency: &EdgeAdjacency, index_count: usize, vertex_kind: &[VertexKind]) -> usize {
     let mut dual_count = 0;
 
@@ -1092,20 +1435,18 @@ fn pick_edge_collapses(
 
             // two vertices are on a border or a seam, but there's no direct edge between them
             // this indicates that they belong to two different edge loops and we should not collapse this edge
-            // loop[] tracks half edges so we only need to check i0->i1
-            if k0 == k1 && (k0 == VertexKind::Border || k0 == VertexKind::Seam) && loop_[i0] != i1 as u32 {
+            // loop[] and loopback[] track half edges so we only need to check one of them
+            if (k0 == VertexKind::Border || k0 == VertexKind::Seam)
+                && k1 != VertexKind::Manifold
+                && loop_[i0] as usize != i1
+            {
                 continue;
             }
-
-            if k0 == VertexKind::Locked || k1 == VertexKind::Locked {
-                // the same check as above, but for border/seam -> locked collapses
-                // loop[] and loopback[] track half edges so we only need to check one of them
-                if (k0 == VertexKind::Border || k0 == VertexKind::Seam) && loop_[i0] as usize != i1 {
-                    continue;
-                }
-                if (k1 == VertexKind::Border || k1 == VertexKind::Seam) && loopback[i1] as usize != i0 {
-                    continue;
-                }
+            if (k1 == VertexKind::Border || k1 == VertexKind::Seam)
+                && k0 != VertexKind::Manifold
+                && loopback[i1] as usize != i0
+            {
+                continue;
             }
 
             // edge can be collapsed in either direction - we will pick the one with minimum error
@@ -1154,46 +1495,32 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
     for c in collapses {
         let i0 = c.v0;
         let i1 = c.v1;
+        let bidi = c.u.bidi();
 
-        // most edges are bidirectional which means we need to evaluate errors for two collapses
-        // to keep this code branchless we just use the same edge for unidirectional edges
-        let j0 = if c.u.bidi() { i1 } else { i0 };
-        let j1 = if c.u.bidi() { i0 } else { i1 };
-
-        let ri0 = remap[i0 as usize] as usize;
-        let rj0 = remap[j0 as usize] as usize;
-
-        let qi = vertex_quadrics[ri0];
-        let qj = vertex_quadrics[rj0];
-
-        let mut ei = qi.error(&vertex_positions[i1 as usize]);
-        let mut ej = if c.u.bidi() {
-            qj.error(&vertex_positions[j1 as usize])
+        let mut ei = vertex_quadrics[remap[i0 as usize] as usize].error(&vertex_positions[i1 as usize]);
+        let mut ej = if bidi {
+            vertex_quadrics[remap[i1 as usize] as usize].error(&vertex_positions[i0 as usize])
         } else {
             f32::MAX
         };
 
         if ATTR_COUNT > 0 {
-            let agi = attribute_quadrics[i0 as usize];
-            let agj = attribute_quadrics[j0 as usize];
-
-            // note: ideally we would evaluate max/avg of attribute errors for seam edges, but it's not clear if it's worth the extra cost
-            ei += agi.error_grad(
+            ei += attribute_quadrics[i0 as usize].error_grad(
                 &attribute_gradients[i0 as usize],
                 &vertex_positions[i1 as usize],
                 &vertex_attributes[i1 as usize],
             );
-            ej += if c.u.bidi() {
-                agj.error_grad(
-                    &attribute_gradients[j0 as usize],
-                    &vertex_positions[j1 as usize],
-                    &vertex_attributes[j1 as usize],
+            ej += if bidi {
+                attribute_quadrics[i1 as usize].error_grad(
+                    &attribute_gradients[i1 as usize],
+                    &vertex_positions[i0 as usize],
+                    &vertex_attributes[i0 as usize],
                 )
             } else {
                 0.0
             };
 
-            // note: seam edges need to aggregate attribute errors between primary and secondary edges, as attribute quadrics are separate
+            // seam edges need to aggregate attribute errors between primary and secondary edges, as attribute quadrics are separate
             if vertex_kind[i0 as usize] == VertexKind::Seam {
                 // for seam collapses we need to find the seam pair; this is a bit tricky since we need to rely on edge loops as target vertex may be locked (and thus have more than two wedges)
                 let s0 = wedge[i0 as usize];
@@ -1203,7 +1530,7 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                     loop_[s0 as usize]
                 };
 
-                assert!(s0 != i0 && wedge[s0 as usize] == i0);
+                assert!(wedge[s0 as usize] == i0); // s0 may be equal to i0 for half-seams
                 assert!(s1 != INVALID_INDEX && remap[s1 as usize] == remap[i1 as usize]);
 
                 // note: this should never happen due to the assertion above, but when disabled if we ever hit this case we'll get a memory safety issue; for now play it safe
@@ -1216,7 +1543,7 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                     &vertex_positions[s1 as usize],
                     &vertex_attributes[s1 as usize],
                 );
-                ej += if c.u.bidi() {
+                ej += if bidi {
                     attribute_quadrics[s1 as usize].error_grad(
                         &attribute_gradients[s1 as usize],
                         &vertex_positions[s0 as usize],
@@ -1225,13 +1552,43 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                 } else {
                     0.0
                 };
+            } else {
+                // complex edges can have multiple wedges, so we need to aggregate errors for all wedges
+                // this is different from seams (where we aggregate pairwise) because all wedges collapse onto the same target
+                if vertex_kind[i0 as usize] == VertexKind::Complex {
+                    let mut v = wedge[i0 as usize];
+
+                    while v != i0 {
+                        ei += attribute_quadrics[v as usize].error_grad(
+                            &attribute_gradients[v as usize],
+                            &vertex_positions[i1 as usize],
+                            &vertex_attributes[i1 as usize],
+                        );
+                        v = wedge[v as usize];
+                    }
+                }
+
+                if vertex_kind[i1 as usize] == VertexKind::Complex && bidi {
+                    let mut v = wedge[i1 as usize];
+
+                    while v != i1 {
+                        ej += attribute_quadrics[v as usize].error_grad(
+                            &attribute_gradients[v as usize],
+                            &vertex_positions[i0 as usize],
+                            &vertex_attributes[i0 as usize],
+                        );
+                        v = wedge[v as usize];
+                    }
+                }
             }
         }
 
-        // pick edge direction with minimal error
-        c.v0 = if ei <= ej { i0 } else { j0 };
-        c.v1 = if ei <= ej { i1 } else { j1 };
-        c.u.set_error(ei.min(ej));
+        // pick edge direction with minimal error (branchless)
+        let rev = bidi & (ej < ei);
+
+        c.v0 = if rev { i1 } else { i0 };
+        c.v1 = if rev { i0 } else { i1 };
+        c.u.set_error(if ej < ei { ej } else { ei });
     }
 }
 
@@ -1317,7 +1674,7 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
 
         // we limit the error in each pass based on the error of optimal last collapse; since many collapses will be locked
         // as they will share vertices with other successfull collapses, we need to increase the acceptable error by some factor
-        let error_goal = if edge_collapse_goal < collapses.len() {
+        let error_goal = if edge_collapse_goal < collapse_count {
             1.5 * collapses[collapse_order[edge_collapse_goal] as usize].u.error()
         } else {
             f32::MAX
@@ -1325,7 +1682,7 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
 
         // on average, each collapse is expected to lock 6 other collapses; to avoid degenerate passes on meshes with odd
         // topology, we only abort if we got over 1/6 collapses accordingly.
-        if c.u.error() > error_goal && triangle_collapses > triangle_collapse_goal / 6 {
+        if error > error_goal && error > *result_error && triangle_collapses > triangle_collapse_goal / 6 {
             break;
         }
 
@@ -1376,7 +1733,7 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
                     loop_[s0]
                 };
 
-                assert!(s0 != i0 && wedge[s0] as usize == i0);
+                assert!(wedge[s0] as usize == i0); // s0 may be equal to i0 for half-seams
                 assert!(s1 != INVALID_INDEX && remap[s1 as usize] as usize == r1);
 
                 // additional asserts to verify that the seam pair is consistent
@@ -1417,6 +1774,7 @@ fn update_quadrics<const ATTR_COUNT: usize>(
     collapse_remap: &[u32],
     vertex_count: usize,
     vertex_quadrics: &mut [Quadric],
+    mut volume_gradients: Option<&mut [QuadricGrad]>,
     attribute_quadrics: &mut [Quadric],
     attribute_gradients: &mut [[QuadricGrad; ATTR_COUNT]],
     vertex_positions: &[Vector3],
@@ -1442,6 +1800,10 @@ fn update_quadrics<const ATTR_COUNT: usize>(
         // ensure we only update vertex_quadrics once: primary vertex must be moved if any wedge is moved
         if i0 == r0 {
             vertex_quadrics[r1] += vertex_quadrics[r0];
+
+            if let Some(volume_gradients) = volume_gradients.as_deref_mut() {
+                volume_gradients[r1] += volume_gradients[r0];
+            }
         }
 
         if ATTR_COUNT > 0 {
@@ -1459,7 +1821,145 @@ fn update_quadrics<const ATTR_COUNT: usize>(
     }
 }
 
-fn remap_index_buffer(indices: &mut [u32], collapse_remap: &[u32]) -> usize {
+#[allow(clippy::too_many_arguments)]
+fn solve_quadrics<const ATTR_COUNT: usize>(
+    vertex_positions: &mut [Vector3],
+    vertex_attributes: &mut [[f32; ATTR_COUNT]],
+    vertex_quadrics: &[Quadric],
+    volume_gradients: Option<&[QuadricGrad]>,
+    attribute_quadrics: &[Quadric],
+    attribute_gradients: &[[QuadricGrad; ATTR_COUNT]],
+    remap: &[u32],
+    wedge: &[u32],
+    adjacency: &EdgeAdjacency,
+    vertex_kind: &[VertexKind],
+    vertex_update: &[bool],
+) {
+    #[cfg(feature = "trace")]
+    let mut stats = [0usize; 5];
+
+    for i in 0..vertex_positions.len() {
+        if !vertex_update[i] {
+            continue;
+        }
+
+        // moving externally locked vertices is prohibited
+        // moving vertices on an attribute discontinuity may result in extrapolating UV outside of the chart bounds
+        // moving vertices on a border requires a stronger edge quadric to preserve the border geometry
+        if vertex_kind[i] == VertexKind::Locked
+            || vertex_kind[i] == VertexKind::Seam
+            || vertex_kind[i] == VertexKind::Border
+        {
+            continue;
+        }
+
+        if remap[i] as usize != i {
+            vertex_positions[i] = vertex_positions[remap[i] as usize];
+            continue;
+        }
+
+        #[cfg(feature = "trace")]
+        {
+            stats[0] += 1;
+        }
+
+        let vp = vertex_positions[i];
+
+        let mut q = vertex_quadrics[i];
+        let mut gv = QuadricGrad::default();
+
+        // add a point quadric for regularization to stabilize the solution
+        let r = Quadric::from_point(vp.x, vp.y, vp.z, q.w * 1e-4);
+        q += r;
+
+        if ATTR_COUNT > 0 {
+            // optimal point simultaneously minimizes attribute quadrics for all wedges
+            let mut v = i;
+
+            loop {
+                quadric_reduce_attributes(&mut q, &attribute_quadrics[v], &attribute_gradients[v]);
+                v = wedge[v] as usize;
+
+                if v == i {
+                    break;
+                }
+            }
+
+            // minimizing attribute quadrics results in volume loss so we incorporate volume gradient as a constraint
+            if let Some(volume_gradients) = volume_gradients {
+                gv = volume_gradients[i];
+            }
+        }
+
+        let Some(p) = quadric_solve(&q, &gv) else {
+            #[cfg(feature = "trace")]
+            {
+                stats[2] += 1;
+            }
+            continue;
+        };
+
+        // reject updates that move the vertex too far from its neighborhood
+        // this detects and fixes most cases when the quadric is not well-defined
+        let nr = get_neighborhood_radius(adjacency, vertex_positions, i);
+        let dp = (p.x - vp.x) * (p.x - vp.x) + (p.y - vp.y) * (p.y - vp.y) + (p.z - vp.z) * (p.z - vp.z);
+
+        if dp > nr * nr {
+            #[cfg(feature = "trace")]
+            {
+                stats[3] += 1;
+            }
+            continue;
+        }
+
+        // reject updates that would flip a neighboring triangle, as we do for edge collapse
+        if has_triangle_flips_at(adjacency, vertex_positions, i, &p) {
+            #[cfg(feature = "trace")]
+            {
+                stats[4] += 1;
+            }
+            continue;
+        }
+
+        #[cfg(feature = "trace")]
+        {
+            stats[1] += 1;
+        }
+        vertex_positions[i] = p;
+    }
+
+    #[cfg(feature = "trace")]
+    println!(
+        "updated {}/{} positions; failed solve {} bounds {} flip {}",
+        stats[1], stats[0], stats[2], stats[3], stats[4]
+    );
+
+    if ATTR_COUNT == 0 {
+        return;
+    }
+
+    for i in 0..vertex_positions.len() {
+        if !vertex_update[i] {
+            continue;
+        }
+
+        // updating externally locked vertices is prohibited
+        if vertex_kind[i] == VertexKind::Locked {
+            continue;
+        }
+
+        let p = &vertex_positions[remap[i] as usize];
+        let a = &attribute_quadrics[i];
+
+        let iw = if a.w == 0.0 { 0.0 } else { 1.0 / a.w };
+
+        for (va, g) in vertex_attributes[i].iter_mut().zip(&attribute_gradients[i]) {
+            *va = (g.gx * p.x + g.gy * p.y + g.gz * p.z + g.gw) * iw;
+        }
+    }
+}
+
+fn remap_index_buffer(indices: &mut [u32], collapse_remap: &[u32], remap: &[u32]) -> usize {
     let mut write = 0;
 
     for i in (0..indices.len()).step_by(3) {
@@ -1472,7 +1972,14 @@ fn remap_index_buffer(indices: &mut [u32], collapse_remap: &[u32]) -> usize {
         assert_eq!(collapse_remap[v1 as usize], v1);
         assert_eq!(collapse_remap[v2 as usize], v2);
 
-        if v0 != v1 && v0 != v2 && v1 != v2 {
+        // collapse zero area triangles even if they are not topologically degenerate
+        // this is required to cleanup manifold->seam collapses when a vertex is collapsed onto a seam pair
+        // as well as complex collapses and some other cases where cross wedge collapses are performed
+        let r0 = remap[v0 as usize];
+        let r1 = remap[v1 as usize];
+        let r2 = remap[v2 as usize];
+
+        if r0 != r1 && r0 != r2 && r1 != r2 {
             indices[write + 0] = v0;
             indices[write + 1] = v1;
             indices[write + 2] = v2;
@@ -1633,31 +2140,53 @@ fn prune_components(
     error_cutoff: f32,
     nexterror: &mut f32,
 ) -> usize {
+    let _ = component_count;
+
     let mut write = 0;
+    let mut min_error = f32::MAX;
 
     for i in (0..indices.len()).step_by(3) {
-        let i0 = indices[i + 0];
-        let i1 = indices[i + 1];
-        let i2 = indices[i + 2];
+        let v0 = indices[i + 0];
+        let v1 = indices[i + 1];
+        let v2 = indices[i + 2];
+        let c = components[v0 as usize];
+        assert!(c == components[v1 as usize] && c == components[v2 as usize]);
 
-        let c = components[i0 as usize];
-        assert!(c == components[i1 as usize] && c == components[i2 as usize]);
+        let component_error = component_errors[c as usize];
 
-        if component_errors[c as usize] > error_cutoff {
-            indices[write + 0] = i0;
-            indices[write + 1] = i1;
-            indices[write + 2] = i2;
+        if component_error > error_cutoff {
+            min_error = min_error.min(component_error);
+
+            indices[write + 0] = v0;
+            indices[write + 1] = v1;
+            indices[write + 2] = v2;
             write += 3;
         }
     }
 
-    // update next error with the smallest error of the remaining components for future pruning
-    *nexterror = f32::MAX;
-    for ce in component_errors.iter().copied().take(component_count) {
-        if ce > error_cutoff {
-            *nexterror = nexterror.min(ce);
-        }
+    #[cfg(feature = "trace")]
+    {
+        let pruned_components = component_errors
+            .iter()
+            .take(component_count)
+            .filter(|ce| **ce >= *nexterror && **ce <= error_cutoff)
+            .count();
+
+        println!(
+            "pruned {} triangles in {} components (goal {:e}); next {:e}",
+            (indices.len() - write) / 3,
+            pruned_components,
+            error_cutoff.sqrt(),
+            if min_error < f32::MAX {
+                min_error.sqrt()
+            } else {
+                min_error * 2.0
+            }
+        );
     }
+
+    // update next error with the smallest error of the remaining components
+    *nexterror = min_error;
 
     write
 }
@@ -1678,16 +2207,27 @@ impl std::hash::Hash for VertexId {
     }
 }
 
-fn compute_vertex_ids(vertex_ids: &mut [VertexId], vertex_positions: &[Vector3], grid_size: i32) {
+fn compute_vertex_ids(
+    vertex_ids: &mut [VertexId],
+    vertex_positions: &[Vector3],
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
+    grid_size: i32,
+) {
     assert!((1..=1024).contains(&grid_size));
     let cell_scale = (grid_size - 1) as f32;
 
-    for (pos, id) in vertex_positions.iter().zip(vertex_ids.iter_mut()) {
+    for (i, (pos, id)) in vertex_positions.iter().zip(vertex_ids.iter_mut()).enumerate() {
         let xi = (pos.x * cell_scale + 0.5) as i32;
         let yi = (pos.y * cell_scale + 0.5) as i32;
         let zi = (pos.z * cell_scale + 0.5) as i32;
 
-        *id = VertexId(((xi << 20) | (yi << 10) | zi) as u32);
+        *id = VertexId(
+            if vertex_lock.is_some_and(|lock| lock[i].contains(SimplificationVertexFlags::SimplifyVertexLock)) {
+                (1 << 30) | i as u32
+            } else {
+                ((xi << 20) | (yi << 10) | zi) as u32
+            },
+        );
     }
 }
 
@@ -1938,19 +2478,37 @@ bitflags! {
         /// Treat error limit and resulting error as absolute instead of relative to mesh extents.
         const SimplifyErrorAbsolute = 1 << 2;
 
-        /// Experimental: remove disconnected parts of the mesh during simplification incrementally, regardless of the topological restrictions inside components.
+        /// Remove disconnected parts of the mesh during simplification incrementally, regardless of the topological restrictions inside components.
         const SimplifyPrune = 1 << 3;
+
+        /// Experimental: Produce more regular triangle sizes and shapes during simplification, at some cost to geometric quality.
+        const SimplifyRegularize = 1 << 4;
+
+        /// Experimental: Allow collapses across attribute discontinuities, except for vertices that are tagged with [`SimplificationVertexFlags::SimplifyVertexProtect`] in `vertex_lock`.
+        const SimplifyPermissive = 1 << 5;
+    }
+}
+
+bitflags! {
+    /// Simplification vertex flags/locks, for use in `vertex_lock` slices in simplification functions
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct SimplificationVertexFlags: u8 {
+        /// Do not move this vertex.
+        const SimplifyVertexLock = 1 << 0;
+
+        /// Experimental: Protect attribute discontinuity at this vertex; must be used together with [`SimplificationOptions::SimplifyPermissive`] option.
+        const SimplifyVertexProtect = 1 << 1;
     }
 }
 
 /// Reduces the number of triangles in the mesh, attempting to preserve mesh appearance as much as possible.
 ///
 /// The algorithm tries to preserve mesh topology and can stop short of the target goal based on topology constraints or target error.
-/// If not all attributes from the input mesh are required, it's recommended to reindex the mesh without them prior to simplification.
+/// If not all attributes from the input mesh are needed, it's recommended to reindex the mesh without them prior to simplification.
 ///
 /// Returns the number of indices after simplification, with destination containing new index data.
 /// The resulting index buffer references vertices from the original vertex buffer.
-/// If the original vertex data isn't required, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+/// If the original vertex data isn't needed, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
 ///
 /// # Arguments
 ///
@@ -1979,27 +2537,37 @@ where
         target_error,
         options,
         result_error,
+        None,
     )
 }
 
 /// Mesh simplifier with attribute metric
 ///
-/// The algorithm enhances [`simplify`] by incorporating attribute values into the error metric used to prioritize simplification order; see [`simplify`] documentation for details.
-/// Note that the number of attributes affects memory requirements and running time; this algorithm requires ~1.5x more memory and time compared to [`simplify`] when using 4 scalar attributes.
+/// Reduces the number of triangles in the mesh, attempting to preserve mesh appearance as much as possible.
+/// Similar to [`simplify`], but incorporates attribute values into the error metric used to prioritize simplification order.
+/// The algorithm tries to preserve mesh topology and can stop short of the target goal based on topology constraints or target error.
+/// If not all attributes from the input mesh are needed, it's recommended to reindex the mesh without them prior to simplification.
+///
+/// Returns the number of indices after simplification, with destination containing new index data.
+/// The resulting index buffer references vertices from the original vertex buffer.
+/// If the original vertex data isn't needed, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+/// Note that the number of attributes affects memory requirements and running time, so only include attributes with weight > 0.
 ///
 /// # Arguments
 ///
-/// * `ATTR_COUNT`: must be <= 32. Only include attributes with weight > 0 to minimize memory/compute overhead.
-/// * `vertex_attributes`: should have attribute_count floats for each vertex
-/// * `attribute_weights`: should have attribute_count floats in total; the weights determine relative priority of attributes between each other and wrt position
-/// * `vertex_lock`: when `Some`, it defines for each vertex if they can't be moved (`true`) or free to be simplified (`false`).
+/// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements (**not** `target_index_count`)!
+/// * `ATTR_COUNT`: must be <= 32
+/// * `attribute_weights`: the weights determine relative priority of attributes between each other and wrt position
+/// * `vertex_lock`: when `Some`, it should have a value for each vertex; [`SimplificationVertexFlags::SimplifyVertexLock`] denotes vertices that can't be moved
+/// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
+/// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
 #[allow(clippy::too_many_arguments)]
 pub fn simplify_with_attributes<V, const ATTR_COUNT: usize>(
     destination: &mut [u32],
     indices: &[u32],
     vertices: &[V],
     attribute_weights: &[f32; ATTR_COUNT],
-    vertex_lock: Option<&[bool]>,
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
     target_index_count: usize,
     target_error: f32,
     options: SimplificationOptions,
@@ -2018,7 +2586,64 @@ where
         target_error,
         options,
         result_error,
+        None,
     )
+}
+
+/// Experimental: Mesh simplifier with position/attribute update
+///
+/// Reduces the number of triangles in the mesh, attempting to preserve mesh appearance as much as possible.
+/// Similar to [`simplify_with_attributes`], but destructively updates positions and attribute values for optimal appearance.
+/// The algorithm tries to preserve mesh topology and can stop short of the target goal based on topology constraints or target error.
+/// If not all attributes from the input mesh are needed, it's recommended to reindex the mesh without them prior to simplification.
+///
+/// Returns the number of indices after simplification, `indices` are destructively updated with new index data.
+///
+/// The updated index buffer references vertices from the original vertex buffer, however the vertex positions and attributes are updated in-place.
+/// Creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended; if the original vertex data is needed, it should be copied before simplification.
+/// Note that the number of attributes affects memory requirements and running time. Attributes with zero weights are not updated.
+///
+/// # Arguments
+///
+/// * `ATTR_COUNT`: must be <= 32
+/// * `attribute_weights`: the weights determine relative priority of attributes between each other and wrt position
+/// * `vertex_lock`: when `Some`, it should have a value for each vertex; [`SimplificationVertexFlags::SimplifyVertexLock`] denotes vertices that can't be moved
+/// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
+/// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
+#[cfg(feature = "experimental")]
+#[allow(clippy::too_many_arguments)]
+pub fn simplify_with_update<V, const ATTR_COUNT: usize>(
+    indices: &mut [u32],
+    vertices: &mut [V],
+    attribute_weights: &[f32; ATTR_COUNT],
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
+    target_index_count: usize,
+    target_error: f32,
+    options: SimplificationOptions,
+    result_error: Option<&mut f32>,
+) -> usize
+where
+    V: VertexMut<ATTR_COUNT>,
+{
+    let indices_copy = indices.to_vec();
+    let mut update = VertexUpdate::default();
+
+    let result_count = simplify_edge(
+        indices,
+        &indices_copy,
+        vertices,
+        attribute_weights,
+        vertex_lock,
+        target_index_count,
+        target_error,
+        options,
+        result_error,
+        Some(&mut update),
+    );
+
+    finalize_vertices(vertices, attribute_weights, &update);
+
+    result_count
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2027,11 +2652,12 @@ fn simplify_edge<V, const ATTR_COUNT: usize>(
     indices: &[u32],
     vertices: &[V],
     attribute_weights: &[f32; ATTR_COUNT],
-    vertex_lock: Option<&[bool]>,
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
     target_index_count: usize,
     target_error: f32,
     options: SimplificationOptions,
     result_error: Option<&mut f32>,
+    update: Option<&mut VertexUpdate<ATTR_COUNT>>,
 ) -> usize
 where
     V: Vertex<ATTR_COUNT>,
@@ -2114,9 +2740,10 @@ where
     }
 
     let mut vertex_positions = vec![Vector3::default(); vertex_count]; // TODO: spare init?
-    let vertex_scale = rescale_positions(&mut vertex_positions, vertices, sparse_remap);
+    let mut vertex_offset = [0.0; 3];
+    let vertex_scale = rescale_positions(&mut vertex_positions, vertices, sparse_remap, Some(&mut vertex_offset));
 
-    let vertex_attributes = if ATTR_COUNT > 0 {
+    let mut vertex_attributes = if ATTR_COUNT > 0 {
         rescale_attributes(vertices, vertex_count, attribute_weights, sparse_remap)
     } else {
         Vec::new()
@@ -2133,7 +2760,21 @@ where
         (Vec::new(), Vec::new())
     };
 
-    fill_face_quadrics(&mut vertex_quadrics, result, &vertex_positions, &remap);
+    // attributes with zero weights don't affect the solution, so the volume constraint isn't needed if there are no others
+    let mut volume_gradients = if update.is_some() && attribute_weights.iter().any(|w| *w > 0.0) {
+        Some(vec![QuadricGrad::default(); vertex_count])
+    } else {
+        None
+    };
+
+    fill_face_quadrics(
+        &mut vertex_quadrics,
+        volume_gradients.as_deref_mut(),
+        result,
+        &vertex_positions,
+        &remap,
+    );
+    fill_vertex_quadrics(&mut vertex_quadrics, &vertex_positions, &remap, options);
     fill_edge_quadrics(
         &mut vertex_quadrics,
         result,
@@ -2269,6 +2910,7 @@ where
             &collapse_remap,
             vertex_count,
             &mut vertex_quadrics,
+            volume_gradients.as_deref_mut(),
             &mut attribute_quadrics,
             &mut attribute_gradients,
             &vertex_positions,
@@ -2283,13 +2925,13 @@ where
             vertex_error
         };
 
+        // note: we update loops following edge collapses, but after this we might still have stale loop data
+        // this can happen when a triangle with a loop edge gets collapsed along a non-loop edge
+        // that works since a loop that points to a vertex that is no longer connected is not affecting collapse logic
         remap_edge_loops(&mut loop_, &collapse_remap);
         remap_edge_loops(&mut loopback, &collapse_remap);
 
-        let new_count = remap_index_buffer(&mut result[0..result_count], &collapse_remap);
-        assert!(new_count < result_count, "{new_count} < {result_count}");
-
-        result_count = new_count;
+        result_count = remap_index_buffer(&mut result[0..result_count], &collapse_remap, &remap);
 
         if options.contains(SimplificationOptions::SimplifyPrune)
             && result_count > target_index_count
@@ -2305,6 +2947,9 @@ where
             );
         }
     }
+
+    // at this point, component_nexterror might be stale: component it references may have been removed through a series of edge collapses
+    let mut component_nextstale = true;
 
     // we're done with the regular simplification but we're still short of the target; try pruning more aggressively towards error_limit
     while options.contains(SimplificationOptions::SimplifyPrune)
@@ -2329,13 +2974,54 @@ where
             component_cutoff,
             &mut component_nexterror,
         );
-        if new_count == result_count {
+        if new_count == result_count && !component_nextstale {
             break;
         }
 
+        component_nextstale = false; // prune_components guarantees next error is up to date
         result_count = new_count;
         result_error_max = result_error_max.max(component_maxerror);
         vertex_error = vertex_error.max(component_maxerror);
+    }
+
+    // if solve is requested, output the data needed to update the input vertices
+    if let Some(update) = update {
+        let mut vertex_update = collapse_locked; // reuse as scratch space
+        vertex_update.fill(false);
+
+        // limit quadric solve to vertices that are still used in the result
+        for v in &result[0..result_count] {
+            let v = *v as usize;
+
+            // recomputing externally locked vertices may result in floating point drift
+            vertex_update[v] = vertex_kind[v] != VertexKind::Locked;
+        }
+
+        // edge adjacency may be stale as we haven't updated it after last series of edge collapses
+        update_edge_adjacency(&mut adjacency, &result[0..result_count], vertex_count, Some(&remap));
+
+        solve_quadrics(
+            &mut vertex_positions,
+            &mut vertex_attributes,
+            &vertex_quadrics,
+            volume_gradients.as_deref(),
+            &attribute_quadrics,
+            &attribute_gradients,
+            &remap,
+            &wedge,
+            &adjacency,
+            &vertex_kind,
+            &vertex_update,
+        );
+
+        *update = VertexUpdate {
+            vertex_positions,
+            vertex_attributes,
+            sparse_remap: sparse_remap.map(|remap| remap.to_vec()),
+            vertex_scale,
+            vertex_offset,
+            vertex_update,
+        };
     }
 
     // convert resulting indices back into the dense space of the larger mesh
@@ -2359,11 +3045,12 @@ where
 ///
 /// Returns the number of indices after simplification, with destination containing new index data
 /// The resulting index buffer references vertices from the original vertex buffer.
-/// If the original vertex data isn't required, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+/// If the original vertex data isn't needed, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
 ///
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements (**not** `target_index_count`)!
+/// * `vertex_lock`: when `Some`, it should have a value for each vertex; vertices that can't be moved should set [`SimplificationVertexFlags::SimplifyVertexLock`] consistently for all indices with the same position
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
 /// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
 #[cfg(feature = "experimental")]
@@ -2371,6 +3058,7 @@ pub fn simplify_sloppy<V>(
     destination: &mut [u32],
     indices: &[u32],
     vertices: &[V],
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
     target_index_count: usize,
     target_error: f32,
     result_error: Option<&mut f32>,
@@ -2385,7 +3073,7 @@ where
     let target_cell_count = target_index_count / 6;
 
     let mut vertex_positions = vec![Vector3::default(); vertices.len()];
-    rescale_positions(&mut vertex_positions, vertices, None);
+    rescale_positions(&mut vertex_positions, vertices, None, None);
 
     // find the optimal grid size using guided binary search
     #[cfg(feature = "trace")]
@@ -2402,14 +3090,14 @@ where
     const INTERPOLATION_PASSES: i32 = 5;
 
     // invariant: # of triangles in min_grid <= target_count
-    let mut min_grid = (1.0 / target_error.max(1e-3)) as i32;
+    let mut min_grid = (1.0 / target_error.clamp(1e-3, 1.0)) as i32;
     let mut max_grid: i32 = 1025;
     let mut min_triangles = 0;
     let mut max_triangles = indices.len() / 3;
 
     // when we're error-limited, we compute the triangle count for the min. size; this accelerates convergence and provides the correct answer when we can't use a larger grid
-    if min_grid > 1 {
-        compute_vertex_ids(&mut vertex_ids, &vertex_positions, min_grid);
+    if min_grid > 1 || vertex_lock.is_some() {
+        compute_vertex_ids(&mut vertex_ids, &vertex_positions, vertex_lock, min_grid);
         min_triangles = count_triangles(&vertex_ids, indices);
     }
 
@@ -2431,7 +3119,7 @@ where
             grid_size
         };
 
-        compute_vertex_ids(&mut vertex_ids, &vertex_positions, grid_size);
+        compute_vertex_ids(&mut vertex_ids, &vertex_positions, vertex_lock, grid_size);
         let triangles = count_triangles(&vertex_ids, indices);
 
         #[cfg(feature = "trace")]
@@ -2489,7 +3177,7 @@ where
 
     let mut vertex_cells = vec![0; vertices.len()];
 
-    compute_vertex_ids(&mut vertex_ids, &vertex_positions, min_grid);
+    compute_vertex_ids(&mut vertex_ids, &vertex_positions, vertex_lock, min_grid);
     let cell_count = fill_vertex_cells(&mut table, &mut vertex_cells, &vertex_ids);
 
     // build a quadric for each target cell
@@ -2509,20 +3197,23 @@ where
         &vertex_positions,
     );
 
-    // collapse triangles!
-    // note that we need to filter out triangles that we've already output because we very frequently generate redundant triangles between cells :(
+    // compute error
+    let result_error_max = cell_errors.iter().copied().fold(0.0, f32::max);
+
+    // vertex collapses often result in duplicate triangles; we need a table to filter them out
     let mut tritable = HashMap::with_capacity_and_hasher(min_triangles, BuildNoopHasher::default());
 
     let write = filter_triangles(destination, &mut tritable, indices, &vertex_cells, &cell_remap);
 
     #[cfg(feature = "trace")]
     println!(
-        "result: {cell_count} cells, {} triangles ({min_triangles} unfiltered)",
-        write / 3
+        "result: grid size {min_grid}, {cell_count} cells, {} triangles ({min_triangles} unfiltered), error {:e}",
+        write / 3,
+        result_error_max.sqrt()
     );
 
     if let Some(result_error) = result_error {
-        *result_error = cell_errors.into_iter().reduce(f32::max).unwrap().sqrt();
+        *result_error = result_error_max.sqrt();
     }
 
     write
@@ -2532,13 +3223,12 @@ where
 ///
 /// Returns the number of indices after simplification, with destination containing new index data.
 /// The resulting index buffer references vertices from the original vertex buffer.
-/// If the original vertex data isn't required, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+/// If the original vertex data isn't needed, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
 ///
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
-#[cfg(feature = "experimental")]
 pub fn simplify_prune<V>(destination: &mut [u32], indices: &[u32], vertices: &[V], target_error: f32) -> usize
 where
     V: Vertex,
@@ -2554,7 +3244,7 @@ where
     build_position_remap(&mut remap, None, vertices, vertices.len(), None);
 
     let mut vertex_positions = vec![Vector3::default(); vertices.len()];
-    rescale_positions(&mut vertex_positions, vertices, None);
+    rescale_positions(&mut vertex_positions, vertices, None, None);
 
     let mut components = vec![0u32; vertices.len()];
     let component_count = build_components(&mut components, vertices.len(), indices, &remap);
@@ -2577,7 +3267,7 @@ where
 ///
 /// Returns the number of points after simplification, with destination containing new index data.
 /// The resulting index buffer references vertices from the original vertex buffer.
-/// If the original vertex data isn't required, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+/// If the original vertex data isn't needed, creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
 ///
 /// # Arguments
 ///
@@ -2601,7 +3291,7 @@ where
     }
 
     let mut vertex_positions = vec![Vector3::default(); vertices.len()];
-    rescale_positions(&mut vertex_positions, vertices, None);
+    rescale_positions(&mut vertex_positions, vertices, None, None);
 
     // find the optimal grid size using guided binary search
     #[cfg(feature = "trace")]
@@ -2639,7 +3329,7 @@ where
             grid_size
         };
 
-        compute_vertex_ids(&mut vertex_ids, &vertex_positions, grid_size);
+        compute_vertex_ids(&mut vertex_ids, &vertex_positions, None, grid_size);
         let vertices = count_vertex_cells(&mut table, &vertex_ids);
 
         #[cfg(feature = "trace")]
@@ -2695,7 +3385,7 @@ where
     // build vertex->cell association by mapping all vertices with the same quantized position to the same cell
     let mut vertex_cells = vec![0; vertices.len()];
 
-    compute_vertex_ids(&mut vertex_ids, &vertex_positions, min_grid);
+    compute_vertex_ids(&mut vertex_ids, &vertex_positions, None, min_grid);
     table.clear();
     let cell_count = fill_vertex_cells(&mut table, &mut vertex_cells, &vertex_ids);
 
@@ -2794,6 +3484,13 @@ mod test {
             .collect()
     }
 
+    fn vl_from_slice(slice: &[bool]) -> Vec<SimplificationVertexFlags> {
+        slice
+            .iter()
+            .map(|locked| SimplificationVertexFlags::from_bits_truncate(*locked as u8))
+            .collect()
+    }
+
     #[derive(Default, Clone, Copy)]
     struct TestVertexWith1Attribute(([f32; 3], f32));
 
@@ -2859,7 +3556,7 @@ mod test {
             ),
             3
         );
-        assert_eq!(error, 0.0);
+        assert!(error < 1e-4);
         assert_eq!(&dst[0..expected.len()], expected);
     }
 
@@ -2922,10 +3619,54 @@ mod test {
         let ib = [0, 1, 2, 0, 1, 2];
 
         // simplifying down to 0 triangles results in 0 immediately
-        assert_eq!(simplify_sloppy(&mut dst, &ib[0..3], &vb, 0, 0.0, None), 0);
+        assert_eq!(simplify_sloppy(&mut dst, &ib[0..3], &vb, None, 0, 0.0, None), 0);
 
         // simplifying down to 2 triangles given that all triangles are degenerate results in 0 as well
-        assert_eq!(simplify_sloppy(&mut dst, &ib, &vb, 6, 0.0, None), 0);
+        assert_eq!(simplify_sloppy(&mut dst, &ib, &vb, None, 6, 0.0, None), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_simplify_sloppy_locks() {
+        // 0
+        // 1 2
+        // 3 4 5
+        #[rustfmt::skip]
+        let ib = [
+            0, 2, 1,
+            1, 2, 3,
+            3, 2, 4,
+            2, 5, 4,
+        ];
+
+        #[rustfmt::skip]
+        let vb = vb_from_slice(&[
+            0.0, 4.0, 0.0,
+            0.0, 1.0, 0.0,
+            2.0, 2.0, 0.0,
+            0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            4.0, 0.0, 0.0,
+        ]);
+
+        // lock spine
+        let locks = vl_from_slice(&[true, false, true, false, false, true]);
+
+        #[rustfmt::skip]
+        let expected = [
+            0, 2, 1,
+            1, 2, 5,
+        ];
+
+        let mut dst = vec![0; ib.len()];
+
+        let mut error = f32::MAX;
+        assert_eq!(
+            simplify_sloppy(&mut dst, &ib, &vb, Some(&locks), 3, 1.0, Some(&mut error)),
+            6
+        );
+        assert_eq!(error, 0.0);
+        assert_eq!(&dst[0..expected.len()], expected);
     }
 
     #[test]
@@ -2936,6 +3677,82 @@ mod test {
 
         // simplifying down to 0 points results in 0 immediately
         assert_eq!(simplify_points(&mut dst, &vb, 0, 0.0), 0);
+    }
+
+    // performs collapses (v0, v1, error) between disconnected manifold vertices
+    fn perform_test_collapses(
+        collapses: &[(u32, u32, f32)],
+        collapse_count: usize,
+        triangle_collapse_goal: usize,
+        mut result_error: f32,
+    ) -> usize {
+        const VERTEX_COUNT: usize = 9;
+
+        let collapses: Vec<_> = collapses
+            .iter()
+            .map(|(v0, v1, error)| {
+                let mut u = CollapseUnion::default();
+                u.set_error(*error);
+                Collapse { v0: *v0, v1: *v1, u }
+            })
+            .collect();
+        let collapse_order: Vec<_> = (0..collapses.len() as u32).collect();
+        let identity: Vec<_> = (0..VERTEX_COUNT as u32).collect();
+        let adjacency = EdgeAdjacency {
+            offsets: vec![0; VERTEX_COUNT + 1],
+            data: Vec::new(),
+        };
+
+        perform_edge_collapses::<0>(
+            &mut identity.clone(),
+            &mut [false; VERTEX_COUNT],
+            &collapses,
+            collapse_count,
+            &collapse_order,
+            &identity,
+            &identity,
+            &[VertexKind::Manifold; VERTEX_COUNT],
+            &[INVALID_INDEX; VERTEX_COUNT],
+            &[INVALID_INDEX; VERTEX_COUNT],
+            &[Vector3::default(); VERTEX_COUNT],
+            &adjacency,
+            triangle_collapse_goal,
+            f32::MAX,
+            &mut result_error,
+        )
+    }
+
+    #[test]
+    fn test_perform_edge_collapses_goal_bound() {
+        // the second collapse has a higher error, but there aren't enough collapses in this pass to establish an error goal
+        // entries after `collapse_count` are left over from a previous pass and must be ignored
+        let collapses = [
+            (0, 1, 1.0),
+            (2, 3, 2.0),
+            (0, 1, 0.0),
+            (0, 1, 0.0),
+            (0, 1, 0.0),
+        ];
+
+        assert_eq!(perform_test_collapses(&collapses, 2, 8, 0.0), 2);
+    }
+
+    #[test]
+    fn test_perform_edge_collapses_error_goal() {
+        // 0->2, 0->3 and 0->4 are skipped as 0 is already moved; the last two collapses exceed the error goal based on the first ones
+        let collapses = [
+            (0, 1, 1.0),
+            (0, 2, 1.0),
+            (0, 3, 1.0),
+            (0, 4, 1.0),
+            (5, 6, 2.0),
+            (7, 8, 2.0),
+        ];
+
+        assert_eq!(perform_test_collapses(&collapses, collapses.len(), 6, 0.0), 1);
+
+        // the pass shouldn't be terminated early if these collapses don't increase the resulting error
+        assert_eq!(perform_test_collapses(&collapses, collapses.len(), 6, 2.0), 3);
     }
 
     #[test]
@@ -3239,7 +4056,7 @@ mod test {
                 &ib,
                 &vb,
                 &[],
-                Some(&lock),
+                Some(&vl_from_slice(&lock)),
                 3,
                 1e-3,
                 SimplificationOptions::empty(),
@@ -3337,7 +4154,7 @@ mod test {
                 &ib,
                 &vb,
                 &[],
-                Some(&lock0),
+                Some(&vl_from_slice(&lock0)),
                 0,
                 1.0,
                 SimplificationOptions::empty(),
@@ -3353,7 +4170,7 @@ mod test {
                 &ib,
                 &vb,
                 &[],
-                Some(&lock1),
+                Some(&vl_from_slice(&lock1)),
                 0,
                 1.0,
                 SimplificationOptions::empty(),
@@ -3370,7 +4187,7 @@ mod test {
                 &ib,
                 &vb,
                 &[],
-                Some(&lock2),
+                Some(&vl_from_slice(&lock2)),
                 0,
                 1.0,
                 SimplificationOptions::empty(),
@@ -3384,7 +4201,7 @@ mod test {
                 &ib,
                 &vb,
                 &[],
-                Some(&lock3),
+                Some(&vl_from_slice(&lock3)),
                 0,
                 1.0,
                 SimplificationOptions::empty(),
@@ -3466,7 +4283,7 @@ mod test {
                 &ib,
                 &vb,
                 &aw,
-                Some(&lock),
+                Some(&vl_from_slice(&lock)),
                 6,
                 1e-1,
                 SimplificationOptions::SimplifySparse,
@@ -3599,7 +4416,7 @@ mod test {
             12
         );
         assert_eq!(&actual[0..expected.len()], expected);
-        assert!((error - 0.09).abs() < 0.01); // note: the error is not zero because there is a difference in height between the seam vertices
+        assert!((error - 0.1).abs() < 0.01); // note: the error is not zero because there is a difference in height between the seam vertices
 
         let aw = [1.0];
         assert_eq!(
@@ -3617,7 +4434,7 @@ mod test {
             12
         );
         assert_eq!(&actual[0..expected.len()], expected);
-        assert!((error - 0.09).abs() < 0.01); // note: this is the same error as above because the attribute is constant on either side of the seam
+        assert!((error - 0.1).abs() < 0.01); // note: this is the same error as above because the attribute is constant on either side of the seam
     }
 
     #[test]
@@ -3724,9 +4541,9 @@ mod test {
         // 6 7 8 (same position)
         #[rustfmt::skip]
         let mut ib = [
+            3, 2, 4,
             0, 2, 1,
             1, 2, 3,
-            3, 2, 4,
             2, 5, 4,
             6, 7, 8,
         ];
@@ -3766,7 +4583,7 @@ mod test {
             ),
             expected.len()
         );
-        assert_eq!(error, 0.0);
+        assert!(error < 1e-4);
         assert_eq!(&dst[0..expected.len()], expected);
 
         // re-run prune with and without sparsity on a small subset to make sure the component code correctly handles sparse subsets
@@ -3800,7 +4617,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_prune_func() {
         #[rustfmt::skip]
         let ib = [

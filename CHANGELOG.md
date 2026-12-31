@@ -6,7 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Added
-- All features currently present in upstream `meshoptimizer` v0.24 (except SIMD and WASM)
+- All features currently present in upstream `meshoptimizer` v0.24 and v0.25 (except SIMD and WASM)
 
 ## [0.2.0] - 2026-12-31
 ### Added

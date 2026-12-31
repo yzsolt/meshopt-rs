@@ -4,6 +4,8 @@
 //!
 //! Mainly useful in combination with the `EXT_meshopt_compression` glTF extension.
 
+#[cfg(feature = "experimental")]
+use crate::quantize::quantize_unorm;
 use crate::{quantize::quantize_snorm, util::zero_inverse};
 
 macro_rules! decode_filter_oct_scalar_impl {
@@ -89,6 +91,47 @@ fn decode_filter_exp_scalar<'a>(data: impl Iterator<Item = &'a mut u32>) {
     }
 }
 
+#[cfg(feature = "experimental")]
+macro_rules! decode_filter_color_scalar_impl {
+    ($dest:ty, $signed_dest:ty, $data:expr) => {
+        const MAX: f32 = ((1 << (std::mem::size_of::<$dest>() * 8)) - 1) as f32;
+
+        for v in $data {
+            // recover scale from alpha high bit
+            let mut as_ = v[3] as i32;
+            as_ |= as_ >> 1;
+            as_ |= as_ >> 2;
+            as_ |= as_ >> 4;
+            as_ |= as_ >> 8; // noop for 8-bit
+
+            // convert to RGB in fixed point (co/cg are sign extended)
+            let (y, co, cg) = (v[0] as i32, v[1] as $signed_dest as i32, v[2] as $signed_dest as i32);
+
+            let r = y + co - cg;
+            let g = y + cg;
+            let b = y - co - cg;
+
+            // expand alpha by one bit to match other components
+            let mut a = v[3] as i32;
+            a = ((a << 1) & as_) | (a & 1);
+
+            // compute scaling factor
+            let ss = MAX / as_ as f32;
+
+            // rounded float->int
+            let rf = (r as f32 * ss + 0.5) as i32;
+            let gf = (g as f32 * ss + 0.5) as i32;
+            let bf = (b as f32 * ss + 0.5) as i32;
+            let af = (a as f32 * ss + 0.5) as i32;
+
+            v[0] = rf as $dest;
+            v[1] = gf as $dest;
+            v[2] = bf as $dest;
+            v[3] = af as $dest;
+        }
+    };
+}
+
 /// Decodes octahedral encoding of a unit vector with K-bit (K <= 16) signed X/Y as an input; Z must store 1.0.
 ///
 /// Each component is stored as an 8-bit normalized integer. W is preserved as is.
@@ -113,6 +156,22 @@ pub fn decode_filter_quat<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
 /// Each 32-bit component is decoded in isolation.
 pub fn decode_filter_exp<'a>(data: impl Iterator<Item = &'a mut u32>) {
     decode_filter_exp_scalar(data);
+}
+
+/// Experimental: Decodes YCoCg (+A) color encoding where RGB is converted to YCoCg space with variable bit quantization.
+///
+/// Each component is stored as an 8-bit normalized integer.
+#[cfg(feature = "experimental")]
+pub fn decode_filter_color_8<'a>(data: impl Iterator<Item = &'a mut [u8; 4]>) {
+    decode_filter_color_scalar_impl!(u8, i8, data);
+}
+
+/// Experimental: Decodes YCoCg (+A) color encoding where RGB is converted to YCoCg space with variable bit quantization.
+///
+/// Each component is stored as a 16-bit normalized integer.
+#[cfg(feature = "experimental")]
+pub fn decode_filter_color_16<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
+    decode_filter_color_scalar_impl!(u16, i16, data);
 }
 
 macro_rules! encode_filter_oct_scalar_impl {
@@ -309,6 +368,60 @@ pub fn encode_filter_exp<'a, const N: usize>(
             *dc = ((m & mmask) as u32) | ((exp as u32) << 24);
         }
     }
+}
+
+#[cfg(feature = "experimental")]
+macro_rules! encode_filter_color_scalar_impl {
+    ($data_type:ty, $bits: expr, $data:expr, $dest:expr) => {
+        assert!((2..=16).contains(&$bits));
+
+        for (c, dest) in $data.zip($dest) {
+            let fr = quantize_unorm(c[0], $bits as i32);
+            let fg = quantize_unorm(c[1], $bits as i32);
+            let fb = quantize_unorm(c[2], $bits as i32);
+
+            // YCoCg-R encoding with truncated Co/Cg ensures that decoding can be done using integers
+            let fco = (fr - fb) / 2;
+            let tmp = fb + fco;
+            let fcg = (fg - tmp) / 2;
+            let fy = tmp + fcg;
+
+            // validate that R/G/B can be reconstructed with K bit integers
+            assert!((((fy + fco - fcg) | (fy + fcg) | (fy - fco - fcg)) as u32) < (1 << $bits));
+
+            // alpha: K-1-bit encoding with high bit set to 1
+            let fa = quantize_unorm(c[3], $bits as i32 - 1) | (1 << ($bits - 1));
+
+            dest[0] = fy as $data_type;
+            dest[1] = fco as $data_type;
+            dest[2] = fcg as $data_type;
+            dest[3] = fa as $data_type;
+        }
+    };
+}
+
+/// Experimental: Encodes RGBA color data by converting RGB to YCoCg color space with variable bit quantization (2 <= K <= 16).
+///
+/// Each component is stored as an 8-bit integer.
+#[cfg(feature = "experimental")]
+pub fn encode_filter_color_8<'a>(
+    destination: impl Iterator<Item = &'a mut [u8; 4]>,
+    bits: u32,
+    data: impl Iterator<Item = &'a [f32; 4]>,
+) {
+    encode_filter_color_scalar_impl!(u8, bits, data, destination);
+}
+
+/// Experimental: Encodes RGBA color data by converting RGB to YCoCg color space with variable bit quantization (2 <= K <= 16).
+///
+/// Each component is stored as a 16-bit integer.
+#[cfg(feature = "experimental")]
+pub fn encode_filter_color_16<'a>(
+    destination: impl Iterator<Item = &'a mut [u16; 4]>,
+    bits: u32,
+    data: impl Iterator<Item = &'a [f32; 4]>,
+) {
+    encode_filter_color_scalar_impl!(u16, bits, data, destination);
 }
 
 #[cfg(test)]
@@ -589,5 +702,71 @@ mod test {
         for (decoded, data) in decoded.iter().flatten().zip(DATA.iter().flatten()) {
             assert!((f32::from_bits(*decoded) - *data).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_encode_filter_color_8() {
+        const DATA: [[f32; 4]; 4] = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.5],
+            [0.0, 0.0, 1.0, 0.25],
+            [0.4, 0.4, 0.4, 0.75],
+        ];
+
+        const EXPECTED: [[u8; 4]; 4] = [
+            [0x40, 0x7f, 0xc1, 0xff],
+            [0x7f, 0x00, 0x7f, 0xc0],
+            [0x40, 0x81, 0xc0, 0xa0],
+            [0x66, 0x00, 0x00, 0xdf],
+        ];
+
+        let mut encoded = [[0u8; 4]; 4];
+        encode_filter_color_8(encoded.iter_mut(), 8, DATA.iter());
+
+        assert_eq!(encoded, EXPECTED);
+
+        let mut decoded = encoded;
+        decode_filter_color_8(decoded.iter_mut());
+
+        for (dat, dec) in DATA.iter().flatten().zip(decoded.iter().flatten()) {
+            assert!((*dec as f32 / 255.0 - dat).abs() < 1e-2);
+        }
+
+        // ensure grayscale is preserved
+        assert!(decoded[3][0] == decoded[3][1] && decoded[3][0] == decoded[3][2]);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_encode_filter_color_12() {
+        const DATA: [[f32; 4]; 4] = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.5],
+            [0.0, 0.0, 1.0, 0.25],
+            [0.4, 0.4, 0.4, 0.75],
+        ];
+
+        const EXPECTED: [[u16; 4]; 4] = [
+            [0x0400, 0x07ff, 0xfc01, 0x0fff],
+            [0x07ff, 0x0000, 0x07ff, 0x0c00],
+            [0x0400, 0xf801, 0xfc00, 0x0a00],
+            [0x0666, 0x0000, 0x0000, 0x0dff],
+        ];
+
+        let mut encoded = [[0u16; 4]; 4];
+        encode_filter_color_16(encoded.iter_mut(), 12, DATA.iter());
+
+        assert_eq!(encoded, EXPECTED);
+
+        let mut decoded = encoded;
+        decode_filter_color_16(decoded.iter_mut());
+
+        for (dat, dec) in DATA.iter().flatten().zip(decoded.iter().flatten()) {
+            assert!((*dec as f32 / 65535.0 - dat).abs() < 1e-3);
+        }
+
+        // ensure grayscale is preserved
+        assert!(decoded[3][0] == decoded[3][1] && decoded[3][0] == decoded[3][2]);
     }
 }

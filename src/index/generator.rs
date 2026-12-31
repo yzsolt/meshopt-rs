@@ -6,7 +6,6 @@
 // John Hable. Variable Rate Shading with Visibility Buffer Rendering. 2024
 
 use crate::hash::BuildNoopHasher;
-#[cfg(feature = "experimental")]
 use crate::vertex::Vertex;
 use crate::{INVALID_INDEX, Stream};
 
@@ -185,14 +184,12 @@ pub fn generate_vertex_remap_multi(destination: &mut [u32], indices: Option<&[u3
     })
 }
 
-#[cfg(feature = "experimental")]
 struct CustomVertex<'a, V, F> {
     vertices: &'a [V],
     callback: &'a F,
     index: usize,
 }
 
-#[cfg(feature = "experimental")]
 impl<'a, V, F> PartialEq for CustomVertex<'a, V, F>
 where
     V: Vertex,
@@ -210,7 +207,6 @@ where
     }
 }
 
-#[cfg(feature = "experimental")]
 impl<'a, V, F> Eq for CustomVertex<'a, V, F>
 where
     V: Vertex,
@@ -218,7 +214,6 @@ where
 {
 }
 
-#[cfg(feature = "experimental")]
 impl<'a, V, F> std::hash::Hash for CustomVertex<'a, V, F>
 where
     V: Vertex,
@@ -252,7 +247,6 @@ where
 /// * `destination`: must contain enough space for the resulting remap table (`vertices.len()` elements)
 /// * `indices`: can be `None` if the input is unindexed
 /// * `callback`: should return `true` if vertices with specified indices are equivalent; use `|_, _| true` if no additional equality check is needed
-#[cfg(feature = "experimental")]
 pub fn generate_vertex_remap_custom<V, F>(
     destination: &mut [u32],
     indices: Option<&[u32]>,
@@ -452,7 +446,7 @@ pub fn generate_tessellation_index_buffer(destination: &mut [u32], indices: &[u3
 
 /// Generates index buffer that can be used for visibility buffer rendering and returns the size of the reorder table
 ///
-/// Each triangle's provoking vertex index is equal to primitive id; this allows passing it to the fragment shader using nointerpolate attribute.
+/// Each triangle's provoking vertex index is equal to primitive id; this allows passing it to the fragment shader using flat/nointerpolation attribute.
 /// This is important for performance on hardware where primitive id can't be accessed efficiently in fragment shader.
 /// The reorder table stores the original vertex id for each vertex in the new index buffer, and should be used in the vertex shader to load vertex data.
 /// The provoking vertex is assumed to be the first vertex in the triangle; if this is not the case (OpenGL), rotate each triangle (abc -> bca) before rendering.
@@ -578,6 +572,34 @@ pub fn generate_provoking_index_buffer(
     assert!(reorder_offset <= vertex_count + indices.len() / 3);
 
     reorder_offset
+}
+
+/// Experimental: Generates a remap table that maps all vertices with the same position to the same (existing) index.
+///
+/// Similarly to [generate_shadow_index_buffer], this can be helpful to pre-process meshes for position-only rendering.
+/// This can also be used to implement algorithms that require positional-only connectivity, such as hierarchical simplification.
+///
+/// # Arguments
+///
+/// * `destination`: must contain enough space for the resulting remap table (`vertices.len()` elements)
+#[cfg(feature = "experimental")]
+pub fn generate_position_remap<V>(destination: &mut [u32], vertices: &[V])
+where
+    V: Vertex,
+{
+    let callback = |_, _| true;
+
+    let mut table = HashMap::with_capacity_and_hasher(vertices.len(), BuildNoopHasher::default());
+
+    for index in 0..vertices.len() {
+        let vertex = CustomVertex {
+            vertices,
+            callback: &callback,
+            index,
+        };
+
+        destination[index] = *table.entry(vertex).or_insert(index as u32);
+    }
 }
 
 /// Generate index buffer that can be used as a geometry shader input with triangle adjacency topology
@@ -748,6 +770,22 @@ mod test {
 
     #[test]
     #[cfg(feature = "experimental")]
+    fn test_position_remap() {
+        let vb = [
+            [1.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [1.0, -0.0, 0.0],
+            [0.0, 0.0, 3.0],
+            [0.0, 2.0, -0.0],
+        ];
+
+        let mut remap = [0; 5];
+        generate_position_remap(&mut remap, &vb);
+
+        assert_eq!(remap, [0, 1, 0, 3, 1]);
+    }
+
+    #[test]
     fn test_remap_custom() {
         const VB: [[f32; 3]; 6] = [
             [0.0, 0.0, 0.0],

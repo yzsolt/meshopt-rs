@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v0.24 is covered except SIMD and WASM support, and later versions are ported in incremental steps.
+`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v0.25 is covered except SIMD and WASM support, and later versions are ported in incremental steps.
 
 **Follow the original implementation as closely as possible**: similar naming, code structure, comments and doc comments, so that upstream changes stay easy to port. Don't restructure an algorithm just to make it more idiomatic. The port proceeds manually, commit by commit in upstream order (a merged upstream PR can be one step), preserving the original logic and naming. Porting commits use the same `area: Message` subject style (`vertexcodec:`, `simplifier:`, `demo:`).
 
@@ -26,7 +26,7 @@ cargo test --all-features --target wasm32-wasip1
 cargo run --release --all-features --example demo -- mesh.obj      # full pipeline with statistics
 cargo run --release --all-features --example demo -- -d mesh.obj   # `process_dev`: upstream changes it to exercise the feature being worked on
 cargo run --release --all-features --example demo -- -n mesh.obj   # Nanite-style cluster LOD (examples/demo/nanite.rs)
-cargo run --release --features experimental --bin codec_bench      # codec throughput, -v for verbose
+cargo run --release --bin codec_bench                              # codec throughput, -v for verbose
 tools/compare_demo.sh ../meshoptimizer <commit>                     # demo output vs. the C++ demo, see below
 cargo bench                                                        # criterion, see input note below
 ```
@@ -42,7 +42,7 @@ After porting an upstream commit, compare the demo output with the C++ one built
 
 ## Cargo features
 
-- `experimental` mirrors upstream's `MESHOPTIMIZER_EXPERIMENTAL`. It gates public APIs (e.g. `partition`, `build_meshlets_flex`, `simplify_sloppy`), enum variants and their tests, so code has to build with and without it.
+- `experimental` mirrors upstream's `MESHOPTIMIZER_EXPERIMENTAL`. It gates public APIs (e.g. `build_meshlets_flex`, `simplify_with_update`, `simplify_sloppy`), enum variants and their tests, so code has to build with and without it.
 - `trace` prints simplifier diagnostics.
 
 ## Architecture
