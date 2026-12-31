@@ -18,6 +18,8 @@ use meshopt_rs::quantize::*;
 use meshopt_rs::simplify::*;
 use meshopt_rs::spatial_order::*;
 use meshopt_rs::stripify::*;
+#[cfg(feature = "experimental")]
+use meshopt_rs::tangent_space::*;
 use meshopt_rs::vertex::buffer::*;
 use meshopt_rs::vertex::cache::*;
 use meshopt_rs::vertex::fetch::*;
@@ -1772,6 +1774,78 @@ fn coverage(mesh: &Mesh) {
     );
 }
 
+#[cfg(feature = "experimental")]
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)]
+struct VertexTangent {
+    p: [f32; 3],
+    n: [f32; 3],
+    t: [f32; 2],
+    tangent: [f32; 4],
+}
+
+#[cfg(feature = "experimental")]
+fn tangents(mesh: &Mesh) {
+    let start = Instant::now();
+
+    // note: tangent generation produces a tangent vector and orientation (+-1) per *corner* (3 per triangle), even for indexed inputs
+    // you *could* then copy the tangents to the existing vertices, but that will not work correctly in case the input has UV mirroring
+    // a simple way to handle this is to work on unindexed data (`indices` is `None`), generate tangents, and re-index
+    // we show a more involved way that splits vertices with divergent tangents on the fly.
+    let mut tangents = vec![[0.0f32; 4]; mesh.indices.len()];
+
+    generate_tangents(&mut tangents, Some(&mesh.indices), &mesh.vertices);
+
+    let mut newvertices = vec![VertexTangent::default(); mesh.vertices.len()];
+    let mut newindices = mesh.indices.clone();
+    let mut splits = vec![INVALID_INDEX; mesh.vertices.len()];
+
+    for (vt, v) in newvertices.iter_mut().zip(&mesh.vertices) {
+        vt.p = v.p;
+        vt.n = v.n;
+        vt.t = v.t;
+        // leave vt.tangent as 0 as we'll fill them below
+    }
+
+    for (t, index) in tangents.iter().zip(&mut newindices) {
+        let v = *index as usize;
+
+        // initial tangent value
+        if newvertices[v].tangent[3] == 0.0 {
+            newvertices[v].tangent = *t;
+        } else if newvertices[v].tangent != *t {
+            // tangent split; we might be able to reuse previously split vertices, or might need to add a new one
+            let mut sv = splits[v];
+            while sv != INVALID_INDEX && newvertices[sv as usize].tangent != *t {
+                sv = splits[sv as usize];
+            }
+
+            // need to add a new split and chain it to the existing list
+            if sv == INVALID_INDEX {
+                sv = newvertices.len() as u32;
+                newvertices.push(VertexTangent {
+                    tangent: *t,
+                    ..newvertices[v]
+                });
+
+                splits.push(splits[v]);
+                splits[v] = sv;
+            }
+
+            *index = sv;
+        }
+    }
+
+    let duration = start.elapsed();
+
+    println!(
+        "Tangents : {} corners, {} splits in {:.2} msec",
+        mesh.indices.len(),
+        newvertices.len() - mesh.vertices.len(),
+        duration.as_micros() as f64 / 1000.0
+    );
+}
+
 fn process(mesh: &Mesh) {
     optimize(mesh, false);
     optimize(mesh, /* fifo= */ true);
@@ -1840,18 +1914,19 @@ fn process(mesh: &Mesh) {
 
     reindex_fuzzy(mesh);
     coverage(mesh);
+
+    #[cfg(feature = "experimental")]
+    tangents(mesh);
 }
 
 #[cfg(feature = "experimental")]
 fn process_dev(mesh: &Mesh) {
-    encode_meshlets(mesh, 32, 48, /* reorder= */ true, /* level= */ 3);
-    encode_meshlets(mesh, 64, 64, /* reorder= */ true, /* level= */ 3);
-    encode_meshlets(mesh, 64, 96, /* reorder= */ true, /* level= */ 3);
+    tangents(mesh);
 }
 
 #[cfg(not(feature = "experimental"))]
 fn process_dev(_mesh: &Mesh) {
-    println!("The meshlet codec needs the `experimental` feature");
+    println!("Tangent generation needs the `experimental` feature");
 }
 
 fn process_nanite(mesh: &Mesh) {

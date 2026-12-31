@@ -19,6 +19,8 @@ pub mod quantize;
 pub mod simplify;
 pub mod spatial_order;
 pub mod stripify;
+#[cfg(feature = "experimental")]
+pub mod tangent_space;
 pub mod util;
 pub mod vertex;
 

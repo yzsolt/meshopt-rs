@@ -15,7 +15,7 @@ All core `meshoptimizer` v1.1 features are supported, except:
 - [WASM support](https://github.com/yzsolt/meshopt-rs/issues/2)
 - `gltfpack`: support is not planned currently
 
-Experimental features (hidden behind `MESHOPTIMIZER_EXPERIMENTAL` in the original implementation) can be enabled with the `experimental` Cargo feature. These are currently the meshlet codec (`meshlet::codec`), some meshlet utilities (`meshlet::utils`) and the opacity micromap generator (`opacity_map`). Experimental flags, like `SimplifyPermissive`, are always available and marked in their documentation.
+Experimental features (hidden behind `MESHOPTIMIZER_EXPERIMENTAL` in the original implementation) can be enabled with the `experimental` Cargo feature. These are currently the meshlet codec (`meshlet::codec`), some meshlet utilities (`meshlet::utils`), the opacity micromap generator (`opacity_map`) and the tangent space generator (`tangent_space`). Experimental flags, like `SimplifyPermissive`, are always available and marked in their documentation.
 
 ## Performance
 
