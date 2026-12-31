@@ -21,7 +21,7 @@ use meshopt_rs::{
     simplify::{
         SimplificationOptions, SimplificationVertexFlags, simplify_scale, simplify_sloppy, simplify_with_attributes,
     },
-    spatial_order::spatial_sort_remap,
+    spatial_order::{spatial_cluster_points, spatial_sort_remap},
     vertex::Vertex,
 };
 
@@ -122,6 +122,7 @@ pub struct ClodCluster<'a> {
     pub vertex_count: usize,
 }
 
+#[derive(Clone, Copy)]
 pub struct ClodGroup {
     // DAG level the group was generated at
     pub depth: usize,
@@ -131,6 +132,27 @@ pub struct ClodGroup {
     // 1. ClodGroup::simplified for the group it's in is over error threshold
     // 2. cluster.refined is -1 *or* ClodGroup::simplified for groups[cluster.refined].simplified is at or under error threshold
     pub simplified: ClodBounds,
+}
+
+// when using BVH to determine cluster visibility, traverse the tree into nodes while bounds is over error threshold; for leaves,
+// group clusters should be rendered if cluster.refined is -1 *or* ClodGroup::simplified for groups[cluster.refined].simplified is at or under error threshold
+#[derive(Clone, Copy, Default)]
+pub struct ClodNode {
+    // BVH node bounds, reflecting worst case error for all groups in the subtree
+    pub bounds: ClodBounds,
+
+    // leaf node: index of the group this node represents (or -1 for internal nodes)
+    pub group: i32,
+
+    // internal node: children are at nodes[child_offset..child_offset+child_count)
+    pub child_offset: u32,
+    pub child_count: u32,
+}
+
+impl Vertex for ClodNode {
+    fn pos(&self) -> [f32; 3] {
+        self.bounds.center
+    }
 }
 
 #[derive(Clone)]
@@ -153,9 +175,9 @@ fn bounds_compute(vertices: &[impl Vertex], indices: &[u32], error: f32) -> Clod
     }
 }
 
-fn bounds_merge(clusters: &[Cluster], group: &[i32]) -> ClodBounds {
-    let centers: Vec<_> = group.iter().map(|g| clusters[*g as usize].bounds.center).collect();
-    let radii: Vec<_> = group.iter().map(|g| clusters[*g as usize].bounds.radius).collect();
+fn bounds_merge(bounds: &[ClodBounds]) -> ClodBounds {
+    let centers: Vec<_> = bounds.iter().map(|b| b.center).collect();
+    let radii: Vec<_> = bounds.iter().map(|b| b.radius).collect();
 
     let merged = compute_sphere_bounds(&centers, Some(&radii));
 
@@ -166,11 +188,17 @@ fn bounds_merge(clusters: &[Cluster], group: &[i32]) -> ClodBounds {
     };
 
     // merged bounds error must be conservative wrt cluster errors
-    for g in group {
-        result.error = result.error.max(clusters[*g as usize].bounds.error);
+    for b in bounds {
+        result.error = result.error.max(b.error);
     }
 
     result
+}
+
+fn merge_groups(clusters: &[Cluster], group: &[i32]) -> ClodBounds {
+    let bounds: Vec<_> = group.iter().map(|g| clusters[*g as usize].bounds).collect();
+
+    bounds_merge(&bounds)
 }
 
 fn clusterize(config: &ClodConfig, vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
@@ -537,6 +565,17 @@ fn output_group(
     output_callback(ClodGroup { depth, simplified }, &group_clusters)
 }
 
+fn merge_nodes(nodes: &[ClodNode], offset: usize, count: usize) -> ClodNode {
+    let bounds: Vec<_> = nodes[offset..offset + count].iter().map(|node| node.bounds).collect();
+
+    ClodNode {
+        bounds: bounds_merge(&bounds),
+        group: -1,
+        child_offset: offset as u32,
+        child_count: count as u32,
+    }
+}
+
 // default configuration optimized for rasterization
 pub fn clod_default_config(max_triangles: usize) -> ClodConfig {
     assert!((4..=256).contains(&max_triangles));
@@ -656,7 +695,7 @@ where
 
             // enforce bounds and error monotonicity
             // note: it is incorrect to use the precise bounds of the merged or simplified mesh, because this may violate monotonicity
-            let mut bounds = bounds_merge(&clusters, group);
+            let mut bounds = merge_groups(&clusters, group);
 
             let mut error = 0.0;
             let simplified = simplify(config, mesh, &merged, &locks, target_size, &mut error);
@@ -719,4 +758,77 @@ where
 #[cfg(feature = "experimental")]
 pub fn clod_local_indices(vertices: &mut [u32], triangles: &mut [u8], indices: &[u32]) -> usize {
     extract_meshlet_indices(vertices, triangles, indices)
+}
+
+// upper bound on the number of nodes clod_build_hierarchy can produce
+// level_count is the number of levels in the group DAG (max(ClodGroup::depth) + 1)
+pub fn clod_build_hierarchy_bound(group_count: usize, node_width: usize, level_count: usize) -> usize {
+    // count nodes for each tree depth; we pad by level_count at each iteration to account for unknown level distribution in the forest
+    let mut total = level_count;
+    let mut frontier = group_count;
+
+    while frontier > 1 {
+        total += frontier + level_count;
+        frontier = frontier.div_ceil(node_width);
+    }
+
+    total
+}
+
+// build a spatial hierarchy over the groups produced by clod_build for accelerating cluster visibility
+// level_count is the number of levels in the group DAG (max(ClodGroup::depth) + 1)
+// the result is a forest with one tree per DAG level:
+// - nodes 0..level_count-1 are the roots of per-level trees, each covering groups with ClodGroup::depth == level
+// - remaining nodes are the tree nodes; each internal node has up to node_width children, and each leaf node refers to a single group
+pub fn clod_build_hierarchy(
+    nodes: &mut [ClodNode],
+    groups: &[ClodGroup],
+    node_width: usize,
+    level_count: usize,
+) -> usize {
+    // reserve space for per-level roots
+    let mut offset = level_count;
+
+    let mut row = Vec::with_capacity(groups.len());
+    let mut order = vec![0u32; groups.len()];
+
+    for level in 0..level_count {
+        // start each tree hierarchy from the groups of that level as leaves
+        row.clear();
+        for (i, group) in groups.iter().enumerate() {
+            if group.depth == level {
+                row.push(ClodNode {
+                    bounds: group.simplified,
+                    group: i as i32,
+                    ..Default::default()
+                });
+            }
+        }
+
+        // build the tree going up one level at a time, using spatial grouping of centers as a proxy for locality
+        while row.len() > 1 {
+            let count = row.len();
+            spatial_cluster_points(&mut order[..count], &row, node_width);
+
+            for (node, i) in nodes[offset..].iter_mut().zip(&order[..count]) {
+                *node = row[*i as usize];
+            }
+
+            row.clear();
+            for i in (0..count).step_by(node_width) {
+                // spatial_cluster_points guarantees that each cluster except for last one is full
+                let children = node_width.min(count - i);
+                row.push(merge_nodes(nodes, offset + i, children));
+            }
+
+            offset += count;
+        }
+
+        // the root of the current level goes into the fixed section at the beginning
+        assert_eq!(row.len(), 1);
+        nodes[level] = row[0];
+    }
+
+    assert!(offset <= clod_build_hierarchy_bound(groups.len(), node_width, level_count));
+    offset
 }
