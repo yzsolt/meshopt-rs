@@ -31,6 +31,7 @@ if [ ! -x "$cpp" ]; then
     git -C "$repo" archive "$commit" src demo extern tools | tar -x -C "$work"
 
     # Rust never contracts floating point operations to FMA, but C++ compilers might do by default
+    # SIMD isn't ported, and it can round differently than the scalar code
     cat > "$work/compare.mk" <<'MAKE'
 OBJECTS=$(patsubst %,build/%.o,$(wildcard src/*.cpp demo/*.c demo/*.cpp) tools/objloader.cpp)
 
@@ -39,7 +40,7 @@ build/cpp_demo: $(OBJECTS)
 
 build/%.cpp.o: %.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) -O2 -std=gnu++11 -ffp-contract=off -w -c $< -o $@
+	$(CXX) -O2 -std=gnu++11 -ffp-contract=off -DMESHOPTIMIZER_NO_SIMD -w -c $< -o $@
 
 build/%.c.o: %.c
 	@mkdir -p $(dir $@)

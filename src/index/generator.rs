@@ -574,7 +574,7 @@ pub fn generate_provoking_index_buffer(
     reorder_offset
 }
 
-/// Experimental: Generates a remap table that maps all vertices with the same position to the same (existing) index.
+/// Generates a remap table that maps all vertices with the same position to the same (existing) index.
 ///
 /// Similarly to [generate_shadow_index_buffer], this can be helpful to pre-process meshes for position-only rendering.
 /// This can also be used to implement algorithms that require positional-only connectivity, such as hierarchical simplification.
@@ -582,7 +582,6 @@ pub fn generate_provoking_index_buffer(
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the resulting remap table (`vertices.len()` elements)
-#[cfg(feature = "experimental")]
 pub fn generate_position_remap<V>(destination: &mut [u32], vertices: &[V])
 where
     V: Vertex,
@@ -769,7 +768,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_position_remap() {
         let vb = [
             [1.0, 0.0, 0.0],

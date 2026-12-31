@@ -358,7 +358,7 @@ fn optimize_vertex_cache_table(
 
 /// Reorders indices to reduce the number of GPU vertex shader invocations.
 ///
-/// If index buffer contains multiple ranges for multiple draw calls, this functions needs to be called on each range individually.
+/// If index buffer contains multiple ranges for multiple draw calls, this function needs to be called on each range individually.
 ///
 /// # Arguments
 ///
@@ -382,7 +382,7 @@ pub fn optimize_vertex_cache_strip(destination: &mut [u32], indices: &[u32], ver
 /// Reorders indices to reduce the number of GPU vertex shader invocations (for FIFO caches).
 ///
 /// Generally takes ~3x less time to optimize meshes but produces inferior results compared to [optimize_vertex_cache].
-/// If index buffer contains multiple ranges for multiple draw calls, this functions needs to be called on each range individually.
+/// If index buffer contains multiple ranges for multiple draw calls, this function needs to be called on each range individually.
 ///
 /// # Arguments
 ///

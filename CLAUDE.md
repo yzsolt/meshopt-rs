@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v0.25 is covered except SIMD and WASM support, and later versions are ported in incremental steps.
+`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v1.0 is covered except SIMD and WASM support, and later versions are ported in incremental steps.
 
 **Follow the original implementation as closely as possible**: similar naming, code structure, comments and doc comments, so that upstream changes stay easy to port. Don't restructure an algorithm just to make it more idiomatic. The port proceeds manually, commit by commit in upstream order (a merged upstream PR can be one step), preserving the original logic and naming. Porting commits use the same `area: Message` subject style (`vertexcodec:`, `simplifier:`, `demo:`).
 
@@ -42,7 +42,7 @@ After porting an upstream commit, compare the demo output with the C++ one built
 
 ## Cargo features
 
-- `experimental` mirrors upstream's `MESHOPTIMIZER_EXPERIMENTAL`. It gates public APIs (e.g. `build_meshlets_flex`, `simplify_with_update`, `simplify_sloppy`), enum variants and their tests, so code has to build with and without it.
+- `experimental` mirrors upstream's `MESHOPTIMIZER_EXPERIMENTAL`. It gates nothing currently, since upstream has no experimental functions in v1.0, but it's kept because later versions add new ones. Those should be gated together with their tests, so code has to build with and without it. Experimental flags (e.g. `SimplifyPermissive`) aren't gated, only marked with "Experimental:" in their doc comments, as upstream does.
 - `trace` prints simplifier diagnostics.
 
 ## Architecture
@@ -69,6 +69,6 @@ Conventions shared by the public API:
 - Encoders return `Option` (buffer too small). Decoders return `Result<_, DecodeError>` and must be safe on untrusted input; `index` and `vertex` have separate `DecodeError` types.
 - API misuse is caught with `assert!`, as upstream does.
 
-The codec binary formats must stay compatible with upstream. The tests check encoders and decoders against fixed byte arrays, so a mismatch there means the port is wrong, not the test data. The version is stored in the low nibble of the header byte; `VertexEncodingVersion::V0` is the default as in upstream, `V1` needs v0.23+ to decode; the demo uses `V1`.
+The codec binary formats must stay compatible with upstream. The tests check encoders and decoders against fixed byte arrays, so a mismatch there means the port is wrong, not the test data. The version is stored in the low nibble of the header byte; `VertexEncodingVersion::V1` is the default as in upstream, which needs v0.23+ to decode.
 
 Upstream hash tables are replaced by `HashMap`s using `BuildNoopHasher` (`src/hash.rs`), which passes a `u32` through unchanged: key types do the actual hashing in their `Hash` impl and must call `write_u32`.

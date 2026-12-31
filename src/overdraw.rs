@@ -557,7 +557,7 @@ fn generate_soft_boundaries(
 
 /// Reorders indices to reduce the number of GPU vertex shader invocations and the pixel overdraw.
 ///
-/// If index buffer contains multiple ranges for multiple draw calls, this functions needs to be called on each range individually.
+/// If index buffer contains multiple ranges for multiple draw calls, this function needs to be called on each range individually.
 ///
 /// # Arguments
 ///

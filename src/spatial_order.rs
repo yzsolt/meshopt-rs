@@ -181,6 +181,7 @@ fn split_points(
     let (orderzl, orderzr) = orderz.split_at_mut(split);
     let (destinationl, destinationr) = destination.split_at_mut(split);
 
+    // recursion depth is logarithmic and bounded as we always split in approximately half
     split_points(
         destinationl,
         [orderxl, orderyl, orderzl],

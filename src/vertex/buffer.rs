@@ -793,6 +793,7 @@ fn decode_vertex_block(
 /// # Arguments
 ///
 /// * `buffer`: must contain enough space for the encoded vertex buffer (use [encode_vertex_buffer_bound] to compute worst case size)
+/// * `vertices`: the size of `Vertex` must be a multiple of 4 (and <= 256)
 pub fn encode_vertex_buffer<Vertex>(
     buffer: &mut [u8],
     vertices: &[Vertex],
@@ -808,6 +809,8 @@ pub fn encode_vertex_buffer<Vertex>(
 ///
 /// # Arguments
 ///
+/// * `buffer`: must contain enough space for the encoded vertex buffer (use [encode_vertex_buffer_bound] to compute worst case size)
+/// * `vertices`: the size of `Vertex` must be a multiple of 4 (and <= 256)
 /// * `level`: should be in the range [0, 3] with 0 being the fastest and 3 being the slowest and producing the best compression ratio
 pub fn encode_vertex_buffer_level<Vertex>(
     buffer: &mut [u8],
