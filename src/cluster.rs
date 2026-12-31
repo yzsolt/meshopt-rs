@@ -226,11 +226,27 @@ impl Vertex for Cone {
     }
 }
 
-fn get_meshlet_score(distance2: f32, spread: f32, cone_weight: f32, expected_radius: f32) -> f32 {
+fn get_distance(dx: f32, dy: f32, dz: f32, aa: bool) -> f32 {
+    if !aa {
+        return (dx * dx + dy * dy + dz * dz).sqrt();
+    }
+
+    let rx = dx.abs();
+    let ry = dy.abs();
+    let rz = dz.abs();
+    let rxy = if rx >= ry { rx } else { ry };
+    if rxy >= rz { rxy } else { rz }
+}
+
+fn get_meshlet_score(distance: f32, spread: f32, cone_weight: f32, expected_radius: f32) -> f32 {
+    if cone_weight < 0.0 {
+        return 1.0 + distance / expected_radius;
+    }
+
     let cone = 1.0 - spread * cone_weight;
     let cone_clamped = cone.max(1e-3);
 
-    (1.0 + distance2.sqrt() / expected_radius * (1.0 - cone_weight)) * cone_clamped
+    (1.0 + distance / expected_radius * (1.0 - cone_weight)) * cone_clamped
 }
 
 fn get_meshlet_cone(acc: &Cone, triangle_count: u32) -> Cone {
@@ -318,6 +334,7 @@ fn append_meshlet(
     meshlet_offset: usize,
     max_vertices: usize,
     max_triangles: usize,
+    split: bool,
 ) -> bool {
     let [a, b, c] = abc;
 
@@ -329,7 +346,10 @@ fn append_meshlet(
 
     let mut result = false;
 
-    if meshlet.vertex_count as usize + used_extra > max_vertices || meshlet.triangle_count as usize >= max_triangles {
+    if meshlet.vertex_count as usize + used_extra > max_vertices
+        || meshlet.triangle_count as usize >= max_triangles
+        || split
+    {
         meshlets[meshlet_offset] = meshlet.clone();
 
         for j in 0..meshlet.vertex_count {
@@ -503,12 +523,14 @@ where
     kd_tree_build(next_offset, nodes, points, &mut indices[middle..], leaf_size)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn kd_tree_nearest<Point>(
     nodes: &[KdNode],
     root: u32,
     points: &[Point],
     emitted_flags: &[bool],
     position: &[f32; 3],
+    aa: bool,
     result: &mut u32,
     limit: &mut f32,
 ) where
@@ -527,10 +549,10 @@ fn kd_tree_nearest<Point>(
 
                         let point: [f32; 3] = points[index as usize].pos();
 
-                        let distance2 = (point[0] - position[0]) * (point[0] - position[0])
-                            + (point[1] - position[1]) * (point[1] - position[1])
-                            + (point[2] - position[2]) * (point[2] - position[2]);
-                        let distance = distance2.sqrt();
+                        let dx = point[0] - position[0];
+                        let dy = point[1] - position[1];
+                        let dz = point[2] - position[2];
+                        let distance = get_distance(dx, dy, dz, aa);
 
                         if distance < *limit {
                             *result = index;
@@ -547,11 +569,29 @@ fn kd_tree_nearest<Point>(
             let first = if delta <= 0.0 { 0 } else { node.children };
             let second = first ^ node.children;
 
-            kd_tree_nearest(nodes, root + 1 + first, points, emitted_flags, position, result, limit);
+            kd_tree_nearest(
+                nodes,
+                root + 1 + first,
+                points,
+                emitted_flags,
+                position,
+                aa,
+                result,
+                limit,
+            );
 
             // only process the other node if it can have a match based on closest distance so far
             if delta.abs() <= *limit {
-                kd_tree_nearest(nodes, root + 1 + second, points, emitted_flags, position, result, limit);
+                kd_tree_nearest(
+                    nodes,
+                    root + 1 + second,
+                    points,
+                    emitted_flags,
+                    position,
+                    aa,
+                    result,
+                    limit,
+                );
             }
         }
     }
@@ -622,6 +662,7 @@ pub fn build_meshlets_scan(
             meshlet_offset,
             max_vertices,
             max_triangles,
+            false,
         ) as usize;
     }
 
@@ -702,14 +743,14 @@ fn get_neighbor_triangle(
             let score = if let Some(meshlet_cone) = meshlet_cone {
                 let tri_cone = &triangles[triangle];
 
-                let distance2 = (tri_cone.px - meshlet_cone.px) * (tri_cone.px - meshlet_cone.px)
-                    + (tri_cone.py - meshlet_cone.py) * (tri_cone.py - meshlet_cone.py)
-                    + (tri_cone.pz - meshlet_cone.pz) * (tri_cone.pz - meshlet_cone.pz);
-
+                let dx = tri_cone.px - meshlet_cone.px;
+                let dy = tri_cone.py - meshlet_cone.py;
+                let dz = tri_cone.pz - meshlet_cone.pz;
+                let distance = get_distance(dx, dy, dz, cone_weight < 0.0);
                 let spread =
                     tri_cone.nx * meshlet_cone.nx + tri_cone.ny * meshlet_cone.ny + tri_cone.nz * meshlet_cone.nz;
 
-                get_meshlet_score(distance2, spread, cone_weight, meshlet_expected_radius)
+                get_meshlet_score(distance, spread, cone_weight, meshlet_expected_radius)
             } else {
                 // each live_triangles entry is >= 1 since it includes the current triangle we're processing
                 (live_triangles[a] + live_triangles[b] + live_triangles[c] - 3) as f32
@@ -728,29 +769,31 @@ fn get_neighbor_triangle(
     best_triangle
 }
 
-/// Splits the mesh into a set of meshlets where each meshlet has a micro index buffer indexing into meshlet vertices that refer to the original vertex buffer.
+/// Splits the mesh into a set of meshlets, similarly to [build_meshlets], but allows to specify minimum and maximum number of triangles per meshlet.
 ///
-/// The resulting data can be used to render meshes using NVidia programmable mesh shading pipeline, or in other cluster-based renderers.
-/// For maximum efficiency the index buffer being converted has to be optimized for vertex cache first.
-/// When targeting mesh shading hardware, for maximum efficiency meshlets should be further optimized using [optimize_meshlet].
+/// Clusters between min and max triangle counts are split when the cluster size would have exceeded the expected cluster size by more than `split_factor`.
+/// Additionally, allows to switch to axis aligned clusters by setting `cone_weight` to a negative value.
 ///
 /// # Arguments
 ///
-/// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound]
+/// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound] using `min_triangles` (not max!)
 /// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
-/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 255 - not 256!, `max_triangles` <= 512; `max_triangles` must be divisible by 4)
-/// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency
+/// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 255 - not 256!, `max_triangles` <= 512; `min_triangles` <= `max_triangles`; both `min_triangles` and `max_triangles` must be divisible by 4)
+/// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency; additionally, it can be set to a negative value to prioritize axis aligned clusters (for raytracing) instead
+/// * `split_factor`: should be set to a non-negative value; when greater than 0, clusters that have large bounds may be split unless they are under the `min_triangles` threshold
 #[allow(clippy::too_many_arguments)]
-pub fn build_meshlets<V>(
+pub fn build_meshlets_flex<V>(
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
     meshlet_triangles: &mut [u8],
     indices: &[u32],
     vertices: &[V],
     max_vertices: usize,
+    min_triangles: usize,
     max_triangles: usize,
     cone_weight: f32,
+    split_factor: f32,
 ) -> usize
 where
     V: Vertex,
@@ -758,10 +801,11 @@ where
     assert!(indices.len().is_multiple_of(3));
 
     assert!((3..=MESHLET_MAX_VERTICES).contains(&max_vertices));
-    assert!((1..=MESHLET_MAX_TRIANGLES).contains(&max_triangles));
-    assert!(max_triangles.is_multiple_of(4)); // ensures the caller will compute output space properly as index data is 4b aligned
+    assert!(min_triangles >= 1 && min_triangles <= max_triangles && max_triangles <= MESHLET_MAX_TRIANGLES);
+    assert!(min_triangles.is_multiple_of(4) && max_triangles.is_multiple_of(4)); // ensures the caller will compute output space properly as index data is 4b aligned
 
-    assert!((0.0..=1.0).contains(&cone_weight));
+    assert!(cone_weight <= 1.0); // negative cone weight switches metric to optimize for axis-aligned meshlets
+    assert!(split_factor >= 0.0);
 
     if indices.is_empty() {
         return 0;
@@ -846,17 +890,32 @@ where
             );
         }
 
+        let mut split = false;
+
         // when we run out of neighboring triangles we need to switch to spatial search; we currently just pick the closest triangle irrespective of connectivity
         if best_triangle.is_none() {
             let position = [meshlet_cone.px, meshlet_cone.py, meshlet_cone.pz];
             let mut index = !0u32;
-            let mut limit = f32::MAX;
+            let mut distance = f32::MAX;
 
-            kd_tree_nearest(&nodes, 0, &triangles, &emitted_flags, &position, &mut index, &mut limit);
+            kd_tree_nearest(
+                &nodes,
+                0,
+                &triangles,
+                &emitted_flags,
+                &position,
+                cone_weight < 0.0,
+                &mut index,
+                &mut distance,
+            );
 
             if index != !0u32 {
                 best_triangle = Some(index as usize);
             }
+
+            split = meshlet.triangle_count as usize >= min_triangles
+                && split_factor > 0.0
+                && distance > meshlet_expected_radius * split_factor;
         }
 
         if let Some(best_triangle) = best_triangle {
@@ -873,6 +932,7 @@ where
                 meshlet_offset,
                 max_vertices,
                 max_triangles,
+                split,
             ) {
                 meshlet_offset += 1;
                 meshlet_cone_acc = Cone::default();
@@ -920,9 +980,52 @@ where
         meshlet_offset += 1;
     }
 
-    assert!(meshlet_offset <= build_meshlets_bound(indices.len(), max_vertices, max_triangles));
+    assert!(meshlet_offset <= build_meshlets_bound(indices.len(), max_vertices, min_triangles));
 
     meshlet_offset
+}
+
+/// Splits the mesh into a set of meshlets where each meshlet has a micro index buffer indexing into meshlet vertices that refer to the original vertex buffer.
+///
+/// The resulting data can be used to render meshes using NVidia programmable mesh shading pipeline, or in other cluster-based renderers.
+/// For maximum efficiency the index buffer being converted has to be optimized for vertex cache first.
+/// When targeting mesh shading hardware, for maximum efficiency meshlets should be further optimized using [optimize_meshlet].
+///
+/// # Arguments
+///
+/// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound]
+/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
+/// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
+/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 255 - not 256!, `max_triangles` <= 512; `max_triangles` must be divisible by 4)
+/// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency
+#[allow(clippy::too_many_arguments)]
+pub fn build_meshlets<V>(
+    meshlets: &mut [Meshlet],
+    meshlet_vertices: &mut [u32],
+    meshlet_triangles: &mut [u8],
+    indices: &[u32],
+    vertices: &[V],
+    max_vertices: usize,
+    max_triangles: usize,
+    cone_weight: f32,
+) -> usize
+where
+    V: Vertex,
+{
+    assert!(cone_weight >= 0.0); // to use negative cone weight, use build_meshlets_flex
+
+    build_meshlets_flex(
+        meshlets,
+        meshlet_vertices,
+        meshlet_triangles,
+        indices,
+        vertices,
+        max_vertices,
+        max_triangles,
+        max_triangles,
+        cone_weight,
+        0.0,
+    )
 }
 
 /// Creates bounding volumes that can be used for frustum, backface and occlusion culling.
@@ -1359,5 +1462,60 @@ mod test {
         assert_eq!(ml[0].vertex_count, 2);
         assert_eq!(mv[..2], [0, 1]);
         assert_eq!(mt, [0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn test_meshlets_flex() {
+        // two tetrahedrons far apart
+        #[rustfmt::skip]
+        let vb = vb_from_slice(&[
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+            10.0, 0.0, 0.0, 11.0, 0.0, 0.0, 10.0, 1.0, 0.0, 10.0, 0.0, 1.0,
+        ]);
+
+        #[rustfmt::skip]
+        let ib = [
+            0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2,
+            4, 5, 6, 4, 6, 7, 4, 7, 5, 5, 7, 6,
+        ];
+
+        // up to 2 meshlets with min_triangles=4
+        assert_eq!(build_meshlets_bound(2 * 4 * 3, 16, 4), 2);
+
+        let mut ml = [Meshlet::default(), Meshlet::default()];
+        let mut mv = [0u32; 2 * 16];
+        let mut mt = [0u8; 2 * 8 * 3]; // 2 meshlets with up to 8 triangles
+
+        // with regular function, we should get one meshlet (maxt=8) or two (maxt=4)
+        assert_eq!(build_meshlets(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 8, 0.0), 1);
+        assert_eq!(ml[0].triangle_count, 8);
+        assert_eq!(ml[0].vertex_count, 8);
+
+        assert_eq!(build_meshlets(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 0.0), 2);
+        assert_eq!(ml[0].triangle_count, 4);
+        assert_eq!(ml[0].vertex_count, 4);
+        assert_eq!(ml[1].triangle_count, 4);
+        assert_eq!(ml[1].vertex_count, 4);
+
+        // with flex function and mint=4 maxt=8 we should get one meshlet if split_factor is zero, or large enough to accomodate both
+        // however, with a smaller split factor we should get two meshlets
+        // this should hold when using axis-aligned metric as well (negative cone weight)
+        for (cone_weight, split_factor, count) in [
+            (0.0, 0.0, 1),
+            (0.0, 10.0, 1),
+            (0.0, 1.0, 2),
+            (-1.0, 10.0, 1),
+            (-1.0, 1.0, 2),
+        ] {
+            assert_eq!(
+                build_meshlets_flex(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 8, cone_weight, split_factor),
+                count
+            );
+
+            for m in &ml[0..count] {
+                assert_eq!(m.triangle_count as usize, 8 / count);
+                assert_eq!(m.vertex_count as usize, 8 / count);
+            }
+        }
     }
 }

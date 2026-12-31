@@ -1122,19 +1122,21 @@ fn follow(parents: &mut [u32], mut index: u32) -> u32 {
     index
 }
 
-fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
+fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
     // NVidia-recommends 64/126; we round 126 down to a multiple of 4
     // alternatively we also test uniform configuration with 64/64 which is better for AMD
     const MAX_VERTICES: usize = 64;
 
     let max_triangles = if uniform { 64 } else { 124 };
+    let min_triangles = if uniform { 24 } else { 32 }; // only used in flex mode
 
     // note: should be set to 0 unless cone culling is used at runtime!
-    const CONE_WEIGHT: f32 = 0.25;
+    let cone_weight = if flex { -1.0 } else { 0.25 };
+    let split_factor = if flex { 2.0 } else { 0.0 };
 
     // note: input mesh is assumed to be optimized for vertex cache and vertex fetch
     let start = Instant::now();
-    let max_meshlets = build_meshlets_bound(mesh.indices.len(), MAX_VERTICES, max_triangles);
+    let max_meshlets = build_meshlets_bound(mesh.indices.len(), MAX_VERTICES, min_triangles);
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
     let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
     let mut meshlet_triangles = vec![0u8; max_meshlets * max_triangles * 3];
@@ -1149,7 +1151,21 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
             MAX_VERTICES,
             max_triangles,
         )
+    } else if flex {
+        build_meshlets_flex(
+            &mut meshlets,
+            &mut meshlet_vertices,
+            &mut meshlet_triangles,
+            &mesh.indices,
+            &mesh.vertices,
+            MAX_VERTICES,
+            min_triangles,
+            max_triangles,
+            cone_weight,
+            split_factor,
+        )
     } else {
+        // note: equivalent to the call of build_meshlets_flex() with non-negative cone_weight and split_factor = 0
         build_meshlets(
             &mut meshlets,
             &mut meshlet_vertices,
@@ -1158,7 +1174,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
             &mesh.vertices,
             MAX_VERTICES,
             max_triangles,
-            CONE_WEIGHT,
+            cone_weight,
         )
     };
 
@@ -1242,6 +1258,8 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
         "Meshlets{}: {} meshlets (avg vertices {:.1}, avg triangles {:.1}, avg boundary {:.1}, avg connected {:.2}, not full {}) in {:.2} msec",
         if scan {
             'S'
+        } else if flex {
+            'F'
         } else if uniform {
             'U'
         } else {
@@ -1590,11 +1608,15 @@ fn process(mesh: &Mesh) {
     optimize_vertex_fetch(&mut copystrip.vertices, &mut copystrip.indices, &copystrip_vertices);
 
     stripify_mesh(&copy, false, ' ');
-    stripify_mesh(&copy, true, 'R');
-    stripify_mesh(&copystrip, true, 'S');
+    stripify_mesh(&copy, /* use_restart= */ true, 'R');
+    stripify_mesh(&copystrip, /* use_restart= */ true, 'S');
 
-    meshlets(&copy, false, false);
-    meshlets(&copy, true, false);
+    meshlets(&copy, /* scan= */ true, false, false);
+    meshlets(&copy, /* scan= */ false, false, false);
+    meshlets(&copy, /* scan= */ false, /* uniform= */ true, false);
+    meshlets(
+        &copy, /* scan= */ false, /* uniform= */ false, /* flex= */ true,
+    );
 
     shadow(&copy);
     tessellation_adjacency(&copy);
@@ -1632,9 +1654,13 @@ fn process(mesh: &Mesh) {
     spatial_sort_mesh_triangles(mesh);
 }
 
-fn process_dev(#[allow(unused)] mesh: &Mesh) {
-    #[cfg(feature = "experimental")]
-    simplify_mesh_clusters(mesh, 0.2);
+fn process_dev(mesh: &Mesh) {
+    meshlets(
+        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ false,
+    );
+    meshlets(
+        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ true,
+    );
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {
