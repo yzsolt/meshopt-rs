@@ -194,8 +194,8 @@ where
 {
     remap
         .iter()
-        .filter(|dst| **dst != INVALID_INDEX)
         .enumerate()
+        .filter(|(_, dst)| **dst != INVALID_INDEX)
         .for_each(|(src, dst)| destination[*dst as usize] = vertices[src]);
 }
 
@@ -392,7 +392,7 @@ pub fn generate_provoking_index_buffer(
     for index in indices.iter().map(|i| *i as usize) {
         assert!(index < vertex_count);
 
-        valence[index] += 1;
+        valence[index] = valence[index].wrapping_add(1);
     }
 
     let mut reorder_offset: usize = 0;
@@ -460,9 +460,9 @@ pub fn generate_provoking_index_buffer(
         dst[2] = c as u32;
 
         // update vertex valences for corner heuristic
-        valence[a] -= 1;
-        valence[b] -= 1;
-        valence[c] -= 1;
+        valence[a] = valence[a].wrapping_sub(1);
+        valence[b] = valence[b].wrapping_sub(1);
+        valence[c] = valence[c].wrapping_sub(1);
     }
 
     // remap or clone non-provoking vertices (iterating to skip provoking vertices)
@@ -658,5 +658,44 @@ mod test {
         assert_eq!(6, res);
         assert_eq!(expectedib, pib);
         assert_eq!(expectedre, &pre[..expectedre.len()]);
+    }
+
+    #[test]
+    fn test_remap_vertex_buffer_unused() {
+        // vertices 0 and 2 aren't referenced by the index buffer
+        let vb = [10, 11, 12, 13, 14];
+        let ib = [1, 3, 4];
+
+        let mut remap = [0u32; 5];
+        let unique = generate_vertex_remap(&mut remap, Some(&ib), &Stream::from_slice(&vb));
+        assert_eq!(unique, 3);
+        assert_eq!(remap, [INVALID_INDEX, 0, INVALID_INDEX, 1, 2]);
+
+        let mut result = [0; 3];
+        remap_vertex_buffer(&mut result, &vb, &remap);
+        assert_eq!(result, [11, 13, 14]);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_provoking_high_valence() {
+        // triangle fan where the valence of the center vertex doesn't fit into 8 bits
+        let ib: Vec<u32> = (1..=300).flat_map(|i| [0, i, i + 1]).collect();
+
+        let mut pib = vec![0u32; ib.len()];
+        let mut pre = vec![0u32; 302 + 300];
+        let res = generate_provoking_index_buffer(&mut pib, &mut pre, &ib, 302);
+
+        assert!(res <= pre.len());
+
+        for (i, (src, dst)) in ib.chunks_exact(3).zip(pib.chunks_exact(3)).enumerate() {
+            assert_eq!(dst[0] as usize, i);
+
+            let mut src = src.to_vec();
+            let mut dst: Vec<u32> = dst.iter().map(|v| pre[*v as usize]).collect();
+            src.sort();
+            dst.sort();
+            assert_eq!(src, dst);
+        }
     }
 }
