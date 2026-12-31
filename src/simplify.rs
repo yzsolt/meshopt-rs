@@ -7,6 +7,7 @@
 // Matthias Teschner, Bruno Heidelberger, Matthias Mueller, Danat Pomeranets, Markus Gross. Optimized Spatial Hashing for Collision Detection of Deformable Objects. 2003
 // Peter Van Sandt, Yannis Chronis, Jignesh M. Patel. Efficiently Searching In-Memory Sorted Arrays: Revenge of the Interpolation Search? 2019
 // Hugues Hoppe. New Quadric Metric for Simplifying Meshes with Appearance Attributes. 1999
+// Hugues Hoppe, Steve Marschner. Efficient Minimization of New Quadric Metric for Simplifying Meshes with Appearance Attributes. 2000
 
 use bitflags::bitflags;
 
@@ -14,6 +15,8 @@ use crate::INVALID_INDEX;
 use crate::Vector3;
 use crate::hash::BuildNoopHasher;
 use crate::util::zero_inverse;
+#[cfg(feature = "experimental")]
+use crate::vertex::VertexMut;
 use crate::vertex::{Vertex, calc_pos_extents};
 
 use std::collections::{HashMap, hash_map::Entry};
@@ -468,6 +471,7 @@ fn rescale_positions<V, const ATTR_COUNT: usize>(
     result: &mut [Vector3],
     vertices: &[V],
     sparse_remap: Option<&[u32]>,
+    out_offset: Option<&mut [f32; 3]>,
 ) -> f32
 where
     V: Vertex<ATTR_COUNT>,
@@ -506,6 +510,10 @@ where
         pos.z = (pos.z - minv[2]) * scale;
     }
 
+    if let Some(out_offset) = out_offset {
+        *out_offset = minv;
+    }
+
     extent
 }
 
@@ -539,6 +547,56 @@ where
     }
 
     vertex_weighted_attrs
+}
+
+/// Data needed to update the original vertices after simplification
+#[cfg_attr(not(feature = "experimental"), allow(dead_code))]
+#[derive(Default)]
+struct VertexUpdate<const ATTR_COUNT: usize> {
+    vertex_positions: Vec<Vector3>,
+    vertex_attributes: Vec<[f32; ATTR_COUNT]>,
+    sparse_remap: Option<Vec<u32>>,
+    vertex_scale: f32,
+    vertex_offset: [f32; 3],
+    vertex_update: Vec<bool>,
+}
+
+#[cfg(feature = "experimental")]
+fn finalize_vertices<V, const ATTR_COUNT: usize>(
+    vertices: &mut [V],
+    attribute_weights: &[f32; ATTR_COUNT],
+    update: &VertexUpdate<ATTR_COUNT>,
+) where
+    V: VertexMut<ATTR_COUNT>,
+{
+    for (i, p) in update.vertex_positions.iter().enumerate() {
+        if !update.vertex_update[i] {
+            continue;
+        }
+
+        let ri = update.sparse_remap.as_ref().map_or(i, |remap| remap[i] as usize);
+        let v = &mut vertices[ri];
+
+        v.set_pos([
+            p.x * update.vertex_scale + update.vertex_offset[0],
+            p.y * update.vertex_scale + update.vertex_offset[1],
+            p.z * update.vertex_scale + update.vertex_offset[2],
+        ]);
+
+        if ATTR_COUNT > 0 {
+            let sa = &update.vertex_attributes[i];
+            let mut va = v.attrs();
+
+            for k in 0..ATTR_COUNT {
+                // attributes with zero weights are not updated
+                if attribute_weights[k] > 0.0 {
+                    va[k] = sa[k] / attribute_weights[k];
+                }
+            }
+
+            v.set_attrs(va);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -876,7 +934,114 @@ struct Reservoir {
     w: f32,
 }
 
-fn fill_face_quadrics(vertex_quadrics: &mut [Quadric], indices: &[u32], vertex_positions: &[Vector3], remap: &[u32]) {
+fn quadric_volume_gradient(p0: &Vector3, p1: &Vector3, p2: &Vector3) -> QuadricGrad {
+    let p10 = Vector3::new(p1.x - p0.x, p1.y - p0.y, p1.z - p0.z);
+    let p20 = Vector3::new(p2.x - p0.x, p2.y - p0.y, p2.z - p0.z);
+
+    // normal = cross(p1 - p0, p2 - p0)
+    let mut normal = Vector3::new(
+        p10.y * p20.z - p10.z * p20.y,
+        p10.z * p20.x - p10.x * p20.z,
+        p10.x * p20.y - p10.y * p20.x,
+    );
+    let area = normal.normalize() * 0.5;
+
+    QuadricGrad {
+        gx: normal.x * area,
+        gy: normal.y * area,
+        gz: normal.z * area,
+        gw: (-p0.x * normal.x - p0.y * normal.y - p0.z * normal.z) * area,
+    }
+}
+
+fn quadric_solve(q: &Quadric, gv: &QuadricGrad) -> Option<Vector3> {
+    // solve A*p = -b where A is the quadric matrix and b is the linear term
+    let (a00, a11, a22) = (q.a00, q.a11, q.a22);
+    let (a10, a20, a21) = (q.a10, q.a20, q.a21);
+    let (x0, x1, x2) = (-q.b0, -q.b1, -q.b2);
+
+    let eps = 1e-7 * q.w;
+
+    // LDL decomposition: A = LDL^T
+    let d0 = a00;
+    let l10 = a10 / d0;
+    let l20 = a20 / d0;
+
+    let d1 = a11 - a10 * l10;
+    let dl21 = a21 - a20 * l10;
+    let l21 = dl21 / d1;
+
+    let d2 = a22 - a20 * l20 - dl21 * l21;
+
+    // solve L*y = x
+    let y0 = x0;
+    let y1 = x1 - l10 * y0;
+    let y2 = x2 - l20 * y0 - l21 * y1;
+
+    // solve D*z = y
+    let z0 = y0 / d0;
+    let z1 = y1 / d1;
+    let z2 = y2 / d2;
+
+    // augment system with linear constraint GV using Lagrange multiplier
+    let (a30, a31, a32) = (gv.gx, gv.gy, gv.gz);
+    let x3 = -gv.gw;
+
+    let l30 = a30 / d0;
+    let dl31 = a31 - a30 * l10;
+    let l31 = dl31 / d1;
+    let dl32 = a32 - a30 * l20 - dl31 * l21;
+    let l32 = dl32 / d2;
+    let d3 = 0.0 - a30 * l30 - dl31 * l31 - dl32 * l32;
+
+    let y3 = x3 - l30 * y0 - l31 * y1 - l32 * y2;
+    let z3 = if d3.abs() > eps { y3 / d3 } else { 0.0 }; // if d3 is zero, we can ignore the constraint
+
+    // substitute L^T*p = z
+    let lambda = z3;
+    let pz = z2 - l32 * lambda;
+    let py = z1 - l21 * pz - l31 * lambda;
+    let px = z0 - l10 * py - l20 * pz - l30 * lambda;
+
+    (d0.abs() > eps && d1.abs() > eps && d2.abs() > eps).then_some(Vector3::new(px, py, pz))
+}
+
+fn quadric_reduce_attributes<const ATTR_COUNT: usize>(q: &mut Quadric, a: &Quadric, g: &[QuadricGrad; ATTR_COUNT]) {
+    // update vertex quadric with attribute quadric; multiply by vertex weight to minimize normalized error
+    q.a00 += a.a00 * q.w;
+    q.a11 += a.a11 * q.w;
+    q.a22 += a.a22 * q.w;
+    q.a10 += a.a10 * q.w;
+    q.a20 += a.a20 * q.w;
+    q.a21 += a.a21 * q.w;
+    q.b0 += a.b0 * q.w;
+    q.b1 += a.b1 * q.w;
+    q.b2 += a.b2 * q.w;
+
+    let iaw = if a.w == 0.0 { 0.0 } else { q.w / a.w };
+
+    // update linear system based on attribute gradients (BB^T/a)
+    for g in g {
+        q.a00 -= (g.gx * g.gx) * iaw;
+        q.a11 -= (g.gy * g.gy) * iaw;
+        q.a22 -= (g.gz * g.gz) * iaw;
+        q.a10 -= (g.gx * g.gy) * iaw;
+        q.a20 -= (g.gx * g.gz) * iaw;
+        q.a21 -= (g.gy * g.gz) * iaw;
+
+        q.b0 -= (g.gx * g.gw) * iaw;
+        q.b1 -= (g.gy * g.gw) * iaw;
+        q.b2 -= (g.gz * g.gw) * iaw;
+    }
+}
+
+fn fill_face_quadrics(
+    vertex_quadrics: &mut [Quadric],
+    mut volume_gradients: Option<&mut [QuadricGrad]>,
+    indices: &[u32],
+    vertex_positions: &[Vector3],
+    remap: &[u32],
+) {
     for i in indices.chunks_exact(3) {
         let (i0, i1, i2) = (i[0] as usize, i[1] as usize, i[2] as usize);
 
@@ -885,6 +1050,14 @@ fn fill_face_quadrics(vertex_quadrics: &mut [Quadric], indices: &[u32], vertex_p
         vertex_quadrics[remap[i0] as usize] += q;
         vertex_quadrics[remap[i1] as usize] += q;
         vertex_quadrics[remap[i2] as usize] += q;
+
+        if let Some(volume_gradients) = volume_gradients.as_deref_mut() {
+            let gv = quadric_volume_gradient(&vertex_positions[i0], &vertex_positions[i1], &vertex_positions[i2]);
+
+            volume_gradients[remap[i0] as usize] += gv;
+            volume_gradients[remap[i1] as usize] += gv;
+            volume_gradients[remap[i2] as usize] += gv;
+        }
     }
 }
 
@@ -1078,6 +1251,24 @@ fn has_triangle_flips(
 
         // early-out when at least one triangle flips due to a collapse
         if has_triangle_flip(&vertex_positions[a], &vertex_positions[b], &v0, &v1) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn has_triangle_flips_at(adjacency: &EdgeAdjacency, vertex_positions: &[Vector3], i0: usize, v1: &Vector3) -> bool {
+    let v0 = vertex_positions[i0];
+
+    let start = adjacency.offsets[i0] as usize;
+    let end = adjacency.offsets[i0 + 1] as usize;
+    let edges = &adjacency.data[start..end];
+
+    for edge in edges {
+        let (a, b) = (edge.next as usize, edge.prev as usize);
+
+        if has_triangle_flip(&vertex_positions[a], &vertex_positions[b], &v0, v1) {
             return true;
         }
     }
@@ -1474,6 +1665,7 @@ fn update_quadrics<const ATTR_COUNT: usize>(
     collapse_remap: &[u32],
     vertex_count: usize,
     vertex_quadrics: &mut [Quadric],
+    mut volume_gradients: Option<&mut [QuadricGrad]>,
     attribute_quadrics: &mut [Quadric],
     attribute_gradients: &mut [[QuadricGrad; ATTR_COUNT]],
     vertex_positions: &[Vector3],
@@ -1499,6 +1691,10 @@ fn update_quadrics<const ATTR_COUNT: usize>(
         // ensure we only update vertex_quadrics once: primary vertex must be moved if any wedge is moved
         if i0 == r0 {
             vertex_quadrics[r1] += vertex_quadrics[r0];
+
+            if let Some(volume_gradients) = volume_gradients.as_deref_mut() {
+                volume_gradients[r1] += volume_gradients[r0];
+            }
         }
 
         if ATTR_COUNT > 0 {
@@ -1512,6 +1708,123 @@ fn update_quadrics<const ATTR_COUNT: usize>(
                 let derr = vertex_quadrics[r0].error(&vertex_positions[r1]);
                 *vertex_error = vertex_error.max(derr);
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_quadrics<const ATTR_COUNT: usize>(
+    vertex_positions: &mut [Vector3],
+    vertex_attributes: &mut [[f32; ATTR_COUNT]],
+    vertex_quadrics: &[Quadric],
+    volume_gradients: Option<&[QuadricGrad]>,
+    attribute_quadrics: &[Quadric],
+    attribute_gradients: &[[QuadricGrad; ATTR_COUNT]],
+    remap: &[u32],
+    wedge: &[u32],
+    adjacency: &EdgeAdjacency,
+    vertex_kind: &[VertexKind],
+    vertex_update: &[bool],
+) {
+    #[cfg(feature = "trace")]
+    let mut stats = [0usize; 4];
+
+    for i in 0..vertex_positions.len() {
+        if !vertex_update[i] {
+            continue;
+        }
+
+        // moving externally locked vertices is prohibited
+        // moving vertices on an attribute discontinuity may result in extrapolating UV outside of the chart bounds
+        // moving vertices on a border requires a stronger edge quadric to preserve the border geometry
+        if vertex_kind[i] == VertexKind::Locked
+            || vertex_kind[i] == VertexKind::Seam
+            || vertex_kind[i] == VertexKind::Border
+        {
+            continue;
+        }
+
+        if remap[i] as usize != i {
+            vertex_positions[i] = vertex_positions[remap[i] as usize];
+            continue;
+        }
+
+        #[cfg(feature = "trace")]
+        {
+            stats[0] += 1;
+        }
+
+        let mut q = vertex_quadrics[i];
+        let mut gv = QuadricGrad::default();
+
+        if ATTR_COUNT > 0 {
+            // optimal point simultaneously minimizes attribute quadrics for all wedges
+            let mut v = i;
+
+            loop {
+                quadric_reduce_attributes(&mut q, &attribute_quadrics[v], &attribute_gradients[v]);
+                v = wedge[v] as usize;
+
+                if v == i {
+                    break;
+                }
+            }
+
+            // minimizing attribute quadrics results in volume loss so we incorporate volume gradient as a constraint
+            if let Some(volume_gradients) = volume_gradients {
+                gv = volume_gradients[i];
+            }
+        }
+
+        let Some(p) = quadric_solve(&q, &gv) else {
+            #[cfg(feature = "trace")]
+            {
+                stats[1] += 1;
+            }
+            continue;
+        };
+
+        if has_triangle_flips_at(adjacency, vertex_positions, i, &p) {
+            #[cfg(feature = "trace")]
+            {
+                stats[2] += 1;
+            }
+            continue;
+        }
+
+        vertex_positions[i] = p;
+    }
+
+    #[cfg(feature = "trace")]
+    println!(
+        "updated {}/{} positions; failed solve {} flip {}",
+        stats[0] - stats[1] - stats[2],
+        stats[0],
+        stats[1],
+        stats[2]
+    );
+
+    if ATTR_COUNT == 0 {
+        return;
+    }
+
+    for i in 0..vertex_positions.len() {
+        if !vertex_update[i] {
+            continue;
+        }
+
+        // updating externally locked vertices is prohibited
+        if vertex_kind[i] == VertexKind::Locked {
+            continue;
+        }
+
+        let p = &vertex_positions[remap[i] as usize];
+        let a = &attribute_quadrics[i];
+
+        let iw = if a.w == 0.0 { 0.0 } else { 1.0 / a.w };
+
+        for (va, g) in vertex_attributes[i].iter_mut().zip(&attribute_gradients[i]) {
+            *va = (g.gx * p.x + g.gy * p.y + g.gz * p.z + g.gw) * iw;
         }
     }
 }
@@ -2098,6 +2411,7 @@ where
         target_error,
         options,
         result_error,
+        None,
     )
 }
 
@@ -2137,7 +2451,49 @@ where
         target_error,
         options,
         result_error,
+        None,
     )
+}
+
+/// Experimental: Mesh simplifier with position/attribute update
+///
+/// The algorithm enhances [`simplify_with_attributes`] by updating vertex positions and attributes during simplification to minimize the error.
+///
+/// `indices` and `vertices` are updated in-place; the vertex order is preserved, so creating a compact vertex buffer using [optimize_vertex_fetch](crate::vertex::fetch::optimize_vertex_fetch) is recommended.
+#[cfg(feature = "experimental")]
+#[allow(clippy::too_many_arguments)]
+pub fn simplify_with_update<V, const ATTR_COUNT: usize>(
+    indices: &mut [u32],
+    vertices: &mut [V],
+    attribute_weights: &[f32; ATTR_COUNT],
+    vertex_lock: Option<&[bool]>,
+    target_index_count: usize,
+    target_error: f32,
+    options: SimplificationOptions,
+    result_error: Option<&mut f32>,
+) -> usize
+where
+    V: VertexMut<ATTR_COUNT>,
+{
+    let indices_copy = indices.to_vec();
+    let mut update = VertexUpdate::default();
+
+    let result_count = simplify_edge(
+        indices,
+        &indices_copy,
+        vertices,
+        attribute_weights,
+        vertex_lock,
+        target_index_count,
+        target_error,
+        options,
+        result_error,
+        Some(&mut update),
+    );
+
+    finalize_vertices(vertices, attribute_weights, &update);
+
+    result_count
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2151,6 +2507,7 @@ fn simplify_edge<V, const ATTR_COUNT: usize>(
     target_error: f32,
     options: SimplificationOptions,
     result_error: Option<&mut f32>,
+    update: Option<&mut VertexUpdate<ATTR_COUNT>>,
 ) -> usize
 where
     V: Vertex<ATTR_COUNT>,
@@ -2233,9 +2590,10 @@ where
     }
 
     let mut vertex_positions = vec![Vector3::default(); vertex_count]; // TODO: spare init?
-    let vertex_scale = rescale_positions(&mut vertex_positions, vertices, sparse_remap);
+    let mut vertex_offset = [0.0; 3];
+    let vertex_scale = rescale_positions(&mut vertex_positions, vertices, sparse_remap, Some(&mut vertex_offset));
 
-    let vertex_attributes = if ATTR_COUNT > 0 {
+    let mut vertex_attributes = if ATTR_COUNT > 0 {
         rescale_attributes(vertices, vertex_count, attribute_weights, sparse_remap)
     } else {
         Vec::new()
@@ -2252,7 +2610,20 @@ where
         (Vec::new(), Vec::new())
     };
 
-    fill_face_quadrics(&mut vertex_quadrics, result, &vertex_positions, &remap);
+    // attributes with zero weights don't affect the solution, so the volume constraint isn't needed if there are no others
+    let mut volume_gradients = if update.is_some() && attribute_weights.iter().any(|w| *w > 0.0) {
+        Some(vec![QuadricGrad::default(); vertex_count])
+    } else {
+        None
+    };
+
+    fill_face_quadrics(
+        &mut vertex_quadrics,
+        volume_gradients.as_deref_mut(),
+        result,
+        &vertex_positions,
+        &remap,
+    );
     fill_vertex_quadrics(&mut vertex_quadrics, &vertex_positions, &remap, options);
     fill_edge_quadrics(
         &mut vertex_quadrics,
@@ -2389,6 +2760,7 @@ where
             &collapse_remap,
             vertex_count,
             &mut vertex_quadrics,
+            volume_gradients.as_deref_mut(),
             &mut attribute_quadrics,
             &mut attribute_gradients,
             &vertex_positions,
@@ -2463,6 +2835,46 @@ where
         vertex_error = vertex_error.max(component_maxerror);
     }
 
+    // if solve is requested, output the data needed to update the input vertices
+    if let Some(update) = update {
+        let mut vertex_update = collapse_locked; // reuse as scratch space
+        vertex_update.fill(false);
+
+        // limit quadric solve to vertices that are still used in the result
+        for v in &result[0..result_count] {
+            let v = *v as usize;
+
+            // recomputing externally locked vertices may result in floating point drift
+            vertex_update[v] = vertex_kind[v] != VertexKind::Locked;
+        }
+
+        // edge adjacency may be stale as we haven't updated it after last series of edge collapses
+        update_edge_adjacency(&mut adjacency, &result[0..result_count], vertex_count, Some(&remap));
+
+        solve_quadrics(
+            &mut vertex_positions,
+            &mut vertex_attributes,
+            &vertex_quadrics,
+            volume_gradients.as_deref(),
+            &attribute_quadrics,
+            &attribute_gradients,
+            &remap,
+            &wedge,
+            &adjacency,
+            &vertex_kind,
+            &vertex_update,
+        );
+
+        *update = VertexUpdate {
+            vertex_positions,
+            vertex_attributes,
+            sparse_remap: sparse_remap.map(|remap| remap.to_vec()),
+            vertex_scale,
+            vertex_offset,
+            vertex_update,
+        };
+    }
+
     // convert resulting indices back into the dense space of the larger mesh
     if let Some(remap) = sparse_remap {
         for result in result {
@@ -2512,7 +2924,7 @@ where
     let target_cell_count = target_index_count / 6;
 
     let mut vertex_positions = vec![Vector3::default(); vertices.len()];
-    rescale_positions(&mut vertex_positions, vertices, None);
+    rescale_positions(&mut vertex_positions, vertices, None, None);
 
     // find the optimal grid size using guided binary search
     #[cfg(feature = "trace")]
@@ -2684,7 +3096,7 @@ where
     build_position_remap(&mut remap, None, vertices, vertices.len(), None);
 
     let mut vertex_positions = vec![Vector3::default(); vertices.len()];
-    rescale_positions(&mut vertex_positions, vertices, None);
+    rescale_positions(&mut vertex_positions, vertices, None, None);
 
     let mut components = vec![0u32; vertices.len()];
     let component_count = build_components(&mut components, vertices.len(), indices, &remap);
@@ -2731,7 +3143,7 @@ where
     }
 
     let mut vertex_positions = vec![Vector3::default(); vertices.len()];
-    rescale_positions(&mut vertex_positions, vertices, None);
+    rescale_positions(&mut vertex_positions, vertices, None, None);
 
     // find the optimal grid size using guided binary search
     #[cfg(feature = "trace")]

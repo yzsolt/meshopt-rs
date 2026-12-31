@@ -45,6 +45,17 @@ impl Vertex<3> for DemoVertex {
     }
 }
 
+#[cfg(feature = "experimental")]
+impl VertexMut<3> for DemoVertex {
+    fn set_pos(&mut self, pos: [f32; 3]) {
+        self.p = pos;
+    }
+
+    fn set_attrs(&mut self, attrs: [f32; 3]) {
+        self.n = attrs;
+    }
+}
+
 impl Vertex<0> for DemoVertex {
     fn pos(&self) -> [f32; 3] {
         self.p
@@ -513,6 +524,56 @@ fn simplify_attr(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     println!(
         "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec",
         "SimplifyAttr",
+        mesh.indices.len() / 3,
+        lod.indices.len() / 3,
+        result_error * 100.0,
+        duration.as_micros() as f64 / 1000.0
+    );
+}
+
+#[cfg(feature = "experimental")]
+fn simplify_update(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
+    let start = Instant::now();
+
+    let target_index_count = (mesh.indices.len() as f32 * threshold) as usize;
+    let target_error = 1e-2;
+    let mut result_error = 0.0;
+
+    const NRM_WEIGHT: f32 = 0.5;
+    const ATTR_WEIGHTS: [f32; 3] = [NRM_WEIGHT, NRM_WEIGHT, NRM_WEIGHT];
+
+    let mut lod = mesh.clone(); // start from the original mesh
+    let size = simplify_with_update::<DemoVertex, 3>(
+        &mut lod.indices,
+        &mut lod.vertices,
+        &ATTR_WEIGHTS,
+        None,
+        target_index_count,
+        target_error,
+        options,
+        Some(&mut result_error),
+    );
+    lod.indices.truncate(size);
+
+    let size = optimize_vertex_fetch(&mut lod.vertices, &mut lod.indices, &mesh.vertices);
+    lod.vertices.truncate(size);
+
+    for v in &mut lod.vertices {
+        // update normals
+        let nl = (v.n[0] * v.n[0] + v.n[1] * v.n[1] + v.n[2] * v.n[2]).sqrt();
+
+        if nl > 0.0 {
+            v.n[0] /= nl;
+            v.n[1] /= nl;
+            v.n[2] /= nl;
+        }
+    }
+
+    let duration = start.elapsed();
+
+    println!(
+        "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec",
+        "SimplifyUpdt",
         mesh.indices.len() / 3,
         lod.indices.len() / 3,
         result_error * 100.0,
@@ -1609,6 +1670,8 @@ fn process(mesh: &Mesh) {
 
     simplify_attr(mesh, 0.2, SimplificationOptions::empty());
     #[cfg(feature = "experimental")]
+    simplify_update(mesh, 0.2, SimplificationOptions::empty());
+    #[cfg(feature = "experimental")]
     simplify_mesh_sloppy(mesh, 0.2);
     simplify_mesh_complete(mesh);
     simplify_mesh_points(mesh, 0.2);
@@ -1628,8 +1691,9 @@ fn process(mesh: &Mesh) {
     coverage(mesh);
 }
 
-fn process_dev(mesh: &Mesh) {
-    simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
+fn process_dev(#[allow(unused)] mesh: &Mesh) {
+    #[cfg(feature = "experimental")]
+    simplify_update(mesh, 0.1, SimplificationOptions::SimplifyPrune);
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {

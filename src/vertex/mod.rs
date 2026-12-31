@@ -63,6 +63,26 @@ impl Vertex for [f32; 3] {
     }
 }
 
+/// Vertex with positions and attributes that can be updated.
+#[cfg(feature = "experimental")]
+pub trait VertexMut<const ATTR_COUNT: usize = 0>: Vertex<ATTR_COUNT> {
+    fn set_pos(&mut self, pos: [f32; 3]);
+
+    /// Must be implemented if `ATTR_COUNT` isn't 0.
+    fn set_attrs(&mut self, attrs: [f32; ATTR_COUNT]) {
+        let _ = attrs;
+        assert!(ATTR_COUNT == 0, "vertices with attributes must implement set_attrs");
+    }
+}
+
+#[cfg(feature = "experimental")]
+impl VertexMut for [f32; 3] {
+    #[inline]
+    fn set_pos(&mut self, pos: [f32; 3]) {
+        *self = pos;
+    }
+}
+
 pub(crate) fn calc_pos_extents(vertices: impl Iterator<Item = [f32; 3]>) -> ([f32; 3], f32) {
     let mut minv = [f32::MAX; 3];
     let mut maxv = [-f32::MAX; 3];
