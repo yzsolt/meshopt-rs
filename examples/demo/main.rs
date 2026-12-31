@@ -1658,6 +1658,7 @@ fn process(mesh: &Mesh) {
     simplify_attr(mesh, 0.2, SimplificationOptions::empty());
     simplify_attr(mesh, 0.1, SimplificationOptions::SimplifyPermissive);
     simplify_update(mesh, 0.2, SimplificationOptions::empty());
+    simplify_update(mesh, 0.1, SimplificationOptions::SimplifyPermissive);
     simplify_mesh_sloppy(mesh, 0.2);
     simplify_mesh_complete(mesh);
     simplify_mesh_points(mesh, 0.2);
