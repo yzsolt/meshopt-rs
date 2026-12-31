@@ -149,31 +149,53 @@ fn build_triangle_adjacency_sparse(adjacency: &mut TriangleAdjacency, indices: &
     }
 }
 
-fn compute_bounding_sphere<Point>(points: &[Point], radii: Option<&[f32]>) -> [f32; 4]
+fn compute_bounding_sphere<Point>(points: &[Point], radii: Option<&[f32]>, axis_count: usize) -> [f32; 4]
 where
     Point: Vertex,
 {
+    #[rustfmt::skip]
+    const AXES: [[f32; 3]; 7] = [
+        // X, Y, Z
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+
+        // XYZ, -XYZ, X-YZ, XY-Z; normalized to unit length
+        [0.57735026, 0.57735026, 0.57735026],
+        [-0.57735026, 0.57735026, 0.57735026],
+        [0.57735026, -0.57735026, 0.57735026],
+        [0.57735026, 0.57735026, -0.57735026],
+    ];
+
     assert!(!points.is_empty());
+    assert!(axis_count <= AXES.len());
 
     let radius_at = |i: usize| radii.map_or(0.0, |radii| radii[i]);
 
-    // find extremum points along all 3 axes; for each axis we get a pair of points with min/max coordinates
-    let mut pmin = [0usize; 3];
-    let mut pmax = [0usize; 3];
+    // find extremum points along all axes; for each axis we get a pair of points with min/max coordinates
+    let mut pmin = [0usize; 7];
+    let mut pmax = [0usize; 7];
+    let mut tmin = [f32::MAX; 7];
+    let mut tmax = [-f32::MAX; 7];
 
     for (i, p) in points.iter().enumerate() {
         let p = p.pos();
         let r = radius_at(i);
 
-        for axis in 0..3 {
-            let bmin = points[pmin[axis]].pos()[axis] - radius_at(pmin[axis]);
-            let bmax = points[pmax[axis]].pos()[axis] + radius_at(pmax[axis]);
+        for axis in 0..axis_count {
+            let ax = &AXES[axis];
 
-            if p[axis] - r < bmin {
+            let tp = ax[0] * p[0] + ax[1] * p[1] + ax[2] * p[2];
+            let tpmin = tp - r;
+            let tpmax = tp + r;
+
+            if tpmin < tmin[axis] {
                 pmin[axis] = i;
+                tmin[axis] = tpmin;
             }
-            if p[axis] + r > bmax {
+            if tpmax > tmax[axis] {
                 pmax[axis] = i;
+                tmax[axis] = tpmax;
             }
         }
     }
@@ -182,7 +204,7 @@ where
     let mut paxis = 0;
     let mut paxisdr = 0.0;
 
-    for axis in 0..3 {
+    for axis in 0..axis_count {
         let p1 = points[pmin[axis]].pos();
         let p2 = points[pmax[axis]].pos();
         let r1 = radius_at(pmin[axis]);
@@ -1907,12 +1929,12 @@ where
     }
 
     // compute cluster bounding sphere; we'll use the center to determine normal cone apex as well
-    let psphere = compute_bounding_sphere(corners[0..triangles].as_flattened(), None);
+    let psphere = compute_bounding_sphere(corners[0..triangles].as_flattened(), None, 7);
 
     let center = [psphere[0], psphere[1], psphere[2]];
 
     // treating triangle normals as points, find the bounding sphere - the sphere center determines the optimal cone axis
-    let nsphere = compute_bounding_sphere(&normals[0..triangles], None);
+    let nsphere = compute_bounding_sphere(&normals[0..triangles], None, 3);
 
     let mut axis = [nsphere[0], nsphere[1], nsphere[2]];
     let axislength = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
@@ -2046,7 +2068,7 @@ where
         return bounds;
     }
 
-    let psphere = compute_bounding_sphere(positions, radii);
+    let psphere = compute_bounding_sphere(positions, radii, 7);
 
     bounds.center = [psphere[0], psphere[1], psphere[2]];
     bounds.radius = psphere[3];
@@ -2218,14 +2240,8 @@ mod test {
         ];
         let vbr = [0.0, 1.0, 2.0, 3.0];
 
-        // without the radius, the center is somewhere inside the tetrahedron
-        // note that we currently compute a somewhat suboptimal sphere here due to the tetrahedron being perfecly axis aligned
+        // without the radius, the center is inside the tetrahedron
         let bounds = compute_sphere_bounds(&vb, None);
-        assert!(bounds.radius < 0.97);
-
-        // forcing a better initial guess for the center by using different radii produces a close to optimal sphere
-        let eps = [1e-3, 2e-3, 3e-3, 4e-3];
-        let bounds = compute_sphere_bounds(&vb, Some(&eps));
         assert!((bounds.center[0] - 0.5).abs() < 1e-2);
         assert!((bounds.center[1] - 0.5).abs() < 1e-2);
         assert!((bounds.center[2] - 0.5).abs() < 1e-2);
