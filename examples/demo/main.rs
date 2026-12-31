@@ -1,8 +1,6 @@
 #![allow(clippy::identity_op)]
 
-#[cfg(feature = "experimental")]
 mod clusterlod;
-#[cfg(feature = "experimental")]
 mod nanite;
 
 use meshopt_rs::cluster::*;
@@ -11,7 +9,6 @@ use meshopt_rs::index::generator::*;
 use meshopt_rs::index::sequence::*;
 use meshopt_rs::index::*;
 use meshopt_rs::overdraw::*;
-#[cfg(feature = "experimental")]
 use meshopt_rs::partition::*;
 use meshopt_rs::quantize::*;
 use meshopt_rs::simplify::*;
@@ -804,7 +801,6 @@ fn simplify_mesh_complete(mesh: &Mesh) {
     }
 }
 
-#[cfg(feature = "experimental")]
 fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
     const MAX_VERTICES: usize = 64;
     const MAX_TRIANGLES: usize = 64;
@@ -1667,7 +1663,6 @@ fn process(mesh: &Mesh) {
     simplify_mesh_sloppy(mesh, 0.2);
     simplify_mesh_complete(mesh);
     simplify_mesh_points(mesh, 0.2);
-    #[cfg(feature = "experimental")]
     simplify_mesh_clusters(mesh, 0.2);
 
     spatial_sort_mesh(mesh);
@@ -1689,8 +1684,7 @@ fn process_dev(#[allow(unused)] mesh: &Mesh) {
     );
 }
 
-fn process_nanite(#[allow(unused)] mesh: &Mesh) {
-    #[cfg(feature = "experimental")]
+fn process_nanite(mesh: &Mesh) {
     nanite::nanite(&mesh.vertices, &mesh.indices);
 }
 
