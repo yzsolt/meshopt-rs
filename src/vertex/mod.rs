@@ -13,7 +13,7 @@ pub enum DecodeError {
     InvalidChannelType,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VertexEncodingVersion {
     /// Decodable by all versions
     #[default]

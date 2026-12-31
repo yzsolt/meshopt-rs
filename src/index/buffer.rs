@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 
 use super::{DecodeError, IndexEncodingVersion, decode_v_byte, encode_v_byte, read_byte, write_byte};
 
-const INDEX_HEADER: u8 = 0xe0;
+pub(super) const INDEX_HEADER: u8 = 0xe0;
 
 type VertexFifo = [u32; 16];
 
@@ -375,10 +375,7 @@ where
         return Err(DecodeError::InvalidHeader);
     }
 
-    let version = buffer[0] & 0x0f;
-    if version > 1 {
-        return Err(DecodeError::UnsupportedVersion);
-    }
+    let version: u8 = IndexEncodingVersion::try_from(buffer[0] & 0x0f)?.into();
 
     let mut edgefifo = DEFAULT_EDGE_FIFO;
     let mut vertexfifo = DEFAULT_VERTEX_FIFO;

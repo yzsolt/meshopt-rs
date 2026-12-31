@@ -4,6 +4,9 @@ pub mod sequence;
 
 use crate::util::{read_byte, write_byte};
 
+use buffer::INDEX_HEADER;
+use sequence::SEQUENCE_HEADER;
+
 use std::io::{Read, Write};
 
 #[derive(Debug)]
@@ -14,7 +17,7 @@ pub enum DecodeError {
     UnexpectedEof,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IndexEncodingVersion {
     /// Decodable by all versions
     V0,
@@ -30,6 +33,35 @@ impl From<IndexEncodingVersion> for u8 {
             IndexEncodingVersion::V1 => 1,
         }
     }
+}
+
+impl TryFrom<u8> for IndexEncodingVersion {
+    type Error = DecodeError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::V0),
+            1 => Ok(Self::V1),
+            _ => Err(DecodeError::UnsupportedVersion),
+        }
+    }
+}
+
+/// Returns format version of the encoded index buffer/sequence, or an error if the buffer header is invalid.
+///
+/// Note that a successful result doesn't guarantee that the buffer will be decoded correctly if the input is malformed.
+pub fn decode_index_version(buffer: &[u8]) -> Result<IndexEncodingVersion, DecodeError> {
+    if buffer.is_empty() {
+        return Err(DecodeError::UnexpectedEof);
+    }
+
+    let header = buffer[0];
+
+    if (header & 0xf0) != INDEX_HEADER && (header & 0xf0) != SEQUENCE_HEADER {
+        return Err(DecodeError::InvalidHeader);
+    }
+
+    IndexEncodingVersion::try_from(header & 0x0f)
 }
 
 fn encode_v_byte<W: Write>(data: &mut W, mut v: u32) {
@@ -68,4 +100,24 @@ fn decode_v_byte<R: Read>(data: &mut R) -> u32 {
     }
 
     result
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_decode_index_version() {
+        assert_eq!(decode_index_version(b"\xe0").unwrap(), IndexEncodingVersion::V0);
+        assert_eq!(decode_index_version(b"\xd1").unwrap(), IndexEncodingVersion::V1);
+        assert_eq!(decode_index_version(b"\xe1hello").unwrap(), IndexEncodingVersion::V1);
+
+        assert!(matches!(decode_index_version(b""), Err(DecodeError::UnexpectedEof)));
+        assert!(matches!(decode_index_version(b"\xa7"), Err(DecodeError::InvalidHeader)));
+        assert!(matches!(decode_index_version(b"\xa1"), Err(DecodeError::InvalidHeader)));
+        assert!(matches!(
+            decode_index_version(b"\xe7"),
+            Err(DecodeError::UnsupportedVersion)
+        ));
+    }
 }
