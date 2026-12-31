@@ -12,7 +12,8 @@ const VERTEX_BLOCK_SIZE_BYTES: usize = 8192;
 const VERTEX_BLOCK_MAX_SIZE: usize = 256;
 const BYTE_GROUP_SIZE: usize = 16;
 const BYTE_GROUP_DECODE_LIMIT: usize = 24;
-const TAIL_MIN_SIZE: usize = 32; // must be >= BYTE_GROUP_DECODE_LIMIT
+const TAIL_MIN_SIZE_V0: usize = 32;
+const TAIL_MIN_SIZE_V1: usize = 24;
 
 const BITS_V0: [u32; 4] = [0, 2, 4, 8];
 const BITS_V1: [u32; 5] = [0, 1, 2, 4, 8];
@@ -285,11 +286,6 @@ fn estimate_rotate(vertex_data: &[u8], vertex_count: usize, vertex_size: usize, 
 
             bitg |= d;
             last = v;
-        }
-
-        // ignore trivial groups for performance
-        if bitg == 0 || bitg == !0 {
-            continue;
         }
 
         for (j, size) in sizes.iter_mut().enumerate() {
@@ -881,7 +877,12 @@ pub fn encode_vertex_buffer_level<Vertex>(
     }
 
     let tail_size = vertex_size + if version == 0 { 0 } else { vertex_size / 4 };
-    let tail_size_pad = tail_size.max(TAIL_MIN_SIZE);
+    let tail_size_min = if version == 0 {
+        TAIL_MIN_SIZE_V0
+    } else {
+        TAIL_MIN_SIZE_V1
+    };
+    let tail_size_pad = tail_size.max(tail_size_min);
 
     if data.len() < tail_size_pad {
         return None;
@@ -920,7 +921,9 @@ pub fn encode_vertex_buffer_bound(vertex_count: usize, vertex_size: usize) -> us
     let vertex_block_data_size = vertex_block_size;
 
     let tail_size = vertex_size + (vertex_size / 4);
-    let tail_size_pad = tail_size.max(TAIL_MIN_SIZE);
+    let tail_size_min = TAIL_MIN_SIZE_V0.max(TAIL_MIN_SIZE_V1);
+    let tail_size_pad = tail_size.max(tail_size_min);
+    assert!(tail_size_pad >= BYTE_GROUP_DECODE_LIMIT);
 
     1 + vertex_block_count
         * vertex_size
@@ -961,7 +964,12 @@ pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], mut buffer: &[u8
     let version: u8 = VertexEncodingVersion::try_from(data_header & 0x0f)?.into();
 
     let tail_size = vertex_size + if version == 0 { 0 } else { vertex_size / 4 };
-    let tail_size_pad = tail_size.max(TAIL_MIN_SIZE);
+    let tail_size_min = if version == 0 {
+        TAIL_MIN_SIZE_V0
+    } else {
+        TAIL_MIN_SIZE_V1
+    };
+    let tail_size_pad = tail_size.max(tail_size_min);
 
     if data.len() < tail_size_pad {
         return Err(DecodeError::UnexpectedEof);
@@ -1050,11 +1058,49 @@ mod test {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
 
+    #[cfg(feature = "experimental")]
+    const VERTEX_DATA_V1: [u8; 44] = [
+        0xae, 0xee, 0xaa, 0xee, 0x00, 0x4b, 0x4b, 0x4b, 0x00, 0x00, 0x4b, 0x00, 0x00, 0x7d, 0x7d, 0x7d, 0x00, 0x00,
+        0x7d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x62, 0x00, 0x62,
+    ];
+
+    // This binary blob is a valid v1 encoding of vertex buffer but it used a custom version of
+    // the encoder that exercised all features of the format; because of this it is much larger
+    // and will never be produced by the encoder itself.
+    #[cfg(feature = "experimental")]
+    const VERTEX_DATA_V1_CUSTOM: [u8; 103] = [
+        0xae, 0xd4, 0x94, 0xd4, 0x01, 0x0e, 0x00, 0x58, 0x57, 0x58, 0x02, 0x02, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x03, 0x00, 0x00, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x7d, 0x7d, 0x7d, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x7d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x62,
+    ];
+
     #[test]
     fn test_decode_vertex_v0() {
         let mut decoded = [PackedVertexOct::default(); VERTEX_BUFFER.len()];
 
         assert!(decode_vertex_buffer(&mut decoded, &VERTEX_DATA_V0).is_ok());
+        assert_eq!(decoded, VERTEX_BUFFER);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_decode_vertex_v1() {
+        let mut decoded = [PackedVertexOct::default(); VERTEX_BUFFER.len()];
+
+        assert!(decode_vertex_buffer(&mut decoded, &VERTEX_DATA_V1).is_ok());
+        assert_eq!(decoded, VERTEX_BUFFER);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_decode_vertex_v1_custom() {
+        let mut decoded = [PackedVertexOct::default(); VERTEX_BUFFER.len()];
+
+        assert!(decode_vertex_buffer(&mut decoded, &VERTEX_DATA_V1_CUSTOM).is_ok());
         assert_eq!(decoded, VERTEX_BUFFER);
     }
 
