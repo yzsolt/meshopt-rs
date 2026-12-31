@@ -940,16 +940,11 @@ fn fill_edge_quadrics(
                 continue;
             }
 
-            // seam edges should occur twice (i0->i1 and i1->i0) - skip redundant edges
-            if HAS_OPPOSITE[k0.index()][k1.index()] && remap[i1] > remap[i0] {
-                continue;
-            }
-
             let i2 = i[NEXT[e + 1]] as usize;
 
             // we try hard to maintain border edge geometry; seam edges can move more freely
             // due to topological restrictions on collapses, seam quadrics slightly improves collapse structure but aren't critical
-            const EDGE_WEIGHT_SEAM: f32 = 1.0;
+            const EDGE_WEIGHT_SEAM: f32 = 0.5; // applied twice due to opposite edges
             const EDGE_WEIGHT_BORDER: f32 = 10.0;
 
             let edge_weight = if k0 == VertexKind::Border || k1 == VertexKind::Border {
@@ -958,12 +953,23 @@ fn fill_edge_quadrics(
                 EDGE_WEIGHT_SEAM
             };
 
-            let q = Quadric::from_triangle_edge(
+            let mut q = Quadric::from_triangle_edge(
                 &vertex_positions[i0],
                 &vertex_positions[i1],
                 &vertex_positions[i2],
                 edge_weight,
             );
+
+            let mut qt = Quadric::from_triangle(
+                &vertex_positions[i0],
+                &vertex_positions[i1],
+                &vertex_positions[i2],
+                edge_weight,
+            );
+
+            // mix edge quadric with triangle quadric to stabilize collapses in both directions; both quadrics inherit edge weight so that their error is added
+            qt.w = 0.0;
+            q += qt;
 
             vertex_quadrics[remap[i0] as usize] += q;
             vertex_quadrics[remap[i1] as usize] += q;
@@ -3758,7 +3764,7 @@ mod test {
             12
         );
         assert_eq!(&actual[0..expected.len()], expected);
-        assert!((error - 0.09).abs() < 0.01); // note: the error is not zero because there is a difference in height between the seam vertices
+        assert!((error - 0.1).abs() < 0.01); // note: the error is not zero because there is a difference in height between the seam vertices
 
         let aw = [1.0];
         assert_eq!(
@@ -3776,7 +3782,7 @@ mod test {
             12
         );
         assert_eq!(&actual[0..expected.len()], expected);
-        assert!((error - 0.09).abs() < 0.01); // note: this is the same error as above because the attribute is constant on either side of the seam
+        assert!((error - 0.1).abs() < 0.01); // note: this is the same error as above because the attribute is constant on either side of the seam
     }
 
     #[test]
