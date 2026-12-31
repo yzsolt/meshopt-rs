@@ -86,7 +86,7 @@ where
         Some(buffer) => buffer.len(),
         None => vertex_count,
     };
-    assert!(index_count.is_multiple_of(3));
+    assert!(indices.is_none() || index_count.is_multiple_of(3));
 
     destination.fill(INVALID_INDEX);
 
