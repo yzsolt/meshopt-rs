@@ -16,7 +16,7 @@ use meshopt_rs::{
     },
     index::generator::generate_vertex_remap_multi,
     partition::partition_clusters,
-    simplify::{SimplificationOptions, simplify, simplify_with_attributes},
+    simplify::{SimplificationOptions, simplify, simplify_sloppy, simplify_with_attributes},
     vertex::Vertex,
 };
 
@@ -41,6 +41,7 @@ const USE_LOCKS: bool = true;
 const USE_NORMALS: bool = true;
 const USE_RETRY: bool = true;
 const USE_SPATIAL: bool = false;
+const USE_SLOPPY_FALLBACK: bool = false;
 const SIMPLIFY_THRESHOLD: f32 = 0.85;
 
 fn bounds(vertices: &[impl Vertex], indices: &[u32], error: f32) -> LodBounds {
@@ -231,7 +232,7 @@ fn simplify2<V>(
     indices: &[u32],
     locks: Option<&[bool]>,
     target_count: usize,
-    error: Option<&mut f32>,
+    mut error: Option<&mut f32>,
 ) -> Vec<u32>
 where
     V: Vertex<0> + Vertex<3>,
@@ -253,7 +254,7 @@ where
             target_count,
             f32::MAX,
             options,
-            error,
+            error.as_deref_mut(),
         )
     } else if let Some(locks) = locks {
         simplify_with_attributes(
@@ -265,7 +266,7 @@ where
             target_count,
             f32::MAX,
             options,
-            error,
+            error.as_deref_mut(),
         )
     } else {
         simplify(
@@ -275,10 +276,16 @@ where
             target_count,
             f32::MAX,
             options | SimplificationOptions::SimplifyLockBorder,
-            error,
+            error.as_deref_mut(),
         )
     };
     lod.truncate(size);
+
+    if lod.len() > target_count && USE_SLOPPY_FALLBACK {
+        lod.resize(indices.len(), 0);
+        let size = simplify_sloppy(&mut lod, indices, vertices, locks, target_count, f32::MAX, error);
+        lod.truncate(size);
+    }
 
     lod
 }

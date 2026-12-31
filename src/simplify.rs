@@ -1728,16 +1728,25 @@ impl std::hash::Hash for VertexId {
     }
 }
 
-fn compute_vertex_ids(vertex_ids: &mut [VertexId], vertex_positions: &[Vector3], grid_size: i32) {
+fn compute_vertex_ids(
+    vertex_ids: &mut [VertexId],
+    vertex_positions: &[Vector3],
+    vertex_lock: Option<&[bool]>,
+    grid_size: i32,
+) {
     assert!((1..=1024).contains(&grid_size));
     let cell_scale = (grid_size - 1) as f32;
 
-    for (pos, id) in vertex_positions.iter().zip(vertex_ids.iter_mut()) {
+    for (i, (pos, id)) in vertex_positions.iter().zip(vertex_ids.iter_mut()).enumerate() {
         let xi = (pos.x * cell_scale + 0.5) as i32;
         let yi = (pos.y * cell_scale + 0.5) as i32;
         let zi = (pos.z * cell_scale + 0.5) as i32;
 
-        *id = VertexId(((xi << 20) | (yi << 10) | zi) as u32);
+        *id = VertexId(if vertex_lock.is_some_and(|lock| lock[i]) {
+            (1 << 30) | i as u32
+        } else {
+            ((xi << 20) | (yi << 10) | zi) as u32
+        });
     }
 }
 
@@ -2419,6 +2428,7 @@ where
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements (**not** `target_index_count`)!
+/// * `vertex_lock`: when `Some`, it should have a value for each vertex; vertices that can't be moved should set `true` consistently for all indices with the same position
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
 /// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
 #[cfg(feature = "experimental")]
@@ -2426,6 +2436,7 @@ pub fn simplify_sloppy<V>(
     destination: &mut [u32],
     indices: &[u32],
     vertices: &[V],
+    vertex_lock: Option<&[bool]>,
     target_index_count: usize,
     target_error: f32,
     result_error: Option<&mut f32>,
@@ -2463,8 +2474,8 @@ where
     let mut max_triangles = indices.len() / 3;
 
     // when we're error-limited, we compute the triangle count for the min. size; this accelerates convergence and provides the correct answer when we can't use a larger grid
-    if min_grid > 1 {
-        compute_vertex_ids(&mut vertex_ids, &vertex_positions, min_grid);
+    if min_grid > 1 || vertex_lock.is_some() {
+        compute_vertex_ids(&mut vertex_ids, &vertex_positions, vertex_lock, min_grid);
         min_triangles = count_triangles(&vertex_ids, indices);
     }
 
@@ -2486,7 +2497,7 @@ where
             grid_size
         };
 
-        compute_vertex_ids(&mut vertex_ids, &vertex_positions, grid_size);
+        compute_vertex_ids(&mut vertex_ids, &vertex_positions, vertex_lock, grid_size);
         let triangles = count_triangles(&vertex_ids, indices);
 
         #[cfg(feature = "trace")]
@@ -2544,7 +2555,7 @@ where
 
     let mut vertex_cells = vec![0; vertices.len()];
 
-    compute_vertex_ids(&mut vertex_ids, &vertex_positions, min_grid);
+    compute_vertex_ids(&mut vertex_ids, &vertex_positions, vertex_lock, min_grid);
     let cell_count = fill_vertex_cells(&mut table, &mut vertex_cells, &vertex_ids);
 
     // build a quadric for each target cell
@@ -2564,20 +2575,23 @@ where
         &vertex_positions,
     );
 
-    // collapse triangles!
-    // note that we need to filter out triangles that we've already output because we very frequently generate redundant triangles between cells :(
+    // compute error
+    let result_error_max = cell_errors.iter().copied().fold(0.0, f32::max);
+
+    // vertex collapses often result in duplicate triangles; we need a table to filter them out
     let mut tritable = HashMap::with_capacity_and_hasher(min_triangles, BuildNoopHasher::default());
 
     let write = filter_triangles(destination, &mut tritable, indices, &vertex_cells, &cell_remap);
 
     #[cfg(feature = "trace")]
     println!(
-        "result: {cell_count} cells, {} triangles ({min_triangles} unfiltered)",
-        write / 3
+        "result: grid size {min_grid}, {cell_count} cells, {} triangles ({min_triangles} unfiltered), error {:e}",
+        write / 3,
+        result_error_max.sqrt()
     );
 
     if let Some(result_error) = result_error {
-        *result_error = cell_errors.into_iter().reduce(f32::max).unwrap().sqrt();
+        *result_error = result_error_max.sqrt();
     }
 
     write
@@ -2694,7 +2708,7 @@ where
             grid_size
         };
 
-        compute_vertex_ids(&mut vertex_ids, &vertex_positions, grid_size);
+        compute_vertex_ids(&mut vertex_ids, &vertex_positions, None, grid_size);
         let vertices = count_vertex_cells(&mut table, &vertex_ids);
 
         #[cfg(feature = "trace")]
@@ -2750,7 +2764,7 @@ where
     // build vertex->cell association by mapping all vertices with the same quantized position to the same cell
     let mut vertex_cells = vec![0; vertices.len()];
 
-    compute_vertex_ids(&mut vertex_ids, &vertex_positions, min_grid);
+    compute_vertex_ids(&mut vertex_ids, &vertex_positions, None, min_grid);
     table.clear();
     let cell_count = fill_vertex_cells(&mut table, &mut vertex_cells, &vertex_ids);
 
@@ -2977,10 +2991,54 @@ mod test {
         let ib = [0, 1, 2, 0, 1, 2];
 
         // simplifying down to 0 triangles results in 0 immediately
-        assert_eq!(simplify_sloppy(&mut dst, &ib[0..3], &vb, 0, 0.0, None), 0);
+        assert_eq!(simplify_sloppy(&mut dst, &ib[0..3], &vb, None, 0, 0.0, None), 0);
 
         // simplifying down to 2 triangles given that all triangles are degenerate results in 0 as well
-        assert_eq!(simplify_sloppy(&mut dst, &ib, &vb, 6, 0.0, None), 0);
+        assert_eq!(simplify_sloppy(&mut dst, &ib, &vb, None, 6, 0.0, None), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_simplify_sloppy_locks() {
+        // 0
+        // 1 2
+        // 3 4 5
+        #[rustfmt::skip]
+        let ib = [
+            0, 2, 1,
+            1, 2, 3,
+            3, 2, 4,
+            2, 5, 4,
+        ];
+
+        #[rustfmt::skip]
+        let vb = vb_from_slice(&[
+            0.0, 4.0, 0.0,
+            0.0, 1.0, 0.0,
+            2.0, 2.0, 0.0,
+            0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            4.0, 0.0, 0.0,
+        ]);
+
+        // lock spine
+        let locks = [true, false, true, false, false, true];
+
+        #[rustfmt::skip]
+        let expected = [
+            0, 2, 1,
+            1, 2, 5,
+        ];
+
+        let mut dst = vec![0; ib.len()];
+
+        let mut error = f32::MAX;
+        assert_eq!(
+            simplify_sloppy(&mut dst, &ib, &vb, Some(&locks), 3, 1.0, Some(&mut error)),
+            6
+        );
+        assert_eq!(error, 0.0);
+        assert_eq!(&dst[0..expected.len()], expected);
     }
 
     #[test]

@@ -535,6 +535,7 @@ fn simplify_mesh_sloppy(mesh: &Mesh, threshold: f32) {
         &mut lod.indices,
         &mesh.indices,
         &mesh.vertices,
+        None,
         target_index_count,
         target_error,
         Some(&mut result_error),
