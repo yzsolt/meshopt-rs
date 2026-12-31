@@ -763,6 +763,10 @@ where
 
     assert!((0.0..=1.0).contains(&cone_weight));
 
+    if indices.is_empty() {
+        return 0;
+    }
+
     let mut adjacency = TriangleAdjacency::default();
     if vertices.len() > indices.len() && indices.len() < (1 << 31) {
         build_triangle_adjacency_sparse(&mut adjacency, indices, vertices.len());
@@ -1282,6 +1286,17 @@ mod test {
         assert!(bounds2.center[0] - bounds2.radius <= 0.0 && bounds2.center[0] + bounds2.radius >= 1.0);
         assert!(bounds2.center[1] - bounds2.radius <= 0.0 && bounds2.center[1] + bounds2.radius >= 1.0);
         assert!(bounds2.center[2] - bounds2.radius <= 0.0 && bounds2.center[2] + bounds2.radius >= 1.0);
+    }
+
+    #[test]
+    fn test_meshlets_empty() {
+        let vbd = vb_from_slice(&[0.0; 4 * 3]);
+
+        let mut ml = [Meshlet::default()];
+        let mut mv = [0u32; 4];
+        let mut mt = [0u8; 8];
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &[], &vbd, 64, 64, 0.0);
+        assert_eq!(mc, 0);
     }
 
     #[test]
