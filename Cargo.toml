@@ -15,6 +15,9 @@ categories = [
 ]
 keywords = ["gamedev", "graphics", "meshing", "meshopt"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 # Experimental APIs have unstable interface and might have implementation that's not fully tested or optimized
 experimental = []
