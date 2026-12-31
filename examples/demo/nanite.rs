@@ -770,7 +770,6 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
     const MAX_VERTICES: usize = 64;
     const MIN_TRIANGLES: usize = 16;
     const MAX_TRIANGLES: usize = 64;
-    const CONE_WEIGHT: f32 = -0.25;
     const SPLIT_FACTOR: f32 = 2.0;
     const FILL_WEIGHT: f32 = 0.5;
 
@@ -802,7 +801,7 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
             MAX_VERTICES,
             MIN_TRIANGLES,
             MAX_TRIANGLES,
-            CONE_WEIGHT,
+            0.0,
             SPLIT_FACTOR,
         )
     };

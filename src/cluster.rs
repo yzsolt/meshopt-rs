@@ -288,23 +288,7 @@ impl Vertex for Cone {
     }
 }
 
-fn get_distance(dx: f32, dy: f32, dz: f32, aa: bool) -> f32 {
-    if !aa {
-        return (dx * dx + dy * dy + dz * dz).sqrt();
-    }
-
-    let rx = dx.abs();
-    let ry = dy.abs();
-    let rz = dz.abs();
-    let rxy = if rx > ry { rx } else { ry };
-    if rxy > rz { rxy } else { rz }
-}
-
 fn get_meshlet_score(distance: f32, spread: f32, cone_weight: f32, expected_radius: f32) -> f32 {
-    if cone_weight < 0.0 {
-        return 1.0 + distance / expected_radius;
-    }
-
     let cone = 1.0 - spread * cone_weight;
     let cone_clamped = cone.max(1e-3);
 
@@ -596,7 +580,6 @@ fn kd_tree_nearest<Point>(
     points: &[Point],
     emitted_flags: &[bool],
     position: &[f32; 3],
-    aa: bool,
     result: &mut u32,
     limit: &mut f32,
 ) where
@@ -618,7 +601,7 @@ fn kd_tree_nearest<Point>(
                         let dx = point[0] - position[0];
                         let dy = point[1] - position[1];
                         let dz = point[2] - position[2];
-                        let distance = get_distance(dx, dy, dz, aa);
+                        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
 
                         if distance < *limit {
                             *result = index;
@@ -635,29 +618,11 @@ fn kd_tree_nearest<Point>(
             let first = if delta <= 0.0 { 0 } else { node.children };
             let second = first ^ node.children;
 
-            kd_tree_nearest(
-                nodes,
-                root + 1 + first,
-                points,
-                emitted_flags,
-                position,
-                aa,
-                result,
-                limit,
-            );
+            kd_tree_nearest(nodes, root + 1 + first, points, emitted_flags, position, result, limit);
 
             // only process the other node if it can have a match based on closest distance so far
             if delta.abs() <= *limit {
-                kd_tree_nearest(
-                    nodes,
-                    root + 1 + second,
-                    points,
-                    emitted_flags,
-                    position,
-                    aa,
-                    result,
-                    limit,
-                );
+                kd_tree_nearest(nodes, root + 1 + second, points, emitted_flags, position, result, limit);
             }
         }
     }
@@ -1236,7 +1201,7 @@ fn get_neighbor_triangle(
             let dx = tri_cone.px - meshlet_cone.px;
             let dy = tri_cone.py - meshlet_cone.py;
             let dz = tri_cone.pz - meshlet_cone.pz;
-            let distance = get_distance(dx, dy, dz, cone_weight < 0.0);
+            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
             let spread = tri_cone.nx * meshlet_cone.nx + tri_cone.ny * meshlet_cone.ny + tri_cone.nz * meshlet_cone.nz;
 
             let score = get_meshlet_score(distance, spread, cone_weight, meshlet_expected_radius);
@@ -1300,7 +1265,10 @@ fn append_seed_triangles(
         }
 
         let tri = &triangles[best_neighbor as usize];
-        let best_neighbor_score = get_distance(tri.px - corner[0], tri.py - corner[1], tri.pz - corner[2], false);
+        let dx = tri.px - corner[0];
+        let dy = tri.py - corner[1];
+        let dz = tri.pz - corner[2];
+        let best_neighbor_score = (dx * dx + dy * dy + dz * dz).sqrt();
 
         for j in 0..MESHLET_ADD_SEEDS {
             // non-strict comparison reduces the number of duplicate seeds (triangles adjacent to multiple vertices)
@@ -1361,7 +1329,10 @@ fn select_seed_triangle(
         let live = live_triangles[a] + live_triangles[b] + live_triangles[c];
 
         let tri = &triangles[index];
-        let score = get_distance(tri.px - corner[0], tri.py - corner[1], tri.pz - corner[2], false);
+        let dx = tri.px - corner[0];
+        let dy = tri.py - corner[1];
+        let dz = tri.pz - corner[2];
+        let score = (dx * dx + dy * dy + dz * dz).sqrt();
 
         if live < best_live || (live == best_live && score < best_score) {
             best_seed = Some(index);
@@ -1376,7 +1347,6 @@ fn select_seed_triangle(
 /// Splits the mesh into a set of meshlets, similarly to [build_meshlets], but allows to specify minimum and maximum number of triangles per meshlet.
 ///
 /// Clusters between min and max triangle counts are split when the cluster size would have exceeded the expected cluster size by more than `split_factor`.
-/// Additionally, allows to switch to axis aligned clusters by setting `cone_weight` to a negative value.
 ///
 /// # Arguments
 ///
@@ -1384,7 +1354,7 @@ fn select_seed_triangle(
 /// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
 /// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`; both `min_triangles` and `max_triangles` must be divisible by 4)
-/// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency; additionally, it can be set to a negative value to prioritize axis aligned clusters (for raytracing) instead
+/// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency
 /// * `split_factor`: should be set to a non-negative value; when greater than 0, clusters that have large bounds may be split unless they are under the `min_triangles` threshold
 #[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
@@ -1439,7 +1409,7 @@ where
     assert!(min_triangles >= 1 && min_triangles <= max_triangles && max_triangles <= MESHLET_MAX_TRIANGLES);
     assert!(min_triangles.is_multiple_of(4) && max_triangles.is_multiple_of(4)); // ensures the caller will compute output space properly as index data is 4b aligned
 
-    assert!(cone_weight <= 1.0); // negative cone weight switches metric to optimize for axis-aligned meshlets
+    assert!((0.0..=1.0).contains(&cone_weight));
     assert!(split_factor >= 0.0);
 
     if indices.is_empty() {
@@ -1492,7 +1462,10 @@ where
     let mut initial_score = f32::MAX;
 
     for (i, tri) in triangles.iter().enumerate() {
-        let score = get_distance(tri.px - corner[0], tri.py - corner[1], tri.pz - corner[2], false);
+        let dx = tri.px - corner[0];
+        let dy = tri.py - corner[1];
+        let dz = tri.pz - corner[2];
+        let score = (dx * dx + dy * dy + dz * dz).sqrt();
 
         if initial_seed.is_none() || score < initial_score {
             initial_seed = Some(i);
@@ -1544,7 +1517,6 @@ where
                 &triangles,
                 &emitted_flags,
                 &position,
-                cone_weight < 0.0,
                 &mut index,
                 &mut distance,
             );
@@ -1682,8 +1654,6 @@ pub fn build_meshlets<V>(
 where
     V: Vertex,
 {
-    assert!(cone_weight >= 0.0); // to use negative cone weight, use build_meshlets_flex
-
     build_meshlets_inner(
         meshlets,
         meshlet_vertices,
@@ -2369,16 +2339,9 @@ mod test {
 
         // with flex function and mint=4 maxt=8 we should get one meshlet if split_factor is zero, or large enough to accomodate both
         // however, with a smaller split factor we should get two meshlets
-        // this should hold when using axis-aligned metric as well (negative cone weight)
-        for (cone_weight, split_factor, count) in [
-            (0.0, 0.0, 1),
-            (0.0, 10.0, 1),
-            (0.0, 1.0, 2),
-            (-1.0, 10.0, 1),
-            (-1.0, 1.0, 2),
-        ] {
+        for (split_factor, count) in [(0.0, 1), (10.0, 1), (1.0, 2)] {
             assert_eq!(
-                build_meshlets_flex(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 8, cone_weight, split_factor),
+                build_meshlets_flex(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 8, 0.0, split_factor),
                 count
             );
 

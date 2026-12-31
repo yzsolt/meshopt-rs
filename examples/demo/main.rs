@@ -1047,7 +1047,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
     }; // only used in flex/spatial modes
 
     // note: should be set to 0 unless cone culling is used at runtime!
-    let cone_weight = if flex { -1.0 } else { 0.25 };
+    const CONE_WEIGHT: f32 = 0.25;
     #[cfg(feature = "experimental")]
     let split_factor = if flex { 2.0 } else { 0.0 };
 
@@ -1081,7 +1081,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
             MAX_VERTICES,
             min_triangles,
             max_triangles,
-            cone_weight,
+            CONE_WEIGHT,
             split_factor,
         )
     } else if spatial {
@@ -1100,7 +1100,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
             0.0,
         )
     } else {
-        // note: equivalent to the call of build_meshlets_flex() with non-negative cone_weight and split_factor = 0
+        // note: equivalent to the call of build_meshlets_flex() with split_factor = 0 and min_triangles = max_triangles
         build_meshlets(
             &mut meshlets,
             &mut meshlet_vertices,
@@ -1109,7 +1109,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
             &mesh.vertices,
             MAX_VERTICES,
             max_triangles,
-            cone_weight,
+            CONE_WEIGHT,
         )
     };
 
