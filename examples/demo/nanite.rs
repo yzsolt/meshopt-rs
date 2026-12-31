@@ -11,7 +11,7 @@ use std::time::Instant;
 use meshopt_rs::{
     Stream,
     cluster::{
-        Meshlet, build_meshlets_bound, build_meshlets_flex, build_meshlets_split, compute_cluster_bounds,
+        Meshlet, build_meshlets_bound, build_meshlets_flex, build_meshlets_spatial, compute_cluster_bounds,
         compute_sphere_bounds, optimize_meshlet,
     },
     index::generator::generate_vertex_remap_multi,
@@ -40,7 +40,7 @@ const GROUP_SIZE: usize = 8;
 const USE_LOCKS: bool = true;
 const USE_NORMALS: bool = true;
 const USE_RETRY: bool = true;
-const USE_SPLIT: bool = false;
+const USE_SPATIAL: bool = false;
 const SIMPLIFY_THRESHOLD: f32 = 0.85;
 
 fn bounds(vertices: &[impl Vertex], indices: &[u32], error: f32) -> LodBounds {
@@ -106,8 +106,8 @@ fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
     let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
     let mut meshlet_triangles = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
 
-    let count = if USE_SPLIT {
-        build_meshlets_split(
+    let count = if USE_SPATIAL {
+        build_meshlets_spatial(
             &mut meshlets,
             &mut meshlet_vertices,
             &mut meshlet_triangles,
@@ -739,7 +739,7 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
 
     let middle = Instant::now();
 
-    const USE_SPLITALGO: bool = true;
+    const USE_SPATIAL: bool = true;
     const MAX_VERTICES: usize = 64;
     const MIN_TRIANGLES: usize = 16;
     const MAX_TRIANGLES: usize = 64;
@@ -753,8 +753,8 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
     let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
     let mut meshlet_triangles = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
 
-    let count = if USE_SPLITALGO {
-        build_meshlets_split(
+    let count = if USE_SPATIAL {
+        build_meshlets_spatial(
             &mut meshlets,
             &mut meshlet_vertices,
             &mut meshlet_triangles,

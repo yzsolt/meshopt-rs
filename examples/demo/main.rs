@@ -1130,19 +1130,19 @@ fn follow(parents: &mut [u32], mut index: u32) -> u32 {
     index
 }
 
-fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, split: bool) {
+fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
     // NVidia-recommends 64/126; we round 126 down to a multiple of 4
     // alternatively we also test uniform configuration with 64/64 which is better for AMD
     const MAX_VERTICES: usize = 64;
 
     let max_triangles = if uniform { 64 } else { 124 };
-    let min_triangles = if split {
+    let min_triangles = if spatial {
         16
     } else if uniform {
         24
     } else {
         32
-    }; // only used in flex/split modes
+    }; // only used in flex/spatial modes
 
     // note: should be set to 0 unless cone culling is used at runtime!
     let cone_weight = if flex { -1.0 } else { 0.25 };
@@ -1182,11 +1182,11 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, split: bool) {
             cone_weight,
             split_factor,
         )
-    } else if split {
+    } else if spatial {
         #[cfg(not(feature = "experimental"))]
         unreachable!("raytracing optimized clusters are experimental");
         #[cfg(feature = "experimental")]
-        build_meshlets_split(
+        build_meshlets_spatial(
             &mut meshlets,
             &mut meshlet_vertices,
             &mut meshlet_triangles,
@@ -1292,7 +1292,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, split: bool) {
             'S'
         } else if flex {
             'F'
-        } else if split {
+        } else if spatial {
             'X'
         } else if uniform {
             'U'
@@ -1396,7 +1396,6 @@ fn spatial_sort_mesh(mesh: &Mesh) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn spatial_sort_mesh_triangles(mesh: &Mesh) {
     let mut copy = mesh.clone();
 
@@ -1570,7 +1569,6 @@ fn tessellation_adjacency(mesh: &Mesh) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn provoking(mesh: &Mesh) {
     let start = Instant::now();
 
@@ -1746,12 +1744,11 @@ fn process(mesh: &Mesh) {
     );
     #[cfg(feature = "experimental")]
     meshlets(
-        &copy, /* scan= */ false, /* uniform= */ true, /* flex= */ false, /* split= */ true,
+        &copy, /* scan= */ false, /* uniform= */ true, /* flex= */ false, /* spatial= */ true,
     );
 
     shadow(&copy);
     tessellation_adjacency(&copy);
-    #[cfg(feature = "experimental")]
     provoking(&copy);
 
     encode_index_mesh(&copy, ' ');
@@ -1780,7 +1777,6 @@ fn process(mesh: &Mesh) {
 
     spatial_sort_mesh(mesh);
 
-    #[cfg(feature = "experimental")]
     spatial_sort_mesh_triangles(mesh);
 
     #[cfg(feature = "experimental")]

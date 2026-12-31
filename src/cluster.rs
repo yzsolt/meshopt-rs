@@ -1711,7 +1711,7 @@ where
 /// * `fill_weight`: allows to prioritize clusters that are closer to maximum size at some cost to SAH quality; 0.5 is a safe default
 #[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
-pub fn build_meshlets_split<V>(
+pub fn build_meshlets_spatial<V>(
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
     meshlet_triangles: &mut [u8],
@@ -2393,7 +2393,7 @@ mod test {
 
     #[test]
     #[cfg(feature = "experimental")]
-    fn test_meshlets_split() {
+    fn test_meshlets_spatial() {
         // two tetrahedrons far apart
         #[rustfmt::skip]
         let vb = vb_from_slice(&[
@@ -2416,14 +2416,14 @@ mod test {
 
         // with strict limits, we should get one meshlet (maxt=8) or two (maxt=4)
         assert_eq!(
-            build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 8, 8, 0.0),
+            build_meshlets_spatial(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 8, 8, 0.0),
             1
         );
         assert_eq!(ml[0].triangle_count, 8);
         assert_eq!(ml[0].vertex_count, 8);
 
         assert_eq!(
-            build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 4, 0.0),
+            build_meshlets_spatial(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 4, 0.0),
             2
         );
         assert_eq!(ml[0].triangle_count, 4);
@@ -2433,7 +2433,7 @@ mod test {
 
         // with maxv=4 we should get two meshlets since we can't accomodate both
         assert_eq!(
-            build_meshlets_split(&mut ml, &mut mv, &mut mt, &ib, &vb, 4, 4, 8, 0.0),
+            build_meshlets_spatial(&mut ml, &mut mv, &mut mt, &ib, &vb, 4, 4, 8, 0.0),
             2
         );
         assert_eq!(ml[0].triangle_count, 4);
@@ -2444,7 +2444,7 @@ mod test {
 
     #[test]
     #[cfg(feature = "experimental")]
-    fn test_meshlets_split_deep() {
+    fn test_meshlets_spatial_deep() {
         const N: usize = 400;
         const MAX_VERTICES: usize = 4;
         const MAX_TRIANGLES: usize = 4;
@@ -2465,7 +2465,7 @@ mod test {
         let mut mv = vec![0u32; max_meshlets * MAX_VERTICES];
         let mut mt = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
 
-        let result = build_meshlets_split(
+        let result = build_meshlets_spatial(
             &mut ml,
             &mut mv,
             &mut mt,

@@ -462,7 +462,6 @@ pub fn generate_tessellation_index_buffer(destination: &mut [u32], indices: &[u3
 ///
 /// - `destination`: must contain enough space for the resulting index buffer (`indices.len()` elements)
 /// - `reorder`: must contain enough space for the worst case reorder table (`vertex_count` + `indices.len()`/3 elements)
-#[cfg(feature = "experimental")]
 pub fn generate_provoking_index_buffer(
     destination: &mut [u32],
     reorder: &mut [u32],
@@ -715,7 +714,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_provoking() {
         // 0 1 2
         // 3 4 5
@@ -788,7 +786,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_provoking_high_valence() {
         // triangle fan where the valence of the center vertex doesn't fit into 8 bits
         let ib: Vec<u32> = (1..=300).flat_map(|i| [0, i, i + 1]).collect();
