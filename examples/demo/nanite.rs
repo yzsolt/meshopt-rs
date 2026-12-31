@@ -99,15 +99,15 @@ fn bounds_error(
 fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
     const MAX_VERTICES: usize = 192; // TODO: depends on CLUSTER_SIZE, also may want to dial down for mesh shaders
     const MAX_TRIANGLES: usize = CLUSTER_SIZE;
-    const MIN_TRIANGLES: usize = (CLUSTER_SIZE / 3) & !3;
+    const MIN_TRIANGLES: usize = CLUSTER_SIZE / 3;
     const SPLIT_FACTOR: f32 = 2.0;
     const FILL_WEIGHT: f32 = 0.75;
 
     let max_meshlets = build_meshlets_bound(indices.len(), MAX_VERTICES, MIN_TRIANGLES);
 
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
-    let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
-    let mut meshlet_triangles = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
+    let mut meshlet_vertices = vec![0u32; indices.len()];
+    let mut meshlet_triangles = vec![0u8; indices.len()];
 
     let count = if USE_SPATIAL {
         build_meshlets_spatial(
@@ -776,8 +776,8 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
     let max_meshlets = build_meshlets_bound(indices.len(), MAX_VERTICES, MIN_TRIANGLES);
 
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
-    let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
-    let mut meshlet_triangles = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
+    let mut meshlet_vertices = vec![0u32; indices.len()];
+    let mut meshlet_triangles = vec![0u8; indices.len()];
 
     let count = if USE_SPATIAL {
         build_meshlets_spatial(

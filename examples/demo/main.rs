@@ -803,8 +803,8 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
     // build clusters (meshlets) out of the mesh
     let max_meshlets = build_meshlets_bound(mesh.indices.len(), MAX_VERTICES, MAX_TRIANGLES);
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
-    let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
-    let mut meshlet_triangles = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
+    let mut meshlet_vertices = vec![0u32; mesh.indices.len()];
+    let mut meshlet_triangles = vec![0u8; mesh.indices.len()];
 
     let size = build_meshlets(
         &mut meshlets,
@@ -1033,11 +1033,10 @@ fn follow(parents: &mut [u32], mut index: u32) -> u32 {
 }
 
 fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
-    // NVidia-recommends 64/126; we round 126 down to a multiple of 4
-    // alternatively we also test uniform configuration with 64/64 which is better for AMD
+    // NVidia recommends 64/126; we also test uniform configuration with 64/64 which is better for earlier AMD GPUs
     const MAX_VERTICES: usize = 64;
 
-    let max_triangles = if uniform { 64 } else { 124 };
+    let max_triangles = if uniform { 64 } else { 126 };
     let min_triangles = if spatial {
         16
     } else if uniform {
@@ -1055,8 +1054,8 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
     let start = Instant::now();
     let max_meshlets = build_meshlets_bound(mesh.indices.len(), MAX_VERTICES, min_triangles);
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
-    let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
-    let mut meshlet_triangles = vec![0u8; max_meshlets * max_triangles * 3];
+    let mut meshlet_vertices = vec![0u32; mesh.indices.len()];
+    let mut meshlet_triangles = vec![0u8; mesh.indices.len()];
 
     let size = if scan {
         build_meshlets_scan(
@@ -1127,7 +1126,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
 
         // this is an example of how to trim the vertex/triangle arrays when copying data out to GPU storage
         meshlet_vertices.truncate((last.vertex_offset + last.vertex_count) as usize);
-        meshlet_triangles.truncate((last.triangle_offset + ((last.triangle_count * 3 + 3) & !3)) as usize);
+        meshlet_triangles.truncate((last.triangle_offset + last.triangle_count * 3) as usize);
     }
 
     let duration = start.elapsed();

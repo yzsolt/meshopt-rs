@@ -179,13 +179,13 @@ fn with_input(c: &mut Criterion) {
 
     c.bench_with_input(BenchmarkId::new("build_meshlets", input_name), &copy, |b, mesh| {
         const MAX_VERTICES: usize = 64;
-        const MAX_TRIANGLES: usize = 124;
+        const MAX_TRIANGLES: usize = 126;
         const CONE_WEIGHT: f32 = 0.5;
 
         let max_meshlets = build_meshlets_bound(mesh.indices.len(), MAX_VERTICES, MAX_TRIANGLES);
         let mut meshlets = vec![Meshlet::default(); max_meshlets];
-        let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
-        let mut meshlet_triangles = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
+        let mut meshlet_vertices = vec![0u32; mesh.indices.len()];
+        let mut meshlet_triangles = vec![0u8; mesh.indices.len()];
 
         b.iter(|| {
             build_meshlets(
@@ -206,13 +206,13 @@ fn with_input(c: &mut Criterion) {
         &copy,
         |b, mesh| {
             const MAX_VERTICES: usize = 64;
-            const MAX_TRIANGLES: usize = 124;
+            const MAX_TRIANGLES: usize = 126;
             const CONE_WEIGHT: f32 = 0.5;
 
             let max_meshlets = build_meshlets_bound(mesh.indices.len(), MAX_VERTICES, MAX_TRIANGLES);
             let mut meshlets = vec![Meshlet::default(); max_meshlets];
-            let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
-            let mut meshlet_triangles = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
+            let mut meshlet_vertices = vec![0u32; mesh.indices.len()];
+            let mut meshlet_triangles = vec![0u8; mesh.indices.len()];
 
             build_meshlets(
                 &mut meshlets,

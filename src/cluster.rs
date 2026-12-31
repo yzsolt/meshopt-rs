@@ -359,16 +359,6 @@ where
     mesh_area
 }
 
-fn finish_meshlet(meshlet: &Meshlet, meshlet_triangles: &mut [u8]) {
-    let mut offset = meshlet.triangle_offset + meshlet.triangle_count * 3;
-
-    // fill 4b padding with 0
-    while (offset & 3) != 0 {
-        meshlet_triangles[offset as usize] = 0;
-        offset += 1;
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn append_meshlet(
     meshlet: &mut Meshlet,
@@ -402,10 +392,8 @@ fn append_meshlet(
             used[meshlet_vertices[meshlet.vertex_offset as usize + j as usize] as usize] = UNUSED;
         }
 
-        finish_meshlet(meshlet, meshlet_triangles);
-
         meshlet.vertex_offset += meshlet.vertex_count;
-        meshlet.triangle_offset += (meshlet.triangle_count * 3 + 3) & !3; // 4b padding
+        meshlet.triangle_offset += meshlet.triangle_count * 3;
         meshlet.vertex_count = 0;
         meshlet.triangle_count = 0;
 
@@ -1081,7 +1069,6 @@ pub fn build_meshlets_bound(index_count: usize, max_vertices: usize, max_triangl
     assert!(index_count.is_multiple_of(3));
     assert!((3..=MESHLET_MAX_VERTICES).contains(&max_vertices));
     assert!((1..=MESHLET_MAX_TRIANGLES).contains(&max_triangles));
-    assert!(max_triangles.is_multiple_of(4)); // ensures the caller will compute output space properly as index data is 4b aligned
 
     // meshlet construction is limited by max vertices and max triangles per meshlet
     // the worst case is that the input is an unindexed stream since this equally stresses both limits
@@ -1106,8 +1093,8 @@ pub fn build_meshlets_bound(index_count: usize, max_vertices: usize, max_triangl
 /// # Arguments
 ///
 /// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound]
-/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
-/// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
+/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case is `indices.len()` elements (**not** `vertex_count`!)
+/// * `meshlet_triangles`: must contain enough space for all meshlets, worst case is `indices.len()` elements
 /// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512)
 pub fn build_meshlets_scan(
     meshlets: &mut [Meshlet],
@@ -1121,7 +1108,6 @@ pub fn build_meshlets_scan(
     assert!(indices.len().is_multiple_of(3));
     assert!((3..=MESHLET_MAX_VERTICES).contains(&max_vertices));
     assert!((1..=MESHLET_MAX_TRIANGLES).contains(&max_triangles));
-    assert!(max_triangles.is_multiple_of(4)); // ensures the caller will compute output space properly as index data is 4b aligned
 
     // index of the vertex in the meshlet, `UNUSED` if the vertex isn't used
     let mut used = vec![UNUSED; vertex_count];
@@ -1146,13 +1132,15 @@ pub fn build_meshlets_scan(
     }
 
     if meshlet.triangle_count > 0 {
-        finish_meshlet(&meshlet, meshlet_triangles);
-
-        meshlets[meshlet_offset] = meshlet;
+        meshlets[meshlet_offset] = meshlet.clone();
         meshlet_offset += 1;
     }
 
     assert!(meshlet_offset <= build_meshlets_bound(indices.len(), max_vertices, max_triangles));
+    assert!(
+        (meshlet.triangle_offset + meshlet.triangle_count * 3) as usize <= indices.len()
+            && (meshlet.vertex_offset + meshlet.vertex_count) as usize <= indices.len()
+    );
 
     meshlet_offset
 }
@@ -1372,10 +1360,10 @@ fn select_seed_triangle(
 ///
 /// # Arguments
 ///
-/// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound] using `min_triangles` (not max!)
-/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
-/// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
-/// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`; both `min_triangles` and `max_triangles` must be divisible by 4)
+/// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound] using `min_triangles` (**not** max!)
+/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case is `indices.len()` elements (**not** `vertices.len()`!)
+/// * `meshlet_triangles`: must contain enough space for all meshlets, worst case is `indices.len()` elements
+/// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`)
 /// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency
 /// * `split_factor`: should be set to a non-negative value; when greater than 0, clusters that have large bounds may be split unless they are under the `min_triangles` threshold
 #[cfg(feature = "experimental")]
@@ -1429,7 +1417,6 @@ where
 
     assert!((3..=MESHLET_MAX_VERTICES).contains(&max_vertices));
     assert!(min_triangles >= 1 && min_triangles <= max_triangles && max_triangles <= MESHLET_MAX_TRIANGLES);
-    assert!(min_triangles.is_multiple_of(4) && max_triangles.is_multiple_of(4)); // ensures the caller will compute output space properly as index data is 4b aligned
 
     assert!((0.0..=1.0).contains(&cone_weight));
     assert!(split_factor >= 0.0);
@@ -1638,13 +1625,15 @@ where
     }
 
     if meshlet.triangle_count > 0 {
-        finish_meshlet(&meshlet, meshlet_triangles);
-
-        meshlets[meshlet_offset] = meshlet;
+        meshlets[meshlet_offset] = meshlet.clone();
         meshlet_offset += 1;
     }
 
     assert!(meshlet_offset <= build_meshlets_bound(indices.len(), max_vertices, min_triangles));
+    assert!(
+        (meshlet.triangle_offset + meshlet.triangle_count * 3) as usize <= indices.len()
+            && (meshlet.vertex_offset + meshlet.vertex_count) as usize <= indices.len()
+    );
 
     meshlet_offset
 }
@@ -1658,9 +1647,9 @@ where
 /// # Arguments
 ///
 /// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound]
-/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
-/// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
-/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `max_triangles` must be divisible by 4)
+/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case is `indices.len()` elements (**not** `vertices.len()`!)
+/// * `meshlet_triangles`: must contain enough space for all meshlets, worst case is `indices.len()` elements
+/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512)
 /// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency
 #[allow(clippy::too_many_arguments)]
 pub fn build_meshlets<V>(
@@ -1696,10 +1685,10 @@ where
 ///
 /// # Arguments
 ///
-/// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound] using `min_triangles` (not max!)
-/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
-/// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
-/// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`; both `min_triangles` and `max_triangles` must be divisible by 4)
+/// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound] using `min_triangles` (**not** max!)
+/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case is `indices.len()` elements (**not** `vertices.len()`!)
+/// * `meshlet_triangles`: must contain enough space for all meshlets, worst case is `indices.len()` elements
+/// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`)
 /// * `fill_weight`: allows to prioritize clusters that are closer to maximum size at some cost to SAH quality; 0.5 is a safe default
 #[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
@@ -1721,7 +1710,6 @@ where
 
     assert!((3..=MESHLET_MAX_VERTICES).contains(&max_vertices));
     assert!(min_triangles >= 1 && min_triangles <= max_triangles && max_triangles <= MESHLET_MAX_TRIANGLES);
-    assert!(min_triangles.is_multiple_of(4) && max_triangles.is_multiple_of(4)); // ensures the caller will compute output space properly as index data is 4b aligned
 
     if indices.is_empty() {
         return 0;
@@ -1831,13 +1819,15 @@ where
     }
 
     if meshlet.triangle_count > 0 {
-        finish_meshlet(&meshlet, meshlet_triangles);
-
-        meshlets[meshlet_offset] = meshlet;
+        meshlets[meshlet_offset] = meshlet.clone();
         meshlet_offset += 1;
     }
 
     assert!(meshlet_offset <= meshlet_bound);
+    assert!(
+        (meshlet.triangle_offset + meshlet.triangle_count * 3) as usize <= indices.len()
+            && (meshlet.vertex_offset + meshlet.vertex_count) as usize <= indices.len()
+    );
 
     meshlet_offset
 }
@@ -2314,7 +2304,7 @@ mod test {
 
         let mut ml = [Meshlet::default()];
         let mut mv = [0u32; 4];
-        let mut mt = [0u8; 4];
+        let mut mt = [0u8; 3];
         let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, &vbd, 64, 64, 0.0);
 
         // repeated vertices should only be added to the meshlet once
@@ -2322,7 +2312,7 @@ mod test {
         assert_eq!(ml[0].triangle_count, 1);
         assert_eq!(ml[0].vertex_count, 2);
         assert_eq!(mv[..2], [0, 1]);
-        assert_eq!(mt, [0, 0, 1, 0]);
+        assert_eq!(mt, [0, 0, 1]);
     }
 
     #[test]
@@ -2445,8 +2435,8 @@ mod test {
 
         let max_meshlets = build_meshlets_bound(N * 3, MAX_VERTICES, MAX_TRIANGLES);
         let mut ml = vec![Meshlet::default(); max_meshlets];
-        let mut mv = vec![0u32; max_meshlets * MAX_VERTICES];
-        let mut mt = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
+        let mut mv = [0u32; N * 3];
+        let mut mt = [0u8; N * 3];
 
         let result = build_meshlets_spatial(
             &mut ml,
@@ -2483,7 +2473,7 @@ mod test {
 
         let mut ml = [Meshlet::default()];
         let mut mv = [0u32; 16 * 16];
-        let mut mt = [0u8; 15 * 15 * 2 * 3 + 3];
+        let mut mt = [0u8; 15 * 15 * 2 * 3];
 
         let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ib, &vb, 256, 512, 0.0);
         assert_eq!(mc, 1);
