@@ -630,6 +630,7 @@ struct VertexUpdate<const ATTR_COUNT: usize> {
     sparse_remap: Option<Vec<u32>>,
     vertex_scale: f32,
     vertex_offset: [f32; 3],
+    vertex_kind: Vec<VertexKind>,
     vertex_update: Vec<bool>,
 }
 
@@ -638,6 +639,7 @@ fn finalize_vertices<V, const ATTR_COUNT: usize>(
     vertices: &mut [V],
     attribute_weights: &[f32; ATTR_COUNT],
     update: &VertexUpdate<ATTR_COUNT>,
+    vertex_lock: Option<&[SimplificationVertexFlags]>,
 ) where
     V: VertexMut<ATTR_COUNT>,
 {
@@ -649,11 +651,19 @@ fn finalize_vertices<V, const ATTR_COUNT: usize>(
         let ri = update.sparse_remap.as_ref().map_or(i, |remap| remap[i] as usize);
         let v = &mut vertices[ri];
 
-        v.set_pos([
-            p.x * update.vertex_scale + update.vertex_offset[0],
-            p.y * update.vertex_scale + update.vertex_offset[1],
-            p.z * update.vertex_scale + update.vertex_offset[2],
-        ]);
+        // updating externally locked vertices is not allowed
+        if vertex_lock.is_some_and(|lock| lock[ri].contains(SimplificationVertexFlags::SimplifyVertexLock)) {
+            continue;
+        }
+
+        // moving locked vertices may result in floating point drift
+        if update.vertex_kind[i] != VertexKind::Locked {
+            v.set_pos([
+                p.x * update.vertex_scale + update.vertex_offset[0],
+                p.y * update.vertex_scale + update.vertex_offset[1],
+                p.z * update.vertex_scale + update.vertex_offset[2],
+            ]);
+        }
 
         if ATTR_COUNT > 0 {
             let sa = &update.vertex_attributes[i];
@@ -1822,9 +1832,8 @@ fn update_quadrics<const ATTR_COUNT: usize>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn solve_quadrics<const ATTR_COUNT: usize>(
+fn solve_positions<const ATTR_COUNT: usize>(
     vertex_positions: &mut [Vector3],
-    vertex_attributes: &mut [[f32; ATTR_COUNT]],
     vertex_quadrics: &[Quadric],
     volume_gradients: Option<&[QuadricGrad]>,
     attribute_quadrics: &[Quadric],
@@ -1836,14 +1845,13 @@ fn solve_quadrics<const ATTR_COUNT: usize>(
     vertex_update: &[bool],
 ) {
     #[cfg(feature = "trace")]
-    let mut stats = [0usize; 5];
+    let mut stats = [0usize; 6];
 
     for i in 0..vertex_positions.len() {
         if !vertex_update[i] {
             continue;
         }
 
-        // moving externally locked vertices is prohibited
         // moving vertices on an attribute discontinuity may result in extrapolating UV outside of the chart bounds
         // moving vertices on a border requires a stronger edge quadric to preserve the border geometry
         if vertex_kind[i] == VertexKind::Locked
@@ -1921,6 +1929,15 @@ fn solve_quadrics<const ATTR_COUNT: usize>(
             continue;
         }
 
+        // reject updates that increase positional error too much; allow some tolerance to improve attribute quality
+        if vertex_quadrics[i].error(&p) > vertex_quadrics[i].error(&vp) * 1.5 + 1e-6 {
+            #[cfg(feature = "trace")]
+            {
+                stats[5] += 1;
+            }
+            continue;
+        }
+
         #[cfg(feature = "trace")]
         {
             stats[1] += 1;
@@ -1930,31 +1947,70 @@ fn solve_quadrics<const ATTR_COUNT: usize>(
 
     #[cfg(feature = "trace")]
     println!(
-        "updated {}/{} positions; failed solve {} bounds {} flip {}",
-        stats[1], stats[0], stats[2], stats[3], stats[4]
+        "updated {}/{} positions; failed solve {} bounds {} flip {} error {}",
+        stats[1], stats[0], stats[2], stats[3], stats[4], stats[5]
     );
+}
 
-    if ATTR_COUNT == 0 {
-        return;
-    }
-
+fn solve_attributes<const ATTR_COUNT: usize>(
+    vertex_positions: &[Vector3],
+    vertex_attributes: &mut [[f32; ATTR_COUNT]],
+    attribute_quadrics: &[Quadric],
+    attribute_gradients: &[[QuadricGrad; ATTR_COUNT]],
+    remap: &[u32],
+    wedge: &[u32],
+    vertex_kind: &[VertexKind],
+    vertex_update: &[bool],
+) {
     for i in 0..vertex_positions.len() {
         if !vertex_update[i] {
             continue;
         }
 
-        // updating externally locked vertices is prohibited
-        if vertex_kind[i] == VertexKind::Locked {
+        if remap[i] as usize != i {
             continue;
         }
 
-        let p = &vertex_positions[remap[i] as usize];
-        let a = &attribute_quadrics[i];
+        for k in 0..ATTR_COUNT {
+            let mut shared = None;
 
-        let iw = if a.w == 0.0 { 0.0 } else { 1.0 / a.w };
+            // for complex vertices, preserve attribute continuity and use highest weight wedge if values were shared
+            if vertex_kind[i] == VertexKind::Complex {
+                shared = Some(i);
 
-        for (va, g) in vertex_attributes[i].iter_mut().zip(&attribute_gradients[i]) {
-            *va = (g.gx * p.x + g.gy * p.y + g.gz * p.z + g.gw) * iw;
+                let mut v = wedge[i] as usize;
+
+                while v != i {
+                    if vertex_attributes[v][k] != vertex_attributes[i][k] {
+                        shared = None;
+                    } else if shared.is_some_and(|shared| attribute_quadrics[v].w > attribute_quadrics[shared].w) {
+                        shared = Some(v);
+                    }
+
+                    v = wedge[v] as usize;
+                }
+            }
+
+            // update attributes for all wedges
+            let mut v = i;
+
+            loop {
+                let r = shared.unwrap_or(v);
+
+                let p = &vertex_positions[i]; // same for all wedges
+                let a = &attribute_quadrics[r];
+                let g = &attribute_gradients[r][k];
+
+                let iw = if a.w == 0.0 { 0.0 } else { 1.0 / a.w };
+                let av = (g.gx * p.x + g.gy * p.y + g.gz * p.z + g.gw) * iw;
+
+                vertex_attributes[v][k] = av;
+                v = wedge[v] as usize;
+
+                if v == i {
+                    break;
+                }
+            }
         }
     }
 }
@@ -2637,7 +2693,7 @@ where
         Some(&mut update),
     );
 
-    finalize_vertices(vertices, attribute_weights, &update);
+    finalize_vertices(vertices, attribute_weights, &update, vertex_lock);
 
     result_count
 }
@@ -2989,16 +3045,16 @@ where
         for v in &result[0..result_count] {
             let v = *v as usize;
 
-            // recomputing externally locked vertices may result in floating point drift
-            vertex_update[v] = vertex_kind[v] != VertexKind::Locked;
+            // mark the vertex for finalize_vertices and root vertex for solve_*
+            vertex_update[remap[v] as usize] = true;
+            vertex_update[v] = true;
         }
 
         // edge adjacency may be stale as we haven't updated it after last series of edge collapses
         update_edge_adjacency(&mut adjacency, &result[0..result_count], vertex_count, Some(&remap));
 
-        solve_quadrics(
+        solve_positions(
             &mut vertex_positions,
-            &mut vertex_attributes,
             &vertex_quadrics,
             volume_gradients.as_deref(),
             &attribute_quadrics,
@@ -3010,12 +3066,26 @@ where
             &vertex_update,
         );
 
+        if ATTR_COUNT > 0 {
+            solve_attributes(
+                &vertex_positions,
+                &mut vertex_attributes,
+                &attribute_quadrics,
+                &attribute_gradients,
+                &remap,
+                &wedge,
+                &vertex_kind,
+                &vertex_update,
+            );
+        }
+
         *update = VertexUpdate {
             vertex_positions,
             vertex_attributes,
             sparse_remap: sparse_remap.map(|remap| remap.to_vec()),
             vertex_scale,
             vertex_offset,
+            vertex_kind,
             vertex_update,
         };
     }
@@ -4635,5 +4705,99 @@ mod test {
 
         assert_eq!(simplify_prune(&mut dst, &ib, &vb, 0.5), 3);
         assert_eq!(dst[..3], [6, 7, 8]);
+    }
+
+    #[cfg(feature = "experimental")]
+    impl VertexMut<1> for TestVertexWith1Attribute {
+        fn set_pos(&mut self, pos: [f32; 3]) {
+            self.0.0 = pos;
+        }
+
+        fn set_attrs(&mut self, attrs: [f32; 1]) {
+            self.0.1 = attrs[0];
+        }
+    }
+
+    #[cfg(feature = "experimental")]
+    const UPDATE_VB: [([f32; 3], f32); 5] = [
+        ([0.0, 0.0, 0.0], 0.0),
+        ([1.0, 1.0, 0.0], 0.0),
+        ([2.0, 0.0, 0.0], 0.0),
+        ([0.9, 0.2, 0.1], 0.2),
+        ([1.1, 0.2, 0.1], 0.1),
+    ];
+
+    //     1
+    //    3 4
+    // 0       2
+    #[cfg(feature = "experimental")]
+    #[rustfmt::skip]
+    const UPDATE_IB: [u32; 15] = [
+        0, 1, 3,
+        3, 1, 4,
+        4, 1, 2,
+        0, 3, 2,
+        3, 4, 2,
+    ];
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_simplify_update() {
+        let mut vb = UPDATE_VB.map(TestVertexWith1Attribute);
+        let mut ib = UPDATE_IB;
+
+        assert_eq!(
+            simplify_with_update(
+                &mut ib,
+                &mut vb,
+                &[1.0],
+                None,
+                9,
+                1.0,
+                SimplificationOptions::empty(),
+                None
+            ),
+            9
+        );
+        assert_eq!(ib[..9], [0, 1, 3, 3, 1, 2, 0, 3, 2]);
+
+        // border vertices haven't moved but may have small floating point drift
+        for v in &vb[..3] {
+            assert!(v.0.1.abs() < 1e-6);
+        }
+
+        // center vertex got updated
+        assert!((vb[3].0.0[0] - 0.88).abs() < 1e-2);
+        assert!((vb[3].0.0[1] - 0.19).abs() < 1e-2);
+        assert!((vb[3].0.0[2] - 0.11).abs() < 1e-2);
+        assert!((vb[3].0.1 - 0.18).abs() < 1e-2);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_simplify_update_locked() {
+        for options in [
+            SimplificationOptions::empty(),
+            SimplificationOptions::SimplifySparse,
+        ] {
+            let mut vb = UPDATE_VB.map(TestVertexWith1Attribute);
+            let mut ib = UPDATE_IB;
+
+            let mut vertex_lock = [SimplificationVertexFlags::empty(); 5];
+            vertex_lock[3] = SimplificationVertexFlags::SimplifyVertexLock;
+
+            assert_eq!(
+                simplify_with_update(&mut ib, &mut vb, &[1.0], Some(&vertex_lock), 9, 1.0, options, None),
+                9
+            );
+            assert_eq!(ib[..9], [0, 1, 3, 3, 1, 2, 0, 3, 2]);
+
+            for v in &vb[..3] {
+                assert!(v.0.1.abs() < 1e-6);
+            }
+
+            // locking guarantees exact result
+            assert_eq!(vb[3].0, UPDATE_VB[3]);
+        }
     }
 }
