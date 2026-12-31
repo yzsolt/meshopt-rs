@@ -528,9 +528,86 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
     vertices[0..vertex_offset].copy_from_slice(&order[0..vertex_offset]);
 }
 
+/// Experimental: Extracts meshlet-local vertex and triangle indices from absolute cluster indices.
+///
+/// Fills `triangles` and `vertices` such that `vertices[triangles[i]] == indices[i]`, and returns the number of unique vertices.
+///
+/// # Arguments
+///
+/// * `vertices`: must contain enough space for the unique vertices, worst case is 256 elements
+/// * `triangles`: must contain enough space for `indices.len()` elements
+/// * `indices`: should have at most 256 unique vertex indices, `indices.len() / 3` must not exceed implementation limits (<= 512)
+#[cfg(feature = "experimental")]
+pub fn extract_meshlet_indices(vertices: &mut [u32], triangles: &mut [u8], indices: &[u32]) -> usize {
+    assert!(indices.len().is_multiple_of(3));
+    assert!(indices.len() / 3 <= MESHLET_MAX_TRIANGLES);
+    assert!(triangles.len() >= indices.len());
+
+    let mut unique = 0;
+
+    // direct mapped cache for fast lookups based on low index bits; inspired by vk_lod_clusters from NVIDIA
+    let mut cache = [-1i16; 1024];
+
+    for (v, triangle) in indices.iter().zip(triangles.iter_mut()) {
+        let key = *v as usize & (cache.len() - 1);
+        let c = cache[key];
+
+        // fast path: vertex has been seen before
+        if c >= 0 && vertices[c as usize] == *v {
+            *triangle = c as u8;
+            continue;
+        }
+
+        // fast path: vertex has never been seen before
+        if c < 0 {
+            assert!(unique < MESHLET_MAX_VERTICES);
+            cache[key] = unique as i16;
+            *triangle = unique as u8;
+            vertices[unique] = *v;
+            unique += 1;
+            continue;
+        }
+
+        // slow path: collision with a different vertex, so we need to look through all vertices
+        let pos = vertices[..unique].iter().position(|o| o == v).unwrap_or(unique);
+
+        if pos == unique {
+            assert!(unique < MESHLET_MAX_VERTICES);
+            vertices[unique] = *v;
+            unique += 1;
+        }
+
+        cache[key] = pos as i16;
+        *triangle = pos as u8;
+    }
+
+    assert!(unique <= MESHLET_MAX_VERTICES);
+    unique
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn test_extract_meshlet() {
+        // 15 and 1039 collide in low 10 bits
+        let indices = [0, 7, 15, 1039, 7, 15];
+
+        let mut vertices = [0; 4];
+        let mut triangles = [0; 6];
+        let unique = extract_meshlet_indices(&mut vertices, &mut triangles, &indices);
+        assert_eq!(unique, 4);
+
+        // verify the invariant: vertices[triangles[i]] == indices[i]
+        for (t, i) in triangles.iter().zip(indices) {
+            assert_eq!(vertices[*t as usize], i);
+        }
+
+        assert_eq!(vertices, [0, 7, 15, 1039]);
+        assert_eq!(triangles, [0, 1, 2, 3, 1, 2]);
+    }
 
     #[test]
     fn test_cluster_bounds_degenerate() {
