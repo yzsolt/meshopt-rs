@@ -84,6 +84,64 @@ impl Meshlet {
     }
 }
 
+fn build_triangle_adjacency_sparse(adjacency: &mut TriangleAdjacency, indices: &[u32], vertex_count: usize) {
+    let face_count = indices.len() / 3;
+
+    // sparse mode can build adjacency more quickly by ignoring unused vertices, using a bit to mark visited vertices
+    const SPARSE_SEEN: u32 = 1 << 31;
+    assert!(indices.len() < SPARSE_SEEN as usize);
+
+    // allocate arrays
+    // note: zeroed memory is typically provided lazily by the OS, so counts of unused vertices don't have to be touched
+    adjacency.counts = vec![0; vertex_count];
+    adjacency.offsets = vec![0; vertex_count];
+    adjacency.data = vec![0; indices.len()];
+
+    // fill triangle counts
+    for index in indices {
+        adjacency.counts[*index as usize] += 1;
+    }
+
+    // fill offset table
+    let mut offset = 0;
+
+    // when using sparse mode this pass uses `SPARSE_SEEN` bit to tag visited vertices
+    for index in indices {
+        let v = *index as usize;
+
+        if (adjacency.counts[v] & SPARSE_SEEN) == 0 {
+            adjacency.offsets[v] = offset;
+            offset += adjacency.counts[v];
+            adjacency.counts[v] |= SPARSE_SEEN;
+        }
+    }
+
+    assert!(offset as usize == indices.len());
+
+    // fill triangle data
+    for i in 0..face_count {
+        for j in 0..3 {
+            let a = indices[i * 3 + j] as usize;
+            let o = &mut adjacency.offsets[a];
+            adjacency.data[*o as usize] = i as u32;
+            *o += 1;
+        }
+    }
+
+    // fix offsets that have been disturbed by the previous pass
+    // when using sparse mode this pass also fixes counts (that were marked with `SPARSE_SEEN`)
+    for index in indices {
+        let v = *index as usize;
+
+        if (adjacency.counts[v] & SPARSE_SEEN) != 0 {
+            adjacency.counts[v] &= !SPARSE_SEEN;
+
+            assert!(adjacency.offsets[v] >= adjacency.counts[v]);
+            adjacency.offsets[v] -= adjacency.counts[v];
+        }
+    }
+}
+
 fn compute_bounding_sphere(points: &[[f32; 3]]) -> [f32; 4] {
     assert!(!points.is_empty());
 
@@ -288,33 +346,27 @@ fn append_meshlet(
         result = true;
     }
 
-    let mut av = used[a as usize];
-    let mut bv = used[b as usize];
-    let mut cv = used[c as usize];
-
-    if av == UNUSED {
-        av = meshlet.vertex_count as u8;
-        used[a as usize] = av;
+    // note: `used` has to be re-read for each vertex, as degenerate triangles can refer to the same vertex multiple times
+    if used[a as usize] == UNUSED {
+        used[a as usize] = meshlet.vertex_count as u8;
         meshlet_vertices[(meshlet.vertex_offset + meshlet.vertex_count) as usize] = a;
         meshlet.vertex_count += 1;
     }
 
-    if bv == UNUSED {
-        bv = meshlet.vertex_count as u8;
-        used[b as usize] = bv;
+    if used[b as usize] == UNUSED {
+        used[b as usize] = meshlet.vertex_count as u8;
         meshlet_vertices[(meshlet.vertex_offset + meshlet.vertex_count) as usize] = b;
         meshlet.vertex_count += 1;
     }
 
-    if cv == UNUSED {
-        cv = meshlet.vertex_count as u8;
-        used[c as usize] = cv;
+    if used[c as usize] == UNUSED {
+        used[c as usize] = meshlet.vertex_count as u8;
         meshlet_vertices[(meshlet.vertex_offset + meshlet.vertex_count) as usize] = c;
         meshlet.vertex_count += 1;
     }
 
     let offset = (meshlet.triangle_offset + meshlet.triangle_count * 3) as usize;
-    meshlet_triangles[offset..offset + 3].copy_from_slice(&[av, bv, cv]);
+    meshlet_triangles[offset..offset + 3].copy_from_slice(&[used[a as usize], used[b as usize], used[c as usize]]);
     meshlet.triangle_count += 1;
 
     result
@@ -593,11 +645,13 @@ fn get_neighbor_triangle(
     indices: &[u32],
     adjacency: &TriangleAdjacency,
     triangles: &[Cone],
-    live_triangles: &[u32],
     used: &[u8],
     meshlet_expected_radius: f32,
     cone_weight: f32,
 ) -> Option<usize> {
+    // live triangle counts; note, we alias `adjacency.counts` as we remove triangles after emitting them so the counts always match
+    let live_triangles = &adjacency.counts;
+
     let mut best_triangle = None;
     let mut best_priority = 5;
     let mut best_score = f32::MAX;
@@ -710,9 +764,11 @@ where
     assert!((0.0..=1.0).contains(&cone_weight));
 
     let mut adjacency = TriangleAdjacency::default();
-    build_triangle_adjacency(&mut adjacency, indices, vertices.len());
-
-    let mut live_triangles = adjacency.counts.clone();
+    if vertices.len() > indices.len() && indices.len() < (1 << 31) {
+        build_triangle_adjacency_sparse(&mut adjacency, indices, vertices.len());
+    } else {
+        build_triangle_adjacency(&mut adjacency, indices, vertices.len());
+    }
 
     let face_count = indices.len() / 3;
 
@@ -754,7 +810,6 @@ where
             indices,
             &adjacency,
             &triangles,
-            &live_triangles,
             &used,
             meshlet_expected_radius,
             cone_weight,
@@ -781,7 +836,6 @@ where
                 indices,
                 &adjacency,
                 &triangles,
-                &live_triangles,
                 &used,
                 meshlet_expected_radius,
                 0.0,
@@ -820,14 +874,9 @@ where
                 meshlet_cone_acc = Cone::default();
             }
 
-            let [a, b, c] = abc;
-
-            live_triangles[a as usize] -= 1;
-            live_triangles[b as usize] -= 1;
-            live_triangles[c as usize] -= 1;
-
             // remove emitted triangle from adjacency data
             // this makes sure that we spend less time traversing these lists on subsequent iterations
+            // live triangle counts are updated as a byproduct of these adjustments
             for index in abc {
                 let index = index as usize;
 
@@ -1233,5 +1282,67 @@ mod test {
         assert!(bounds2.center[0] - bounds2.radius <= 0.0 && bounds2.center[0] + bounds2.radius >= 1.0);
         assert!(bounds2.center[1] - bounds2.radius <= 0.0 && bounds2.center[1] + bounds2.radius >= 1.0);
         assert!(bounds2.center[2] - bounds2.radius <= 0.0 && bounds2.center[2] + bounds2.radius >= 1.0);
+    }
+
+    #[test]
+    fn test_meshlets_dense() {
+        let vbd = vb_from_slice(&[0.0; 4 * 3]);
+        let ibd = [0, 2, 1, 1, 2, 3];
+
+        let mut ml = [Meshlet::default()];
+        let mut mv = [0u32; 4];
+        let mut mt = [0u8; 8];
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, &vbd, 64, 64, 0.0);
+
+        assert_eq!(mc, 1);
+        assert_eq!(ml[0].triangle_count, 2);
+        assert_eq!(ml[0].vertex_count, 4);
+
+        let tri0 = [mv[mt[0] as usize], mv[mt[1] as usize], mv[mt[2] as usize]];
+        let tri1 = [mv[mt[3] as usize], mv[mt[4] as usize], mv[mt[5] as usize]];
+
+        // technically triangles could also be flipped in the meshlet but for now just assume they aren't
+        assert_eq!(tri0, ibd[0..3]);
+        assert_eq!(tri1, ibd[3..6]);
+    }
+
+    #[test]
+    fn test_meshlets_sparse() {
+        let vbd = vb_from_slice(&[0.0; 16 * 3]);
+        let ibd = [0, 7, 15, 15, 7, 3];
+
+        let mut ml = [Meshlet::default()];
+        let mut mv = [0u32; 4];
+        let mut mt = [0u8; 8];
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, &vbd, 64, 64, 0.0);
+
+        assert_eq!(mc, 1);
+        assert_eq!(ml[0].triangle_count, 2);
+        assert_eq!(ml[0].vertex_count, 4);
+
+        let tri0 = [mv[mt[0] as usize], mv[mt[1] as usize], mv[mt[2] as usize]];
+        let tri1 = [mv[mt[3] as usize], mv[mt[4] as usize], mv[mt[5] as usize]];
+
+        // technically triangles could also be flipped in the meshlet but for now just assume they aren't
+        assert_eq!(tri0, ibd[0..3]);
+        assert_eq!(tri1, ibd[3..6]);
+    }
+
+    #[test]
+    fn test_meshlets_degenerate() {
+        let vbd = vb_from_slice(&[0.0; 4 * 3]);
+        let ibd = [0, 0, 1];
+
+        let mut ml = [Meshlet::default()];
+        let mut mv = [0u32; 4];
+        let mut mt = [0u8; 4];
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, &vbd, 64, 64, 0.0);
+
+        // repeated vertices should only be added to the meshlet once
+        assert_eq!(mc, 1);
+        assert_eq!(ml[0].triangle_count, 1);
+        assert_eq!(ml[0].vertex_count, 2);
+        assert_eq!(mv[..2], [0, 1]);
+        assert_eq!(mt, [0, 0, 1, 0]);
     }
 }

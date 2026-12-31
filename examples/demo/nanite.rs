@@ -33,6 +33,8 @@ const CLUSTER_SIZE: usize = 128;
 const GROUP_SIZE: usize = 8;
 const USE_LOCKS: bool = true;
 const USE_NORMALS: bool = true;
+const USE_RETRY: bool = true;
+const SIMPLIFY_THRESHOLD: f32 = 0.85;
 
 fn bounds(vertices: &[impl Vertex], indices: &[u32], error: f32) -> LodBounds {
     let bounds = compute_cluster_bounds(indices, vertices);
@@ -318,7 +320,9 @@ where
                 merged.extend_from_slice(clusters[groups[i][j] as usize].indices.as_slice());
             }
 
-            let target_size = groups[i].len().div_ceil(2) * CLUSTER_SIZE * 3;
+            // aim to reduce group size in half
+            let target_size = (merged.len() / 3) / 2 * 3;
+
             let mut error = 0.0;
             let simplified = simplify2(
                 vertices,
@@ -327,7 +331,7 @@ where
                 target_size,
                 Some(&mut error),
             );
-            if simplified.len() as f32 > merged.len() as f32 * 0.85
+            if simplified.len() as f32 > merged.len() as f32 * SIMPLIFY_THRESHOLD
                 || simplified.len() / (CLUSTER_SIZE * 3) >= merged.len() / (CLUSTER_SIZE * 3)
             {
                 #[cfg(feature = "trace")]
@@ -387,11 +391,13 @@ where
             stuck_triangles
         );
 
-        if triangles < stuck_triangles / 3 {
-            break;
-        }
+        if USE_RETRY {
+            if triangles < stuck_triangles / 3 {
+                break;
+            }
 
-        pending.extend_from_slice(&retry);
+            pending.extend_from_slice(&retry);
+        }
     }
 
     let mut total_triangles = 0;
