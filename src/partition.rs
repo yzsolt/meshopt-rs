@@ -405,7 +405,7 @@ where
 {
     assert!(target_partition_size > 0);
 
-    let max_partition_size = target_partition_size + target_partition_size * 3 / 8;
+    let max_partition_size = target_partition_size + target_partition_size / 3;
 
     let cluster_count = cluster_index_counts.len();
 

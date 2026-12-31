@@ -2459,7 +2459,7 @@ fn interpolate(y: f32, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> 
     // three point interpolation from "revenge of interpolation search" paper
     let num = (y1 - y) * (x1 - x2) * (x1 - x0) * (y2 - y0);
     let den = (y2 - y) * (x1 - x2) * (y0 - y1) + (y0 - y) * (x1 - x0) * (y1 - y2);
-    x1 + num / den
+    x1 + if den == 0.0 { 0.0 } else { num / den }
 }
 
 bitflags! {

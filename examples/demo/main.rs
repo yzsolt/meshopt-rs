@@ -1,6 +1,8 @@
 #![allow(clippy::identity_op)]
 
 #[cfg(feature = "experimental")]
+mod clusterlod;
+#[cfg(feature = "experimental")]
 mod nanite;
 
 use meshopt_rs::cluster::*;
@@ -53,6 +55,17 @@ impl VertexMut<3> for DemoVertex {
 
     fn set_attrs(&mut self, attrs: [f32; 3]) {
         self.n = attrs;
+    }
+}
+
+// includes all attributes, for the clustered LOD demo
+impl Vertex<5> for DemoVertex {
+    fn pos(&self) -> [f32; 3] {
+        self.p
+    }
+
+    fn attrs(&self) -> [f32; 5] {
+        [self.n[0], self.n[1], self.n[2], self.t[0], self.t[1]]
     }
 }
 
@@ -899,7 +912,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
         let group_triangles = (lod.len() - group_offset) / 3;
 
         // simplify the group, preserving the border vertices
-        // note: this technically also locks the exterior border; a full mesh analysis (see nanite.rs / lock_boundary) would work better for some meshes
+        // note: this technically also locks the exterior border; a full mesh analysis (see clusterlod.rs / lock_boundary) would work better for some meshes
         let options = SimplificationOptions::SimplifyLockBorder
             | SimplificationOptions::SimplifySparse
             | SimplificationOptions::SimplifyErrorAbsolute;
@@ -932,7 +945,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
 
     println!(
         "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec, clusterized in {:.2} msec, partitioned in {:.2} msec ({} clusters in {} groups)",
-        "SimplifyN", // N for Nanite
+        "SimplifyG",
         mesh.indices.len() / 3,
         lod.len() / 3,
         error / scale * 100.0,
