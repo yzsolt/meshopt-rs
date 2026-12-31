@@ -231,6 +231,8 @@ pub enum EncodeExpMode {
     SharedVector,
     /// When encoding exponents, use shared value for each component of all vectors (best compression)
     SharedComponent,
+    /// When encoding exponents, use separate values for each component, but clamp to 0 (good quality if very small values are not important)
+    Clamped,
 }
 
 /// Encodes arbitrary (finite) floating-point data with 8-bit exponent and K-bit integer mantissa (1 <= K <= 24).
@@ -275,7 +277,14 @@ pub fn encode_filter_exp<'a, const N: usize>(
                     *ce = MIN_EXP.max(e);
                 }
             }
-            _ => {}
+            EncodeExpMode::Clamped => {
+                for (c, ce) in v.iter().zip(component_exp.iter_mut()) {
+                    let e = optlog2(*c);
+                    *ce = 0.max(e);
+                }
+            }
+            // the code below assumes component_exp is initialized outside of the loop
+            EncodeExpMode::SharedComponent => {}
         }
 
         for ((vc, dc), ce) in v.iter().zip(d.iter_mut()).zip(component_exp) {
@@ -559,5 +568,25 @@ mod test {
             decoded.iter().flatten().map(|d| f32::from_bits(*d)).collect::<Vec<_>>(),
             DATA.iter().flatten().copied().collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn test_encode_filter_exp_clamp() {
+        const DATA: [[f32; 2]; 2] = [[1.0, -23.4], [-0.1, 11.0]];
+
+        // separate exponents: each component gets its own value
+        // note: third value is exponent clamped
+        const EXPECTED: [[u32; 2]; 2] = [[0xf3002000, 0xf7ffd133], [0xf2fff99a, 0xf6002c00]];
+
+        let mut encoded = [[0u32; 2]; 2];
+        encode_filter_exp::<2>(encoded.iter_mut(), 15, DATA.iter(), EncodeExpMode::Clamped);
+        assert_eq!(encoded, EXPECTED);
+
+        let mut decoded = encoded;
+        decode_filter_exp(decoded.iter_mut().flatten());
+
+        for (decoded, data) in decoded.iter().flatten().zip(DATA.iter().flatten()) {
+            assert!((f32::from_bits(*decoded) - *data).abs() < 1e-3);
+        }
     }
 }
