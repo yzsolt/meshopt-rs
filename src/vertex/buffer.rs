@@ -209,10 +209,12 @@ macro_rules! impl_encode_deltas1 {
                 p |= ((last_vertex[k0 + j] as usize) << (j * 8)) as $type;
             }
 
-            for i in 0..vertex_count {
-                let mut v = <$type>::from(vertex_data[i * vertex_size + k0]);
+            let vertices = vertex_data[k0..].chunks(vertex_size);
+
+            for (b, vertex) in buffer[0..vertex_count].iter_mut().zip(vertices) {
+                let mut v = <$type>::from(vertex[0]);
                 for j in 1..SIZE {
-                    v |= ((vertex_data[i * vertex_size + k0 + j] as usize) << (j * 8)) as $type;
+                    v |= ((vertex[j] as usize) << (j * 8)) as $type;
                 }
 
                 let d = if XOR {
@@ -221,7 +223,7 @@ macro_rules! impl_encode_deltas1 {
                     zigzag!($type, v.wrapping_sub(p))
                 };
 
-                buffer[i] = (d >> ks) as u8;
+                *b = (d >> ks) as u8;
                 p = v;
             }
         }
@@ -385,41 +387,41 @@ fn estimate_channel(
 
 fn estimate_control(buffer: &[u8], vertex_count: usize, vertex_count_aligned: usize, level: u32) -> usize {
     if can_encode_zero(&buffer[0..vertex_count]) {
-        // zero encoding
-        2
-    } else if level > 0 {
-        // round number of groups to 4 to get number of header bytes
-        let header_size = (vertex_count_aligned / BYTE_GROUP_SIZE).div_ceil(4);
+        return 2; // zero encoding
+    }
 
-        let mut est_bytes0 = header_size;
-        let mut est_bytes1 = header_size;
+    if level == 0 {
+        return 1; // 1248 encoding in level 0 for encoding speed
+    }
 
-        for i in (0..vertex_count_aligned).step_by(BYTE_GROUP_SIZE) {
-            // assumes `BITS_V1` = [0, 1, 2, 4, 8] for performance
-            let size0 = encode_bytes_group_measure(&buffer[i..], 0);
-            let size1 = encode_bytes_group_measure(&buffer[i..], 1);
-            let size2 = encode_bytes_group_measure(&buffer[i..], 2);
-            let size4 = encode_bytes_group_measure(&buffer[i..], 4);
-            let size8 = encode_bytes_group_measure(&buffer[i..], 8);
+    // round number of groups to 4 to get number of header bytes
+    let header_size = (vertex_count_aligned / BYTE_GROUP_SIZE).div_ceil(4);
 
-            // both control modes have access to 1/2/4 bit encoding
-            let size12 = size1.min(size2);
-            let size124 = size12.min(size4);
+    let mut est_bytes0 = header_size;
+    let mut est_bytes1 = header_size;
 
-            // each control mode has access to 0/8 bit encoding respectively
-            est_bytes0 += size124.min(size0);
-            est_bytes1 += size124.min(size8);
-        }
+    for i in (0..vertex_count_aligned).step_by(BYTE_GROUP_SIZE) {
+        // assumes `BITS_V1` = [0, 1, 2, 4, 8] for performance
+        let size0 = encode_bytes_group_measure(&buffer[i..], 0);
+        let size1 = encode_bytes_group_measure(&buffer[i..], 1);
+        let size2 = encode_bytes_group_measure(&buffer[i..], 2);
+        let size4 = encode_bytes_group_measure(&buffer[i..], 4);
+        let size8 = encode_bytes_group_measure(&buffer[i..], 8);
 
-        // pick shortest control entry but prefer literal encoding
-        if est_bytes0 < vertex_count || est_bytes1 < vertex_count {
-            if est_bytes0 < est_bytes1 { 0 } else { 1 }
-        } else {
-            3
-        }
+        // both control modes have access to 1/2/4 bit encoding
+        let size12 = size1.min(size2);
+        let size124 = size12.min(size4);
+
+        // each control mode has access to 0/8 bit encoding respectively
+        est_bytes0 += size124.min(size0);
+        est_bytes1 += size124.min(size8);
+    }
+
+    // pick shortest control entry but prefer literal encoding
+    if est_bytes0 < vertex_count || est_bytes1 < vertex_count {
+        if est_bytes0 < est_bytes1 { 0 } else { 1 }
     } else {
-        // 1248 encoding
-        1
+        3 // literal encoding
     }
 }
 
