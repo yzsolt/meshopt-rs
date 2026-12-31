@@ -45,27 +45,32 @@ macro_rules! decode_filter_oct_scalar_impl {
 }
 
 fn decode_filter_quat_scalar<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
-    let scale = 1.0 / 2.0f32.sqrt();
+    let scale = 32767.0 / 2.0f32.sqrt();
 
     for q in data {
         // recover scale from the high byte of the component
         let sf = q[3] as i16 as i32 | 3;
-        let ss = scale / sf as f32;
+        let s = sf as f32;
 
-        // convert x/y/z to [-1..1] (scaled...)
-        let x = q[0] as i16 as f32 * ss;
-        let y = q[1] as i16 as f32 * ss;
-        let z = q[2] as i16 as f32 * ss;
+        // convert x/y/z to floating point (unscaled! implied scale of 1/sqrt(2.0) * 1/sf)
+        let x = q[0] as i16 as f32;
+        let y = q[1] as i16 as f32;
+        let z = q[2] as i16 as f32;
 
-        // reconstruct w as a square root; we clamp to 0.0 to avoid NaN due to precision errors
-        let ww = 1.0 - x * x - y * y - z * z;
+        // reconstruct w as a square root (unscaled); we clamp to 0.0 to avoid NaN due to precision errors
+        let ws = s * s;
+        let ww = ws * 2.0 - x * x - y * y - z * z;
         let w = ww.max(0.0).sqrt();
 
+        // compute final scale; note that all computations above are unscaled
+        // we need to divide by sf to get out of fixed point, divide by sqrt(2) to renormalize and multiply by 32767 to get to int16 range
+        let ss = scale / s;
+
         // rounded signed float->int
-        let xf = (x * 32767.0 + if x >= 0.0 { 0.5 } else { -0.5 }) as i32;
-        let yf = (y * 32767.0 + if y >= 0.0 { 0.5 } else { -0.5 }) as i32;
-        let zf = (z * 32767.0 + if z >= 0.0 { 0.5 } else { -0.5 }) as i32;
-        let wf = (w * 32767.0 + 0.5) as i32;
+        let xf = (x * ss + if x >= 0.0 { 0.5 } else { -0.5 }) as i32;
+        let yf = (y * ss + if y >= 0.0 { 0.5 } else { -0.5 }) as i32;
+        let zf = (z * ss + if z >= 0.0 { 0.5 } else { -0.5 }) as i32;
+        let wf = (w * ss + 0.5) as i32;
 
         let qc = (q[3] & 3) as usize;
 
