@@ -960,7 +960,7 @@ fn quadric_solve(q: &Quadric, gv: &QuadricGrad) -> Option<Vector3> {
     let (a10, a20, a21) = (q.a10, q.a20, q.a21);
     let (x0, x1, x2) = (-q.b0, -q.b1, -q.b2);
 
-    let eps = 1e-7 * q.w;
+    let eps = 1e-6 * q.w;
 
     // LDL decomposition: A = LDL^T
     let d0 = a00;
@@ -1274,6 +1274,29 @@ fn has_triangle_flips_at(adjacency: &EdgeAdjacency, vertex_positions: &[Vector3]
     }
 
     false
+}
+
+fn get_neighborhood_radius(adjacency: &EdgeAdjacency, vertex_positions: &[Vector3], i0: usize) -> f32 {
+    let v0 = &vertex_positions[i0];
+
+    let start = adjacency.offsets[i0] as usize;
+    let end = adjacency.offsets[i0 + 1] as usize;
+    let edges = &adjacency.data[start..end];
+
+    let mut result = 0.0f32;
+
+    for edge in edges {
+        let va = &vertex_positions[edge.next as usize];
+        let vb = &vertex_positions[edge.prev as usize];
+
+        let da = (va.x - v0.x) * (va.x - v0.x) + (va.y - v0.y) * (va.y - v0.y) + (va.z - v0.z) * (va.z - v0.z);
+        let db = (vb.x - v0.x) * (vb.x - v0.x) + (vb.y - v0.y) * (vb.y - v0.y) + (vb.z - v0.z) * (vb.z - v0.z);
+
+        result = result.max(da);
+        result = result.max(db);
+    }
+
+    result.sqrt()
 }
 
 fn bound_edge_collapses(adjacency: &EdgeAdjacency, index_count: usize, vertex_kind: &[VertexKind]) -> usize {
@@ -1727,7 +1750,7 @@ fn solve_quadrics<const ATTR_COUNT: usize>(
     vertex_update: &[bool],
 ) {
     #[cfg(feature = "trace")]
-    let mut stats = [0usize; 4];
+    let mut stats = [0usize; 5];
 
     for i in 0..vertex_positions.len() {
         if !vertex_update[i] {
@@ -1754,8 +1777,14 @@ fn solve_quadrics<const ATTR_COUNT: usize>(
             stats[0] += 1;
         }
 
+        let vp = vertex_positions[i];
+
         let mut q = vertex_quadrics[i];
         let mut gv = QuadricGrad::default();
+
+        // add a point quadric for regularization to stabilize the solution
+        let r = Quadric::from_point(vp.x, vp.y, vp.z, q.w * 1e-4);
+        q += r;
 
         if ATTR_COUNT > 0 {
             // optimal point simultaneously minimizes attribute quadrics for all wedges
@@ -1779,29 +1808,44 @@ fn solve_quadrics<const ATTR_COUNT: usize>(
         let Some(p) = quadric_solve(&q, &gv) else {
             #[cfg(feature = "trace")]
             {
-                stats[1] += 1;
+                stats[2] += 1;
             }
             continue;
         };
 
-        if has_triangle_flips_at(adjacency, vertex_positions, i, &p) {
+        // reject updates that move the vertex too far from its neighborhood
+        // this detects and fixes most cases when the quadric is not well-defined
+        let nr = get_neighborhood_radius(adjacency, vertex_positions, i);
+        let dp = (p.x - vp.x) * (p.x - vp.x) + (p.y - vp.y) * (p.y - vp.y) + (p.z - vp.z) * (p.z - vp.z);
+
+        if dp > nr * nr {
             #[cfg(feature = "trace")]
             {
-                stats[2] += 1;
+                stats[3] += 1;
             }
             continue;
         }
 
+        // reject updates that would flip a neighboring triangle, as we do for edge collapse
+        if has_triangle_flips_at(adjacency, vertex_positions, i, &p) {
+            #[cfg(feature = "trace")]
+            {
+                stats[4] += 1;
+            }
+            continue;
+        }
+
+        #[cfg(feature = "trace")]
+        {
+            stats[1] += 1;
+        }
         vertex_positions[i] = p;
     }
 
     #[cfg(feature = "trace")]
     println!(
-        "updated {}/{} positions; failed solve {} flip {}",
-        stats[0] - stats[1] - stats[2],
-        stats[0],
-        stats[1],
-        stats[2]
+        "updated {}/{} positions; failed solve {} bounds {} flip {}",
+        stats[1], stats[0], stats[2], stats[3], stats[4]
     );
 
     if ATTR_COUNT == 0 {
