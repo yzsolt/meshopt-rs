@@ -1,0 +1,356 @@
+//! Encodes and decodes meshlet data
+
+use super::DecodeError;
+
+type EdgeFifo8 = [[u32; 2]; 8];
+
+const DEFAULT_EDGE_FIFO8: EdgeFifo8 = [[u32::MAX; 2]; 8];
+
+fn rotate_triangle(a: u32, b: u32, c: u32) -> usize {
+    if a > b && a > c {
+        1
+    } else if b > c {
+        2
+    } else {
+        0
+    }
+}
+
+fn get_edge_fifo8(fifo: &EdgeFifo8, a: u32, b: u32, c: u32, offset: usize) -> i32 {
+    for i in 0..8 {
+        let index = offset.wrapping_sub(1 + i) & 7;
+
+        let [e0, e1] = fifo[index];
+
+        let i = i as i32;
+
+        if e0 == a && e1 == b {
+            return (i << 2) | 0;
+        }
+        if e0 == b && e1 == c {
+            return (i << 2) | 1;
+        }
+        if e0 == c && e1 == a {
+            return (i << 2) | 2;
+        }
+    }
+
+    -1
+}
+
+fn push_edge_fifo8(fifo: &mut EdgeFifo8, a: u32, b: u32, offset: &mut usize) {
+    fifo[*offset] = [a, b];
+    *offset = (*offset + 1) & 7;
+}
+
+fn encode_triangles(codes: &mut [u8], extra: &mut [u8], triangles: &[u8]) -> usize {
+    let mut edgefifo = DEFAULT_EDGE_FIFO8;
+
+    let mut edgefifooffset = 0;
+
+    let mut next = 0;
+
+    // 4-bit triangle codes give us 16 options that we use as follows:
+    // 3*2 edge reuse (2 edges * 3 last triangles) * 2 next/explicit = 12 options
+    // 4 remaining options = next bits; 000, 001, 011, 111.
+    // triangles are rotated to make next bits line up.
+    codes.fill(0);
+
+    const ROTATIONS: [usize; 5] = [0, 1, 2, 0, 1];
+
+    let mut offset = 0;
+
+    let mut push_extra = |v: u32| {
+        extra[offset] = v as u8;
+        offset += 1;
+    };
+
+    for (i, tri) in triangles.as_chunks::<3>().0.iter().enumerate() {
+        let tri = tri.map(u32::from);
+
+        let fer = get_edge_fifo8(&edgefifo, tri[0], tri[1], tri[2], edgefifooffset);
+
+        if fer >= 0 && (fer >> 2) < 6 {
+            // note: get_edge_fifo8 implicitly rotates triangles by matching a/b to existing edge
+            let order = &ROTATIONS[(fer & 3) as usize..];
+
+            let a = tri[order[0]];
+            let b = tri[order[1]];
+            let c = tri[order[2]];
+
+            let fec = c != next;
+            next += !fec as u32;
+
+            let code = (fer >> 2) as u8 * 2 + fec as u8;
+
+            codes[i / 2] |= code << ((i & 1) * 4);
+
+            if fec {
+                push_extra(c);
+            }
+
+            push_edge_fifo8(&mut edgefifo, c, b, &mut edgefifooffset);
+            push_edge_fifo8(&mut edgefifo, a, c, &mut edgefifooffset);
+        } else {
+            // rotate triangles to minimize the need for extra vertices
+            let rotation = rotate_triangle(tri[0], tri[1], tri[2]);
+            let order = &ROTATIONS[rotation..];
+
+            let a = tri[order[0]];
+            let b = tri[order[1]];
+            let c = tri[order[2]];
+
+            // fe must be continuous: once a vertex is encoded with next, further vertices must also be encoded with next
+            let fea = !(a == next && b == next + 1 && c == next + 2);
+            next += !fea as u32;
+            let feb = !(b == next && c == next + 1);
+            next += !feb as u32;
+            let fec = c != next;
+            next += !fec as u32;
+
+            assert!(fea || !feb);
+            assert!(feb || !fec);
+
+            let code = 12 + (fea as u8 + feb as u8 + fec as u8);
+
+            codes[i / 2] |= code << ((i & 1) * 4);
+
+            if fea {
+                push_extra(a);
+            }
+            if feb {
+                push_extra(b);
+            }
+            if fec {
+                push_extra(c);
+            }
+
+            push_edge_fifo8(&mut edgefifo, c, b, &mut edgefifooffset);
+            push_edge_fifo8(&mut edgefifo, a, c, &mut edgefifooffset);
+        }
+    }
+
+    offset
+}
+
+fn encode_vertices(ctrl: &mut [u8], data: &mut [u8], vertices: &[u32]) -> usize {
+    // grouped varint, 2 bit per value to indicate 0/1/2/4 byte deltas
+    ctrl.fill(0);
+
+    let mut offset = 0;
+
+    let mut last: u32 = 0;
+
+    for (i, vertex) in vertices.iter().enumerate() {
+        let d = vertex.wrapping_sub(last).wrapping_sub(1);
+        let v = (d << 1) ^ ((d as i32) >> 31) as u32;
+
+        // 0/1/2/4 bytes per value
+        let code = match v {
+            0 => 0,
+            1..256 => 1,
+            256..65536 => 2,
+            _ => 3,
+        };
+        let length = if code == 3 { 4 } else { code };
+
+        data[offset..offset + length].copy_from_slice(&v.to_le_bytes()[..length]);
+        offset += length;
+
+        ctrl[i / 4] |= (code as u8) << ((i % 4) * 2);
+
+        last = *vertex;
+    }
+
+    offset
+}
+
+/// Decodes `triangles` using `buffer[extra..]`, returns the offset of the first byte that wasn't read.
+fn decode_triangles(
+    triangles: &mut [u32],
+    codes: &[u8],
+    buffer: &[u8],
+    mut extra: usize,
+    bound: usize,
+) -> Result<usize, DecodeError> {
+    let mut next: u32 = 0;
+    let mut fifo = [0u32; 3]; // two edge fifo entries in one uint: 0xcbac
+
+    // branchlessly read next or extra vertex and advance offsets
+    let mut read_next = |extra: &mut usize, ec: bool| {
+        let e = buffer[*extra] as u32;
+        let v = if ec { e } else { next };
+        *extra += ec as usize;
+        next += !ec as u32;
+        v
+    };
+
+    for (i, triangle) in triangles.iter_mut().enumerate() {
+        if extra > bound {
+            return Err(DecodeError::UnexpectedEof);
+        }
+
+        let code = ((codes[i / 2] >> ((i & 1) * 4)) & 0xF) as usize;
+
+        let tri = if code < 12 {
+            // reuse
+            let mut edge = fifo[code / 4];
+            edge >>= (code << 3) & 16; // shift by 16 if bit 1 is set (odd edge for each triangle)
+
+            // 0-1 extra vertices
+            let c = read_next(&mut extra, code & 1 != 0);
+
+            // repack triangle into edge format (0xcbac)
+            ((edge & 0xff) << 16) | (edge & 0xff00) | c | (c << 24)
+        } else {
+            // restart
+            let fea = code > 12;
+            let feb = code > 13;
+            let fec = code > 14;
+
+            // 0-3 extra vertices
+            let a = read_next(&mut extra, fea);
+            let b = read_next(&mut extra, feb);
+            let c = read_next(&mut extra, fec);
+
+            // repack triangle into edge format (0xcbac)
+            c | (a << 8) | (b << 16) | (c << 24)
+        };
+
+        // output triangle is stored without extra edge vertex (0xcbac => 0xcba)
+        *triangle = tri >> 8;
+
+        fifo[2] = fifo[1];
+        fifo[1] = fifo[0];
+        fifo[0] = tri;
+    }
+
+    Ok(extra)
+}
+
+/// Decodes `vertices` using `buffer[data..]`, returns the offset of the first byte that wasn't read.
+fn decode_vertices(
+    vertices: &mut [u32],
+    ctrl: &[u8],
+    buffer: &[u8],
+    mut data: usize,
+    bound: usize,
+) -> Result<usize, DecodeError> {
+    let mut last: u32 = 0;
+
+    const MASKS: [u32; 4] = [0, 0xff, 0xffff, 0xffffffff];
+    const LENGTHS: [usize; 4] = [0, 1, 2, 4];
+
+    for (i, vertex) in vertices.iter_mut().enumerate() {
+        if data > bound {
+            return Err(DecodeError::UnexpectedEof);
+        }
+
+        let code = ((ctrl[i / 4] >> ((i % 4) * 2)) & 3) as usize;
+
+        // branchlessly read up to 4 bytes
+        let v = u32::from_le_bytes(buffer[data..data + 4].try_into().unwrap()) & MASKS[code];
+
+        // unzigzag + 1
+        let d = (v >> 1) ^ (v & 1).wrapping_neg();
+        let r = last.wrapping_add(d).wrapping_add(1);
+
+        *vertex = r;
+
+        data += LENGTHS[code];
+        last = r;
+    }
+
+    Ok(data)
+}
+
+/// Returns worst case size requirement for [encode_meshlet].
+pub fn encode_meshlet_bound(max_vertices: usize, max_triangles: usize) -> usize {
+    let codes_size = max_triangles.div_ceil(2);
+    let extra_size = max_triangles * 3;
+
+    let ctrl_size = max_vertices.div_ceil(4);
+    let data_size = max_vertices * 4;
+
+    let gap_size = 16usize.saturating_sub(codes_size + ctrl_size);
+
+    codes_size + extra_size + ctrl_size + data_size + gap_size
+}
+
+/// Experimental: Meshlet encoder (work in progress; data format and APIs are subject to change)
+pub fn encode_meshlet(buffer: &mut [u8], vertices: &[u32], triangles: &[u8]) -> Option<usize> {
+    assert!(triangles.len().is_multiple_of(3));
+
+    let vertex_count = vertices.len();
+    let triangle_count = triangles.len() / 3;
+
+    assert!(triangle_count <= 256 && vertex_count <= 256);
+
+    // 4 bits per triangle + up to three bytes of extra data
+    let mut codes = [0u8; 256 / 2];
+    let mut extra = [0u8; 256 * 3];
+    let codes_size = triangle_count.div_ceil(2);
+    let extra_size = encode_triangles(&mut codes[..codes_size], &mut extra, triangles);
+
+    // 2 bits per vertex + up to 4 bytes of actual data
+    let mut ctrl = [0u8; 256 / 4];
+    let mut data = [0u8; 256 * 4];
+    let ctrl_size = vertex_count.div_ceil(4);
+    let data_size = encode_vertices(&mut ctrl[..ctrl_size], &mut data, vertices);
+
+    // we need to ensure that up to 16 bytes after extra+data are available for SIMD decoding
+    // to minimize overhead, we place fixed-size codes+control at the end of the buffer
+    let gap_size = 16usize.saturating_sub(codes_size + ctrl_size);
+
+    let result = codes_size + extra_size + ctrl_size + data_size + gap_size;
+
+    if result > buffer.len() {
+        return None;
+    }
+
+    // variable-size data first
+    let (dst, buffer) = buffer.split_at_mut(data_size);
+    dst.copy_from_slice(&data[..data_size]);
+    let (dst, buffer) = buffer.split_at_mut(extra_size);
+    dst.copy_from_slice(&extra[..extra_size]);
+
+    // gap (for accelerated decoding) separates variable-size and fixed-size data
+    let (dst, buffer) = buffer.split_at_mut(gap_size);
+    dst.fill(0);
+
+    // fixed-size data last; it can be located from buffer end during decoding
+    let (dst, buffer) = buffer.split_at_mut(codes_size);
+    dst.copy_from_slice(&codes[..codes_size]);
+    buffer[..ctrl_size].copy_from_slice(&ctrl[..ctrl_size]);
+
+    Some(result)
+}
+
+/// Experimental: Meshlet decoder (work in progress; data format and APIs are subject to change)
+pub fn decode_meshlet(vertices: &mut [u32], triangles: &mut [u32], buffer: &[u8]) -> Result<(), DecodeError> {
+    // layout must match encoding
+    let codes_size = triangles.len().div_ceil(2);
+    let ctrl_size = vertices.len().div_ceil(4);
+    let gap_size = 16usize.saturating_sub(codes_size + ctrl_size);
+
+    if buffer.len() < codes_size + ctrl_size + gap_size {
+        return Err(DecodeError::UnexpectedEof);
+    }
+
+    let end = buffer.len();
+    let ctrl = end - ctrl_size;
+    let codes = ctrl - codes_size;
+
+    // gap ensures we have at least 16 bytes available after bound; this allows decoders to over-read safely
+    let bound = codes - gap_size;
+    assert!(bound + 16 <= buffer.len());
+
+    let data = decode_vertices(vertices, &buffer[ctrl..], buffer, 0, bound)?;
+    let data = decode_triangles(triangles, &buffer[codes..], buffer, data, bound)?;
+
+    if data == bound {
+        Ok(())
+    } else {
+        Err(DecodeError::ExtraBytes)
+    }
+}

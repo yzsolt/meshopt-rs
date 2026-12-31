@@ -60,6 +60,8 @@ normalize() {
         -e 's/[0-9.]+ msec/_ msec/g' \
         -e 's/([0-9.]+|inf) GB\/s/_ GB\/s/g' \
         -e 's/post-deflate [0-9.]+/post-deflate _/g' \
+        -e 's/post-deflate: [0-9]+ bytes\/meshlet, [0-9.]+/post-deflate: _ bytes\/meshlet, _/' \
+        -e 's/([0-9.]+|inf)B tri\/sec, [0-9.]+ ns/_B tri\/sec, _ ns/' \
         "$1"
 }
 
