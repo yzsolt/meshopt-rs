@@ -417,7 +417,7 @@ where
 
             // note: this is the most common path in the entire decoder
             // inside this if we try to stay branchless (by using cmov/etc.) since these aren't predictable
-            if fec < fecmax {
+            let c = if fec < fecmax {
                 // fifo reads are wrapped around 16 entry buffer
                 let cf = vertexfifo[(vertexfifooffset.wrapping_sub(fec + 1)) & 15];
                 let c = if fec == 0 { next } else { cf };
@@ -425,14 +425,10 @@ where
                 let fec0 = fec == 0;
                 next += fec0 as u32;
 
-                // output triangle
-                write_triangle(dst, a, b, c);
-
-                // push vertex/edge fifo must match the encoding step *exactly* otherwise the data will not be decoded correctly
+                // push vertex fifo must match the encoding step *exactly* otherwise the data will not be decoded correctly
                 push_vertex_fifo(&mut vertexfifo, c, &mut vertexfifooffset, Some(fec0));
 
-                push_edge_fifo(&mut edgefifo, c, b, &mut edgefifooffset);
-                push_edge_fifo(&mut edgefifo, a, c, &mut edgefifooffset);
+                c
             } else {
                 // fec - (fec ^ 3) decodes 13, 14 into -1, 1
                 // note that we need to update the last index since free indices are delta-encoded
@@ -443,15 +439,18 @@ where
                 };
                 last = c;
 
-                // output triangle
-                write_triangle(dst, a, b, c);
-
                 // push vertex/edge fifo must match the encoding step *exactly* otherwise the data will not be decoded correctly
                 push_vertex_fifo(&mut vertexfifo, c, &mut vertexfifooffset, None);
 
-                push_edge_fifo(&mut edgefifo, c, b, &mut edgefifooffset);
-                push_edge_fifo(&mut edgefifo, a, c, &mut edgefifooffset);
-            }
+                c
+            };
+
+            // push edge fifo must match the encoding step *exactly* otherwise the data will not be decoded correctly
+            push_edge_fifo(&mut edgefifo, c, b, &mut edgefifooffset);
+            push_edge_fifo(&mut edgefifo, a, c, &mut edgefifooffset);
+
+            // output triangle
+            write_triangle(dst, a, b, c);
         } else {
             // fast path: read codeaux from the table
             if codetri < 0xfe {
@@ -611,6 +610,36 @@ mod test {
 
         assert!(decode_index_buffer(&mut decoded, &INDEX_DATA_V1).is_ok());
         assert_eq!(decoded, INDEX_BUFFER_TRICKY);
+    }
+
+    #[test]
+    fn test_decode_index_v1_more() {
+        const INPUT: [u8; 27] = [
+            0xe1, 0xf0, 0x10, 0xfe, 0xff, 0xf0, 0x0c, 0xff, 0x02, 0x02, 0x02, 0x00, 0x76, 0x87, 0x56, 0x67, 0x78, 0xa9,
+            0x86, 0x65, 0x89, 0x68, 0x98, 0x01, 0x69, 0x00, 0x00,
+        ];
+
+        const IB: [u32; 12] = [0, 1, 2, 2, 1, 3, 4, 6, 5, 7, 8, 9];
+
+        let mut decoded: [u32; IB.len()] = Default::default();
+
+        assert!(decode_index_buffer(&mut decoded, &INPUT).is_ok());
+        assert_eq!(decoded, IB);
+    }
+
+    #[test]
+    fn test_decode_index_v1_three_edges() {
+        const INPUT: [u8; 21] = [
+            0xe1, 0xf0, 0x20, 0x30, 0x40, 0x00, 0x76, 0x87, 0x56, 0x67, 0x78, 0xa9, 0x86, 0x65, 0x89, 0x68, 0x98, 0x01,
+            0x69, 0x00, 0x00,
+        ];
+
+        const IB: [u32; 12] = [0, 1, 2, 1, 0, 3, 2, 1, 4, 0, 2, 5];
+
+        let mut decoded: [u32; IB.len()] = Default::default();
+
+        assert!(decode_index_buffer(&mut decoded, &INPUT).is_ok());
+        assert_eq!(decoded, IB);
     }
 
     #[test]
