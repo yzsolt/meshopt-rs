@@ -279,17 +279,17 @@ where
 {
     let mut mesh_centroid = [0.0; 3];
 
-    for index in indices {
-        let p = vertices[*index as usize].pos();
+    for vertex in vertices {
+        let p = vertex.pos();
 
         mesh_centroid[0] += p[0];
         mesh_centroid[1] += p[1];
         mesh_centroid[2] += p[2];
     }
 
-    mesh_centroid[0] /= indices.len() as f32;
-    mesh_centroid[1] /= indices.len() as f32;
-    mesh_centroid[2] /= indices.len() as f32;
+    mesh_centroid[0] /= vertices.len() as f32;
+    mesh_centroid[1] /= vertices.len() as f32;
+    mesh_centroid[2] /= vertices.len() as f32;
 
     for (cluster_idx, cluster_begin) in clusters.iter().enumerate() {
         let cluster_end = if let Some(begin) = clusters.get(cluster_idx + 1) {
