@@ -554,6 +554,242 @@ fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reord
     );
 }
 
+#[cfg(feature = "experimental")]
+fn write_bits(data: &mut Vec<u8>, acc: &mut u32, acc_bits: &mut u32, value: u32, bits: u32) {
+    assert!(value < (1 << bits));
+    assert!(*acc_bits + bits <= 32);
+
+    *acc |= value << *acc_bits;
+    *acc_bits += bits;
+
+    while *acc_bits >= 8 {
+        data.push((*acc & 0xff) as u8);
+        *acc >>= 8;
+        *acc_bits -= 8;
+    }
+}
+
+#[cfg(feature = "experimental")]
+fn encode_meshlets_dxr(mesh: &Mesh, max_triangles: usize, min_exp: i32, level: u32) {
+    // split mesh into clusters, optimized for RT
+    let min_triangles = max_triangles / 4;
+    let max_vertices = 256;
+    let fill_weight = 0.25;
+    let max_meshlets = build_meshlets_bound(mesh.indices.len(), max_vertices, min_triangles);
+
+    let mut shadow_indices = vec![0u32; mesh.indices.len()];
+    let position_stream = Stream::from_slice_with_subset(&mesh.vertices, 0..std::mem::size_of::<f32>() * 3);
+    generate_shadow_index_buffer(&mut shadow_indices, &mesh.indices, &position_stream);
+
+    let mut meshlets = vec![Meshlet::default(); max_meshlets];
+    let mut meshlet_vertices = vec![0u32; mesh.indices.len()];
+    let mut meshlet_triangles = vec![0u8; mesh.indices.len()];
+
+    let size = build_meshlets_spatial(
+        &mut meshlets,
+        &mut meshlet_vertices,
+        &mut meshlet_triangles,
+        &shadow_indices,
+        &mesh.vertices,
+        max_vertices,
+        min_triangles,
+        max_triangles,
+        fill_weight,
+    );
+    meshlets.truncate(size);
+
+    if let Some(last) = meshlets.last() {
+        // this is an example of how to trim the vertex/triangle arrays when copying data out to GPU storage
+        meshlet_vertices.truncate((last.vertex_offset + last.vertex_count) as usize);
+        meshlet_triangles.truncate((last.triangle_offset + last.triangle_count * 3) as usize);
+    }
+
+    // optimize each meshlet for locality; this is critical for good compression
+    for meshlet in &meshlets {
+        optimize_meshlet_level(
+            meshlet.vertices_mut(&mut meshlet_vertices),
+            meshlet.triangles_mut(&mut meshlet_triangles),
+            level,
+        );
+    }
+
+    // compute shared exponent per mesh:
+    // - must be at most min_exp which should be set to maximum required precision (e.g. -10 for 1mm accuracy given metric units)
+    // - must accommodate each cluster to fit into Compressed1 DXR encoding (16-bit offsets from 24-bit anchors)
+    // note, for DGF parity min_exp should be set based on mesh AABB; we do not do this as we do not consider this rigorous.
+    let mut exponent = min_exp;
+
+    for meshlet in &meshlets {
+        let mut minv = [f32::MAX; 3];
+        let mut maxv = [-f32::MAX; 3];
+
+        for v in meshlet.vertices(&meshlet_vertices) {
+            let p = &mesh.vertices[*v as usize].p;
+
+            for k in 0..3 {
+                minv[k] = minv[k].min(p[k]);
+                maxv[k] = maxv[k].max(p[k]);
+            }
+        }
+
+        let cexp = compute_position_exponent(&minv, &maxv, min_exp, /* max_bits= */ 16);
+        exponent = exponent.max(cexp);
+    }
+
+    let mut packed = Vec::new();
+    let mut stats_headers = 0;
+    let mut stats_positions = 0;
+    let mut stats_topology = 0;
+
+    for meshlet in &meshlets {
+        // for each cluster, use meshopt codec for meshlet topology; will need to decode using decode_meshlet at runtime
+        let mut topology = [0u8; 1024];
+        assert!(encode_meshlet_bound(0, max_triangles) <= topology.len());
+
+        let tops = encode_meshlet(&mut topology, &[], meshlet.triangles(&meshlet_triangles)).unwrap();
+        assert!(tops > 0);
+
+        // for each cluster, positions are encoded using 24-bit anchor and up-to-16-bit offset per axis
+        let scale = 2f32.powi(exponent);
+
+        let vertices = meshlet.vertices(&meshlet_vertices);
+
+        let mut positions = [[0i32; 3]; 256];
+        let positions = &mut positions[..vertices.len()];
+        let mut anchor = [i32::MAX; 3];
+
+        for (position, v) in positions.iter_mut().zip(vertices) {
+            let p = &mesh.vertices[*v as usize].p;
+
+            for k in 0..3 {
+                position[k] = (p[k] / scale).round() as i32;
+                anchor[k] = anchor[k].min(position[k]);
+            }
+        }
+
+        // compute optimal per-cluster per-axis bit count
+        let mut bits = [1u32; 3];
+
+        for position in positions.iter() {
+            for k in 0..3 {
+                let v = position[k] - anchor[k];
+                assert!((0..(1 << 16)).contains(&v));
+
+                while v >= (1 << bits[k]) {
+                    bits[k] += 1;
+                }
+            }
+        }
+
+        // prepare cluster header: 1 word with cluster sizes, and 3 words for DXR-compatible cluster position header
+        // see https://microsoft.github.io/DirectX-Specs/d3d/Raytracing2.html#compressed1-position-encoding
+        let header = [
+            (meshlet.vertex_count - 1) | ((meshlet.triangle_count - 1) << 8) | ((tops as u32) << 16),
+            ((anchor[0] as u32) << 8) | (exponent + 127) as u32,
+            ((anchor[1] as u32) << 8) | ((bits[1] - 1) << 4) | (bits[0] - 1),
+            ((anchor[2] as u32) << 8) | (bits[2] - 1),
+        ];
+
+        // write cluster header, cluster positions, and cluster topology
+        // note: we write the data in a way that is easiest to consume for the decoding; however, for best post-deflate compression consider reordering it
+        // (by grouping headers, positions, and topology into three separate streams)
+        // maximum post-deflate compression can be achieved by interleaving the cluster position bits per axis (all X => all Y => all Z), but that requires extra decoding work
+        // this layout can be decoded using `decode_meshlet` + `copy_from_slice` when the consumer is DXR2-compatible.
+        for word in header {
+            packed.extend_from_slice(&word.to_le_bytes());
+        }
+
+        let mut acc = 0;
+        let mut acc_bits = 0;
+
+        for position in positions.iter() {
+            for k in 0..3 {
+                write_bits(
+                    &mut packed,
+                    &mut acc,
+                    &mut acc_bits,
+                    (position[k] - anchor[k]) as u32,
+                    bits[k],
+                );
+            }
+        }
+
+        if acc_bits != 0 {
+            packed.push((acc & 0xff) as u8);
+        }
+
+        packed.extend_from_slice(&topology[..tops]);
+
+        stats_headers += 4 * 4;
+        stats_positions += (vertices.len() * bits.iter().sum::<u32>() as usize).div_ceil(8);
+        stats_topology += tops;
+    }
+
+    let mbc = compress_data(&packed);
+    let tris = (mesh.indices.len() / 3) as f64;
+
+    println!(
+        "MeshletCodecDXR ({}@{}): {} meshlets, {} bytes; {:.1} bytes/triangle ({:.1} headers, {:.1} positions, {:.1} topology); post-deflate: {:.1} bytes/triangle",
+        max_triangles,
+        exponent,
+        meshlets.len(),
+        packed.len(),
+        packed.len() as f64 / tris,
+        stats_headers as f64 / tris,
+        stats_positions as f64 / tris,
+        stats_topology as f64 / tris,
+        mbc as f64 / tris,
+    );
+
+    let mut mbtime = f64::INFINITY;
+    let mut mbsize = 0;
+
+    for i in 0..10 {
+        let mut clp = [0u8; 12 + 256 * 6]; // up to 48 bits per vertex
+        let mut clt = [[0u8; 3]; 256];
+
+        let start = Instant::now();
+        let mut p = &packed[..];
+        for _ in 0..meshlets.len() {
+            // decode cluster header
+            let vertex_count = p[0] as usize + 1;
+            let triangle_count = p[1] as usize + 1;
+            let topology_size = p[2] as usize | ((p[3] as usize) << 8);
+
+            // decode DXR header to establish position size
+            let position_bitsx = (p[8] & 15) as usize + 1;
+            let position_bitsy = ((p[8] >> 4) & 15) as usize + 1;
+            let position_bitsz = (p[12] & 15) as usize + 1;
+            let position_size = (vertex_count * (position_bitsx + position_bitsy + position_bitsz)).div_ceil(8);
+
+            // copy DXR Compressed1 portion as is
+            clp[..12 + position_size].copy_from_slice(&p[4..16 + position_size]);
+            std::hint::black_box(&mut clp); // ensure the copy is not elided for benchmarking purposes
+
+            // decode topology as 3 bytes per triangle
+            let topology = &p[16 + position_size..16 + position_size + topology_size];
+            let rc = decode_meshlet::<u32, _>(&mut [], &mut clt[..triangle_count], topology);
+            assert!(rc.is_ok());
+
+            p = &p[16 + position_size + topology_size..];
+            // stats for decode throughput
+            if i == 0 {
+                mbsize += position_size + triangle_count * 3;
+            }
+        }
+
+        mbtime = mbtime.min(start.elapsed().as_secs_f64());
+    }
+
+    println!(
+        "MeshletCodecDXR ({}): decode time {:.3} msec, {:.3}B tri/sec, {:.3} GB/sec",
+        max_triangles,
+        mbtime * 1000.0,
+        tris / 1e9 / mbtime,
+        mbsize as f64 / mbtime * 1e-9,
+    );
+}
+
 fn pack_vertex(mesh: &Mesh) {
     let mut pv = vec![PackedVertex::default(); mesh.vertices.len()];
     pack_mesh(&mut pv, &mesh.vertices);
@@ -1898,6 +2134,8 @@ fn process(mesh: &Mesh) {
 
     #[cfg(feature = "experimental")]
     encode_meshlets(mesh, 64, 96, /* reorder= */ true, /* level= */ 3);
+    #[cfg(feature = "experimental")]
+    encode_meshlets_dxr(mesh, 128, /* min_exp= */ -14, /* level= */ 3);
 
     simplify_mesh(mesh, 0.2, SimplificationOptions::empty());
     simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
@@ -1926,12 +2164,12 @@ fn process(mesh: &Mesh) {
 
 #[cfg(feature = "experimental")]
 fn process_dev(mesh: &Mesh) {
-    tangents(mesh);
+    encode_meshlets_dxr(mesh, 128, /* min_exp= */ -14, /* level= */ 3);
 }
 
 #[cfg(not(feature = "experimental"))]
 fn process_dev(_mesh: &Mesh) {
-    println!("Tangent generation needs the `experimental` feature");
+    println!("Position exponent computation needs the `experimental` feature");
 }
 
 fn process_nanite(mesh: &Mesh) {
