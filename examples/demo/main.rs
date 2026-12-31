@@ -1794,46 +1794,51 @@ fn tangents(mesh: &Mesh) {
     // we show a more involved way that splits vertices with divergent tangents on the fly.
     let mut tangents = vec![[0.0f32; 4]; mesh.indices.len()];
 
-    generate_tangents(&mut tangents, Some(&mesh.indices), &mesh.vertices);
+    generate_tangents(
+        &mut tangents,
+        Some(&mesh.indices),
+        &mesh.vertices,
+        TangentOptions::empty(),
+    );
 
     let mut newvertices = vec![VertexTangent::default(); mesh.vertices.len()];
     let mut newindices = mesh.indices.clone();
-    let mut splits = vec![INVALID_INDEX; mesh.vertices.len()];
 
+    // copy positions/normals/UVs (DemoVertex has no tangent field, so we use VertexTangent)
     for (vt, v) in newvertices.iter_mut().zip(&mesh.vertices) {
         vt.p = v.p;
         vt.n = v.n;
         vt.t = v.t;
-        // leave vt.tangent as 0 as we'll fill them below
     }
 
+    // seed each vertex with one of its corner tangents; the loop below fixes any mismatches
+    for (t, index) in tangents.iter().zip(&mesh.indices) {
+        newvertices[*index as usize].tangent = *t;
+    }
+
+    let mut splits = vec![INVALID_INDEX; mesh.vertices.len()];
+
     for (t, index) in tangents.iter().zip(&mut newindices) {
-        let v = *index as usize;
+        let source = *index as usize;
+        let mut v = *index;
 
-        // initial tangent value
-        if newvertices[v].tangent[3] == 0.0 {
-            newvertices[v].tangent = *t;
-        } else if newvertices[v].tangent != *t {
-            // tangent split; we might be able to reuse previously split vertices, or might need to add a new one
-            let mut sv = splits[v];
-            while sv != INVALID_INDEX && newvertices[sv as usize].tangent != *t {
-                sv = splits[sv as usize];
-            }
-
-            // need to add a new split and chain it to the existing list
-            if sv == INVALID_INDEX {
-                sv = newvertices.len() as u32;
-                newvertices.push(VertexTangent {
-                    tangent: *t,
-                    ..newvertices[v]
-                });
-
-                splits.push(splits[v]);
-                splits[v] = sv;
-            }
-
-            *index = sv;
+        // walk the chain of split copies looking for a vertex whose tangent matches
+        while v != INVALID_INDEX && newvertices[v as usize].tangent != *t {
+            v = splits[v as usize];
         }
+
+        // no match in chain: append a new split copy with the target tangent and chain it
+        if v == INVALID_INDEX {
+            v = newvertices.len() as u32;
+            newvertices.push(VertexTangent {
+                tangent: *t,
+                ..newvertices[source]
+            });
+            splits.push(splits[source]);
+            splits[source] = v;
+        }
+
+        *index = v;
     }
 
     let duration = start.elapsed();

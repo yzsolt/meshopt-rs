@@ -9,6 +9,8 @@ use crate::hash::BuildNoopHasher;
 use crate::util::zero_inverse;
 use crate::vertex::Vertex;
 
+use bitflags::bitflags;
+
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
@@ -74,6 +76,11 @@ where
         } else {
             -1.0
         };
+
+        // treat zero area triangles as degenerate even if their UVs aren't for consistency
+        let rw = if pa == pb { 0.0 } else { rw };
+        let rw = if pa == pc { 0.0 } else { rw };
+        let rw = if pb == pc { 0.0 } else { rw };
 
         let rl = (rx * rx + ry * ry + rz * rz).sqrt();
         let rs = if rl != 0.0 { rw / rl } else { 0.0 };
@@ -214,7 +221,8 @@ fn follow2(parents: &mut [u32], mut index: u32) -> u32 {
 
 fn merge_tangent_groups(
     groups: &mut [u32],
-    groupsign: &mut [u8],
+    facegroups: &mut [u32],
+    facesign: &mut [u8],
     data: &[u32],
     indices: Option<&[u32]>,
     remap: &[u32],
@@ -222,28 +230,45 @@ fn merge_tangent_groups(
     const NEXT: [u32; 4] = [1, 2, 0, 1];
 
     for i in 0..data.len() {
-        let cib = (data[i] >> 2) * 3 + NEXT[(data[i] & 3) as usize + 0];
-        let cic = (data[i] >> 2) * 3 + NEXT[(data[i] & 3) as usize + 1];
+        let ti = data[i] >> 2;
+        let cib = ti * 3 + NEXT[(data[i] & 3) as usize + 0];
+        let cic = ti * 3 + NEXT[(data[i] & 3) as usize + 1];
 
         let nib = remap[corner_vertex(indices, cib as usize)];
         let nic = remap[corner_vertex(indices, cic as usize)];
 
         for j in (i + 1)..data.len() {
-            let cjb = (data[j] >> 2) * 3 + NEXT[(data[j] & 3) as usize + 0];
-            let cjc = (data[j] >> 2) * 3 + NEXT[(data[j] & 3) as usize + 1];
+            let tj = data[j] >> 2;
+            let cjb = tj * 3 + NEXT[(data[j] & 3) as usize + 0];
+            let cjc = tj * 3 + NEXT[(data[j] & 3) as usize + 1];
 
             let njb = remap[corner_vertex(indices, cjb as usize)];
             let njc = remap[corner_vertex(indices, cjc as usize)];
 
             // merge tangent groups if triangles are adjacent and orientations agree or either one is degenerate
-            if njb == nic || njc == nib {
-                let gi = follow2(groups, (data[i] >> 2) * 3 + (data[i] & 3)) as usize;
-                let gj = follow2(groups, (data[j] >> 2) * 3 + (data[j] & 3)) as usize;
+            if (njb == nic || njc == nib) && (facesign[ti as usize] | facesign[tj as usize]) != 3 {
+                // if either triangle is degenerate, it could have been assigned to a concrete orientation; we need to confirm that via facegroups
+                if (facesign[ti as usize] & facesign[tj as usize]) == 0 {
+                    let gti = follow2(facegroups, ti) as usize;
+                    let gtj = follow2(facegroups, tj) as usize;
 
-                // note, we track signs per group to ensure that we can't merge groups with opposite orientation through a degen bridge
-                if gi != gj && (groupsign[gi] | groupsign[gj]) != 3 {
-                    groups[gj] = gi as u32;
-                    groupsign[gi] |= groupsign[gj];
+                    // skip merge if orientations diverge; otherwise, union the groups with gti as the root
+                    if gti != gtj {
+                        if (facesign[gti] | facesign[gtj]) == 3 {
+                            continue;
+                        }
+
+                        facegroups[gtj] = gti as u32;
+                        facesign[gti] |= facesign[gtj];
+                    }
+                }
+
+                // union tangent groups for individual corners with gi as the root; the orientations must match due to facegroups check above
+                let gi = follow2(groups, ti * 3 + (data[i] & 3));
+                let gj = follow2(groups, tj * 3 + (data[j] & 3));
+
+                if gi != gj {
+                    groups[gj as usize] = gi;
                 }
             }
         }
@@ -269,6 +294,7 @@ fn accumulate_tangent_groups<V>(
     remap: &[u32],
     face_tangents: &[Tangent],
     vertices: &[V],
+    options: TangentOptions,
 ) where
     V: Vertex<5>,
 {
@@ -320,19 +346,35 @@ fn accumulate_tangent_groups<V>(
             let angle = optacos(cosa); // optacos handles clamping to [-1..1]
 
             // accumulate renormalized tangent weighted by angle
-            let w = angle * zero_inverse(sl);
+            let mut w = angle * zero_inverse(sl);
+
+            // weight larger adjacent triangles more to reduce interpolation artifacts from slivers; this deviates from reference implementation for higher quality
+            if !options.contains(TangentOptions::TangentCompatible) {
+                w *= dpl;
+            }
 
             r[0] += sx * w;
             r[1] += sy * w;
             r[2] += sz * w;
-            r[3] = t.w;
         }
+    }
+}
+
+bitflags! {
+    /// Tangent generation options
+    #[derive(Clone, Copy)]
+    pub struct TangentOptions: u32 {
+        /// Produce tangents compatible with MikkTSpace (same weighting and fallbacks) at the cost of reduced quality. Not recommended unless normal maps are baked.
+        const TangentCompatible = 1 << 0;
+
+        /// Experimental: For vertices only connected to degenerate triangles, output zero tangents instead of an arbitrary fallback.
+        const TangentZeroFallback = 1 << 1;
     }
 }
 
 /// Experimental: Generates tangent space.
 ///
-/// Computes per-corner tangent vectors following the MikkTSpace algorithm; for each corner, computes normalized tangent vector (xyz) and orientation (w, +/-1).
+/// Computes per-corner tangent vectors; for each corner, computes normalized tangent vector (xyz) and orientation (w, +/-1).
 /// Bitangent can be reconstructed via `cross(normal, tangent.xyz) * tangent.w`.
 ///
 /// To apply tangents to the mesh, either deindex and reindex it with the tangent stream, or copy tangents to existing vertex data while duplicating
@@ -345,7 +387,7 @@ fn accumulate_tangent_groups<V>(
 /// * `result`: must contain enough space for the output tangent data (one element per index, or per vertex if the input is unindexed)
 /// * `indices`: can be `None` if the input is unindexed
 /// * `vertices`: [Vertex::attrs] should return the unit normal, followed by the texture coordinates (`[nx, ny, nz, u, v]`)
-pub fn generate_tangents<V>(result: &mut [[f32; 4]], indices: Option<&[u32]>, vertices: &[V])
+pub fn generate_tangents<V>(result: &mut [[f32; 4]], indices: Option<&[u32]>, vertices: &[V], options: TangentOptions)
 where
     V: Vertex<5>,
 {
@@ -372,17 +414,19 @@ where
     // compute per-corner tangent groups: triangles adjacent to the same vertex with the same orientation are merged in strips
     let mut groups: Vec<u32> = (0..index_count as u32).collect();
 
-    // each group must only contain triangles with the same orientation; to simplify accounting we store signs as a bitmask
-    let mut groupsign = vec![0u8; index_count];
-    for (signs, t) in groupsign.as_chunks_mut::<3>().0.iter_mut().zip(&face_tangents) {
-        *signs = [(t.w > 0.0) as u8 | ((t.w < 0.0) as u8) << 1; 3];
-    }
+    // compute per-face orientation groups: degenerate triangles are merged with adjacent non-degenerate ones and inherit their orientation, stored as a bitmask
+    let mut facegroups: Vec<u32> = (0..face_count as u32).collect();
+    let mut facesign: Vec<u8> = face_tangents
+        .iter()
+        .map(|t| (t.w > 0.0) as u8 | ((t.w < 0.0) as u8) << 1)
+        .collect();
 
     for offsets in adjacency.offsets.windows(2) {
         if offsets[1] != offsets[0] {
             merge_tangent_groups(
                 &mut groups,
-                &mut groupsign,
+                &mut facegroups,
+                &mut facesign,
                 &adjacency.data[offsets[0] as usize..offsets[1] as usize],
                 indices,
                 &remap,
@@ -396,9 +440,19 @@ where
 
     // accumulate tangents into their own respective groups
     result.fill([0.0; 4]);
-    accumulate_tangent_groups(result, &groups, indices, &remap, &face_tangents, vertices);
+    accumulate_tangent_groups(result, &groups, indices, &remap, &face_tangents, vertices, options);
 
-    // finalize tangents by normalizing roots and propagating the rest
+    // finalize tangent signs for each face using facegroups
+    for (i, result) in result.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let fg = follow2(&mut facegroups, i as u32) as usize;
+        let w = if (facesign[fg] & 1) != 0 { 1.0 } else { -1.0 }; // note: if face is degenerate, we canonicalize to -1 for consistency
+
+        for r in result {
+            r[3] = w;
+        }
+    }
+
+    // finalize tangent vectors by normalizing roots and propagating the rest
     for i in 0..index_count {
         if groups[i] as usize == i {
             let r = &mut result[i];
@@ -408,14 +462,99 @@ where
             r[0] *= s;
             r[1] *= s;
             r[2] *= s;
-            r[0] = if s == 0.0 { 1.0 } else { r[0] }; // for isolated degenerate triangles, use (1, 0, 0) tangent for consistency
-            r[3] = if r[3] == 0.0 { -1.0 } else { r[3] }; // for isolated degenerate triangles, use orientation -1 for consistency
+
+            if !options.contains(TangentOptions::TangentZeroFallback) {
+                r[0] = if s == 0.0 { 1.0 } else { r[0] }; // for isolated degenerate triangles, use (1, 0, 0) tangent for consistency
+            }
         }
     }
 
     for i in 0..index_count {
         if groups[i] as usize != i {
-            result[i] = result[groups[i] as usize];
+            let [x, y, z, _] = result[groups[i] as usize]; // .w was set per face earlier
+            result[i][..3].copy_from_slice(&[x, y, z]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    struct TestVertex {
+        p: [f32; 3],
+        n: [f32; 3],
+        t: [f32; 2],
+    }
+
+    impl Vertex<5> for TestVertex {
+        fn pos(&self) -> [f32; 3] {
+            self.p
+        }
+
+        fn attrs(&self) -> [f32; 5] {
+            [self.n[0], self.n[1], self.n[2], self.t[0], self.t[1]]
+        }
+    }
+
+    fn vertex(p: [f32; 3], n: [f32; 3], t: [f32; 2]) -> TestVertex {
+        TestVertex { p, n, t }
+    }
+
+    #[test]
+    fn test_tangent_degenerate() {
+        const N: [f32; 3] = [0.0, 0.0, 1.0];
+
+        let vertices = [
+            vertex([0.0, 0.0, 0.0], N, [0.0, 0.0]),
+            vertex([1.0, 1.0, 0.0], N, [1.0, 1.0]),
+            vertex([2.0, 2.0, 0.0], N, [2.0, 2.0]),
+            vertex([-1.0, -2.0, 1.0], N, [0.0, -2.0]),
+            vertex([0.0, 1.0, 1.0], N, [1.0, 0.0]),
+            vertex([-1.0, 0.0, 0.0], N, [1.0, 0.0]),
+        ];
+
+        #[rustfmt::skip]
+        let indices = [
+            0, 3, 1, // outer, positive
+            0, 1, 2, // inner, degenerate UVs
+            1, 4, 2, // outer, positive
+            2, 5, 0, // outer, negative
+        ];
+
+        let mut tangents = [[0.0; 4]; 12];
+        generate_tangents(
+            &mut tangents,
+            Some(&indices),
+            &vertices,
+            TangentOptions::TangentCompatible,
+        );
+
+        const VX: f32 = 0.0836;
+        const VY: f32 = 0.9965;
+        const EXPECTED: [[f32; 4]; 12] = [
+            // outer, positive
+            [1.0, 0.0, 0.0, 1.0], // 0
+            [1.0, 0.0, 0.0, 1.0], // 3
+            [VX, VY, 0.0, 1.0],   // 1
+            // inner, degenerate UVs
+            [1.0, 0.0, 0.0, 1.0], // 0
+            [VX, VY, 0.0, 1.0],   // 1
+            [0.0, 1.0, 0.0, 1.0], // 2
+            // outer, positive
+            [VX, VY, 0.0, 1.0],   // 1
+            [0.0, 1.0, 0.0, 1.0], // 4
+            [0.0, 1.0, 0.0, 1.0], // 2
+            // outer, negative
+            [-1.0, 0.0, 0.0, -1.0], // 2 (split)
+            [-1.0, 0.0, 0.0, -1.0], // 5
+            [-1.0, 0.0, 0.0, -1.0], // 0 (split)
+        ];
+
+        for (tangent, expected) in tangents.iter().zip(&EXPECTED) {
+            for k in 0..4 {
+                assert!((tangent[k] - expected[k]).abs() < 1e-3);
+            }
         }
     }
 }
