@@ -1,12 +1,7 @@
-//! This is a playground for experimenting with Nanite like hierarchical clustering built on top of meshoptimizer.
-//! The code is not intended for direct production use but can serve as a reference.
-
 // For reference, see the original Nanite paper:
 // Brian Karis. Nanite: A Deep Dive. 2021
 
-use std::env;
 use std::f32::consts::PI;
-use std::time::Instant;
 
 use crate::DemoVertex;
 
@@ -17,7 +12,9 @@ use meshopt_rs::{
     },
     index::generator::generate_position_remap,
     partition::partition_clusters,
-    simplify::{SimplificationOptions, SimplificationVertexFlags, simplify_sloppy, simplify_with_attributes},
+    simplify::{
+        SimplificationOptions, SimplificationVertexFlags, simplify_scale, simplify_sloppy, simplify_with_attributes,
+    },
     vertex::Vertex,
 };
 
@@ -37,13 +34,23 @@ struct Cluster {
 }
 
 const CLUSTER_SIZE: usize = 128;
-const GROUP_SIZE: usize = 8;
+const CLUSTER_VERTICES: usize = 192;
+const GROUP_SIZE: usize = 16;
+
 const USE_LOCKS: bool = true;
 const USE_NORMALS: bool = true;
 const USE_RETRY: bool = true;
-const USE_SPATIAL: bool = false;
-const USE_PERMISSIVE_FALLBACK: bool = true;
-const USE_SLOPPY_FALLBACK: bool = false;
+const OPTIMIZE_MESHLETS: bool = true; // raster-specific
+
+const CLUSTER_SPATIAL: bool = false;
+const CLUSTER_SPLIT_FACTOR: f32 = 2.0;
+const CLUSTER_FILL_WEIGHT: f32 = 0.75;
+
+const SIMPLIFY_PERMISSIVE: bool = true;
+const SIMPLIFY_FALLBACK_PERMISSIVE: bool = false;
+const SIMPLIFY_FALLBACK_SLOPPY: bool = true;
+const SIMPLIFY_SLOPPY_ERROR_FACTOR: f32 = 2.0;
+const SIMPLIFY_RATIO: f32 = 0.5;
 const SIMPLIFY_THRESHOLD: f32 = 0.85;
 
 fn bounds(vertices: &[impl Vertex], indices: &[u32], error: f32) -> LodBounds {
@@ -97,11 +104,9 @@ fn bounds_error(
 }
 
 fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
-    const MAX_VERTICES: usize = 192; // TODO: depends on CLUSTER_SIZE, also may want to dial down for mesh shaders
+    const MAX_VERTICES: usize = CLUSTER_VERTICES;
     const MAX_TRIANGLES: usize = CLUSTER_SIZE;
     const MIN_TRIANGLES: usize = CLUSTER_SIZE / 3;
-    const SPLIT_FACTOR: f32 = 2.0;
-    const FILL_WEIGHT: f32 = 0.75;
 
     let max_meshlets = build_meshlets_bound(indices.len(), MAX_VERTICES, MIN_TRIANGLES);
 
@@ -109,7 +114,7 @@ fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
     let mut meshlet_vertices = vec![0u32; indices.len()];
     let mut meshlet_triangles = vec![0u8; indices.len()];
 
-    let count = if USE_SPATIAL {
+    let count = if CLUSTER_SPATIAL {
         build_meshlets_spatial(
             &mut meshlets,
             &mut meshlet_vertices,
@@ -119,7 +124,7 @@ fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
             MAX_VERTICES,
             MIN_TRIANGLES,
             MAX_TRIANGLES,
-            FILL_WEIGHT,
+            CLUSTER_FILL_WEIGHT,
         )
     } else {
         build_meshlets_flex(
@@ -132,7 +137,7 @@ fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
             MIN_TRIANGLES,
             MAX_TRIANGLES,
             0.0,
-            SPLIT_FACTOR,
+            CLUSTER_SPLIT_FACTOR,
         )
     };
     meshlets.truncate(count);
@@ -140,10 +145,12 @@ fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
     let mut clusters = vec![Cluster::default(); meshlets.len()];
 
     for (meshlet, cluster) in meshlets.iter().zip(clusters.iter_mut()) {
-        optimize_meshlet(
-            meshlet.vertices_mut(&mut meshlet_vertices),
-            meshlet.triangles_mut(&mut meshlet_triangles),
-        );
+        if OPTIMIZE_MESHLETS {
+            optimize_meshlet(
+                meshlet.vertices_mut(&mut meshlet_vertices),
+                meshlet.triangles_mut(&mut meshlet_triangles),
+            );
+        }
 
         // note: for now we discard meshlet-local indices; they are valuable for shader code so in the future we should bring them back
         let index_count = meshlet.triangle_count as usize * 3;
@@ -235,6 +242,67 @@ fn lock_boundary(locks: &mut [SimplificationVertexFlags], groups: &[Vec<i32>], c
     }
 }
 
+#[derive(Clone, Default)]
+struct SloppyVertex {
+    p: [f32; 3],
+    id: u32,
+}
+
+impl Vertex for SloppyVertex {
+    fn pos(&self) -> [f32; 3] {
+        self.p
+    }
+}
+
+fn simplify_fallback(
+    vertices: &[impl Vertex],
+    indices: &[u32],
+    locks: Option<&[SimplificationVertexFlags]>,
+    target_count: usize,
+    error: Option<&mut f32>,
+) -> Vec<u32> {
+    let mut subset = vec![SloppyVertex::default(); indices.len()];
+    let mut subset_locks = vec![SimplificationVertexFlags::empty(); indices.len()];
+
+    let mut lod = vec![0u32; indices.len()];
+
+    // deindex the mesh subset to avoid calling simplify_sloppy on the entire vertex buffer (which is prohibitively expensive without sparsity)
+    for (i, v) in indices.iter().enumerate() {
+        subset[i].p = vertices[*v as usize].pos();
+        subset[i].id = *v;
+
+        if let Some(locks) = locks {
+            subset_locks[i] = locks[*v as usize];
+        }
+        lod[i] = i as u32;
+    }
+
+    let subset_indices = lod.clone();
+    let mut result_error = 0.0;
+    let size = simplify_sloppy(
+        &mut lod,
+        &subset_indices,
+        &subset,
+        Some(&subset_locks),
+        target_count,
+        f32::MAX,
+        Some(&mut result_error),
+    );
+    lod.truncate(size);
+
+    // convert error to absolute and scale it up to account for extra visual quality degradation
+    if let Some(error) = error {
+        *error = result_error * (simplify_scale(&subset) * SIMPLIFY_SLOPPY_ERROR_FACTOR);
+    }
+
+    // restore original vertex indices
+    for v in &mut lod {
+        *v = subset[*v as usize].id;
+    }
+
+    lod
+}
+
 fn simplify2<V>(
     vertices: &[V],
     indices: &[u32],
@@ -245,15 +313,16 @@ fn simplify2<V>(
 where
     V: Vertex<0> + Vertex<3>,
 {
-    if target_count > indices.len() {
-        return indices.to_vec();
-    }
+    assert!(target_count <= indices.len());
 
     let mut lod = vec![0u32; indices.len()];
 
     let mut options = SimplificationOptions::SimplifySparse | SimplificationOptions::SimplifyErrorAbsolute;
     if locks.is_none() {
         options |= SimplificationOptions::SimplifyLockBorder;
+    }
+    if SIMPLIFY_PERMISSIVE {
+        options |= SimplificationOptions::SimplifyPermissive;
     }
 
     let normal_weight = if USE_NORMALS { 0.5 } else { 0.0 };
@@ -272,7 +341,7 @@ where
     );
     lod.truncate(size);
 
-    if lod.len() > target_count && USE_PERMISSIVE_FALLBACK {
+    if lod.len() > target_count && !SIMPLIFY_PERMISSIVE && SIMPLIFY_FALLBACK_PERMISSIVE {
         lod.resize(indices.len(), 0);
         let size = simplify_with_attributes::<_, 3>(
             &mut lod,
@@ -288,20 +357,15 @@ where
         lod.truncate(size);
     }
 
-    if lod.len() > target_count && USE_SLOPPY_FALLBACK {
-        lod.resize(indices.len(), 0);
-        let size = simplify_sloppy(&mut lod, indices, vertices, locks, target_count, f32::MAX, error);
-        lod.truncate(size);
+    // while it's possible to call simplify_sloppy directly, it doesn't support sparsity or absolute error, so we need to do some extra work
+    if lod.len() > target_count && SIMPLIFY_FALLBACK_SLOPPY {
+        lod = simplify_fallback(vertices, indices, locks, target_count, error);
     }
 
     lod
 }
 
 pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
-    if let Ok(fill_weight) = env::var("CLRT") {
-        return clrt(vertices, indices, fill_weight.parse().unwrap_or(0.0));
-    }
-
     let mut depth = 0;
     let mut locks = vec![SimplificationVertexFlags::empty(); vertices.len()];
 
@@ -310,7 +374,7 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
     generate_position_remap(&mut remap, vertices);
 
     // set up protect bits on UV seams for permissive mode
-    if USE_PERMISSIVE_FALLBACK {
+    if USE_LOCKS {
         for i in 0..vertices.len() {
             let r = remap[i] as usize; // canonical vertex with the same position
 
@@ -325,11 +389,6 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
     for cluster in &mut clusters {
         cluster.self_ = bounds(vertices, &cluster.indices, 0.0);
     }
-
-    println!(
-        "ideal lod chain: {:.1} levels",
-        ((indices.len() / 3) as f64 / CLUSTER_SIZE as f64).log2()
-    );
 
     let mut pending: Vec<_> = (0..clusters.len() as i32).collect();
 
@@ -350,17 +409,13 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
 
         // every group needs to be simplified now
         for i in 0..groups.len() {
-            if groups[i].is_empty() {
-                continue; // metis shortcut
-            }
-
             let mut merged = Vec::new();
             for j in 0..groups[i].len() {
                 merged.extend_from_slice(clusters[groups[i][j] as usize].indices.as_slice());
             }
 
             // aim to reduce group size in half
-            let target_size = (merged.len() / 3) / 2 * 3;
+            let target_size = ((merged.len() / 3) as f32 * SIMPLIFY_RATIO) as usize * 3;
 
             let mut error = 0.0;
             let simplified = simplify2(
@@ -402,7 +457,12 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
             }
         }
 
-        dump_metrics(depth, &clusters, &groups, &remap, &locks, &retry);
+        let saho = if CLUSTER_SPATIAL {
+            sah_overhead(&clusters, &groups, vertices)
+        } else {
+            0.0
+        };
+        dump_metrics(depth, &clusters, &groups, &remap, &locks, &retry, saho);
         depth += 1;
 
         if USE_RETRY {
@@ -415,13 +475,15 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
     }
 
     let mut lowest_triangles = 0;
+    let mut lowest_clusters = 0;
     for c in &clusters {
         if c.parent.error == f32::MAX {
             lowest_triangles += c.indices.len() / 3;
+            lowest_clusters += 1;
         }
     }
 
-    println!("lowest lod: {} triangles", lowest_triangles);
+    println!("lod {depth}: (lowest) {lowest_clusters} clusters, {lowest_triangles} triangles");
 
     // for testing purposes, we can compute a DAG cut from a given viewpoint and dump it as an OBJ
     let mut maxx: f32 = 0.0;
@@ -520,6 +582,7 @@ fn dump_metrics(
     remap: &[u32],
     locks: &[SimplificationVertexFlags],
     retry: &[i32],
+    saho: f32,
 ) {
     let mut parents = vec![0i32; remap.len()];
 
@@ -563,7 +626,7 @@ fn dump_metrics(
     let inv_clusters = 1.0 / clusters as f64;
 
     print!(
-        "lod {}: {} clusters ({:.1}% full, {:.1} tri/cl, {:.1} vtx/cl, {:.2} connected, {:.1} boundary, {:.1} partition, {:.6} radius), {} triangles",
+        "lod {}: {} clusters ({:.1}% full, {:.1} tri/cl, {:.1} vtx/cl, {:.2} connected, {:.1} boundary, {:.1} partition, {:.3} sah overhead, {:.6} radius), {} triangles",
         level,
         clusters,
         full_clusters as f64 * inv_clusters * 100.0,
@@ -572,6 +635,7 @@ fn dump_metrics(
         components as f64 * inv_clusters,
         boundary as f64 * inv_clusters,
         avg_group,
+        saho,
         radius as f64 * inv_clusters,
         triangles
     );
@@ -581,18 +645,29 @@ fn dump_metrics(
     println!();
 }
 
-// What follows is code for metrics collection of RT impact of clustering on performance; for now this is not integrated with the rest of Nanite example
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct BoundingBox {
     min: [f32; 3],
     max: [f32; 3],
-    pos: [f32; 3],
 }
+
+const DUMMY_BOX: BoundingBox = BoundingBox {
+    min: [f32::MAX; 3],
+    max: [-f32::MAX; 3],
+};
 
 fn merge_box(box_: &mut BoundingBox, other: &BoundingBox) {
     for k in 0..3 {
-        box_.min[k] = box_.min[k].min(other.min[k]);
-        box_.max[k] = box_.max[k].max(other.max[k]);
+        box_.min[k] = if other.min[k] < box_.min[k] {
+            other.min[k]
+        } else {
+            box_.min[k]
+        };
+        box_.max[k] = if other.max[k] > box_.max[k] {
+            other.max[k]
+        } else {
+            box_.max[k]
+        };
     }
 }
 
@@ -603,263 +678,156 @@ fn surface(box_: &BoundingBox) -> f32 {
     sx * sy + sx * sz + sy * sz
 }
 
-fn sah_cost_inner(
-    boxes: &[BoundingBox],
-    axes: [&mut [u32]; 3],
-    costs: &mut [f32],
-    temp: &mut [u32],
-    sides: &mut [u8],
-) -> f32 {
-    let count = axes[0].len();
-    assert!(count > 0);
+fn sah_cost_inner(boxes: &[BoundingBox], order: &mut [u32], temp: &mut [u32]) -> f32 {
+    let count = order.len();
 
-    if count == 1 {
-        return surface(&boxes[axes[0][0] as usize]);
+    let mut total = boxes[order[0] as usize].clone();
+    for index in &order[1..] {
+        merge_box(&mut total, &boxes[*index as usize]);
     }
 
-    // for each axis, accumulated SAH cost in forward and backward directions
-    let mut accum: [BoundingBox; 6] = std::array::from_fn(|i| {
-        let index = if i % 2 == 0 { 0 } else { count - 1 };
-        boxes[axes[i / 2][index] as usize].clone()
-    });
+    let mut best_axis = None;
+    let mut best_bin = 0;
+    let mut best_cost = f32::MAX;
 
-    for i in 0..count {
-        for k in 0..3 {
-            merge_box(&mut accum[2 * k + 0], &boxes[axes[k][i] as usize]);
-            merge_box(&mut accum[2 * k + 1], &boxes[axes[k][count - 1 - i] as usize]);
-        }
+    const BINS: usize = 15;
 
-        for k in 0..3 {
-            costs[i + (2 * k + 0) * count] = surface(&accum[2 * k + 0]);
-            costs[i + (2 * k + 1) * count] = surface(&accum[2 * k + 1]);
-        }
-    }
-
-    // find best split that minimizes SAH
-    let mut bestk = None;
-    let mut bestsplit = 0;
-    let mut bestcost = f32::MAX;
-
-    for i in 0..count - 1 {
-        for k in 0..3 {
-            // costs[x] = inclusive cost of boxes[0..x]
-            let costl = costs[i + (2 * k + 0) * count] * (i + 1) as f32;
-            // costs[count-1-x] = inclusive cost of boxes[x..count-1]
-            let costr = costs[(count - 1 - (i + 1)) + (2 * k + 1) * count] * (count - (i + 1)) as f32;
-            let cost = costl + costr;
-
-            if cost < bestcost {
-                bestcost = cost;
-                bestk = Some(k);
-                bestsplit = i;
-            }
-        }
-    }
-
-    let bestk = bestk.unwrap();
-    let total = costs[count - 1];
-
-    // mark sides of split
-    for i in 0..bestsplit + 1 {
-        sides[axes[bestk][i] as usize] = 0;
-    }
-
-    for i in bestsplit + 1..count {
-        sides[axes[bestk][i] as usize] = 1;
-    }
-
-    // partition all axes into two sides, maintaining order
-    for k in 0..3 {
-        if k == bestk {
+    for axis in 0..3 {
+        let extent = total.max[axis] - total.min[axis];
+        if extent <= 0.0 {
             continue;
         }
 
-        let temp = &mut temp[..count];
-        temp.copy_from_slice(axes[k]);
+        let mut bins = [DUMMY_BOX; BINS];
+        let mut counts = [0usize; BINS];
 
-        let mut ptr = [0, bestsplit + 1];
+        for index in order.iter() {
+            let box_ = &boxes[*index as usize];
+            let p = (box_.min[axis] + box_.max[axis]) * 0.5;
+            let bin = ((p - total.min[axis]) / extent * (BINS - 1) as f32 + 0.5) as usize;
+            assert!(bin < BINS);
 
-        for t in temp {
-            let side = sides[*t as usize] as usize;
-            axes[k][ptr[side]] = *t;
-            ptr[side] += 1;
+            merge_box(&mut bins[bin], box_);
+            counts[bin] += 1;
+        }
+
+        let mut laccum = DUMMY_BOX;
+        let mut raccum = DUMMY_BOX;
+        let mut lcount = 0;
+        let mut rcount = 0;
+        let mut costs = [0f32; BINS];
+
+        for i in 0..BINS - 1 {
+            merge_box(&mut laccum, &bins[i]);
+            merge_box(&mut raccum, &bins[BINS - 1 - i]);
+
+            lcount += counts[i];
+            costs[i] += if lcount > 0 {
+                surface(&laccum) * lcount as f32
+            } else {
+                0.0
+            };
+            rcount += counts[BINS - 1 - i];
+            costs[BINS - 2 - i] += if rcount > 0 {
+                surface(&raccum) * rcount as f32
+            } else {
+                0.0
+            };
+        }
+
+        for (i, cost) in costs[..BINS - 1].iter().enumerate() {
+            if *cost < best_cost {
+                best_cost = *cost;
+                best_bin = i;
+                best_axis = Some(axis);
+            }
         }
     }
 
-    let [orderx, ordery, orderz] = axes;
-    let (orderxl, orderxr) = orderx.split_at_mut(bestsplit + 1);
-    let (orderyl, orderyr) = ordery.split_at_mut(bestsplit + 1);
-    let (orderzl, orderzr) = orderz.split_at_mut(bestsplit + 1);
+    let Some(best_axis) = best_axis else {
+        return surface(&total) * count as f32;
+    };
 
-    let sahl = sah_cost_inner(boxes, [orderxl, orderyl, orderzl], costs, temp, sides);
-    let sahr = sah_cost_inner(boxes, [orderxr, orderyr, orderzr], costs, temp, sides);
+    let best_extent = total.max[best_axis] - total.min[best_axis];
 
-    total + sahl + sahr
+    let mut offset0 = 0;
+    let mut offset1 = count;
+
+    for index in order.iter() {
+        let box_ = &boxes[*index as usize];
+        let p = (box_.min[best_axis] + box_.max[best_axis]) * 0.5;
+        let bin = ((p - total.min[best_axis]) / best_extent * (BINS - 1) as f32 + 0.5) as usize;
+        assert!(bin < BINS);
+
+        if bin <= best_bin {
+            temp[offset0] = *index;
+            offset0 += 1;
+        } else {
+            offset1 -= 1;
+            temp[offset1] = *index;
+        }
+    }
+
+    assert_eq!(offset0, offset1);
+
+    if offset0 == 0 || offset0 == count {
+        return surface(&total) * count as f32;
+    }
+
+    let (orderl, orderr) = order.split_at_mut(offset0);
+    let (templ, tempr) = temp.split_at_mut(offset0);
+
+    surface(&total) + sah_cost_inner(boxes, templ, orderl) + sah_cost_inner(boxes, tempr, orderr)
 }
 
 fn sah_cost(boxes: &[BoundingBox]) -> f32 {
-    let count = boxes.len();
+    if boxes.is_empty() {
+        return 0.0;
+    }
 
-    let mut axes: [Vec<u32>; 3] = std::array::from_fn(|k| {
-        let mut axis: Vec<u32> = (0..count as u32).collect();
-        axis.sort_by(|lhs, rhs| {
-            boxes[*lhs as usize].pos[k]
-                .partial_cmp(&boxes[*rhs as usize].pos[k])
-                .unwrap()
-        });
-        axis
-    });
+    let mut order: Vec<u32> = (0..boxes.len() as u32).collect();
+    let mut temp = vec![0u32; boxes.len()];
 
-    let mut costs = vec![0f32; count * 6];
-    let mut temp = vec![0u32; count];
-    let mut sides = vec![0u8; count];
-
-    sah_cost_inner(
-        boxes,
-        axes.each_mut().map(|a| a.as_mut_slice()),
-        &mut costs,
-        &mut temp,
-        &mut sides,
-    )
+    sah_cost_inner(boxes, &mut order, &mut temp)
 }
 
-fn empty_box() -> BoundingBox {
-    BoundingBox {
-        min: [f32::MAX; 3],
-        max: [-f32::MAX; 3],
-        pos: [0.0; 3],
-    }
-}
+fn sah_overhead(queue: &[Cluster], groups: &[Vec<i32>], vertices: &[impl Vertex]) -> f32 {
+    let clusters = groups.iter().flatten().map(|g| &queue[*g as usize].indices);
 
-fn expand_box(box_: &mut BoundingBox, p: [f32; 3]) {
-    for k in 0..3 {
-        box_.min[k] = box_.min[k].min(p[k]);
-        box_.max[k] = box_.max[k].max(p[k]);
-        box_.pos[k] += p[k];
-    }
-}
-
-fn clrt(vertices: &[impl Vertex], indices: &[u32], fill_weight: f32) {
-    let mut triangles = vec![BoundingBox::default(); indices.len() / 3];
-
-    for (box_, abc) in triangles.iter_mut().zip(indices.chunks_exact(3)) {
-        *box_ = empty_box();
-
-        for index in abc {
-            expand_box(box_, vertices[*index as usize].pos());
-        }
-
-        for k in 0..3 {
-            box_.pos[k] /= 3.0;
-        }
-    }
-
-    let mut all = triangles[0].clone();
-    for triangle in &triangles[1..] {
-        merge_box(&mut all, triangle);
-    }
-
-    let start = Instant::now();
-
-    let sahr = surface(&all);
-    let saht = sah_cost(&triangles);
-
-    let middle = Instant::now();
-
-    const USE_SPATIAL: bool = true;
-    const MAX_VERTICES: usize = 64;
-    const MIN_TRIANGLES: usize = 16;
-    const MAX_TRIANGLES: usize = 64;
-    const SPLIT_FACTOR: f32 = 2.0;
-
-    let max_meshlets = build_meshlets_bound(indices.len(), MAX_VERTICES, MIN_TRIANGLES);
-
-    let mut meshlets = vec![Meshlet::default(); max_meshlets];
-    let mut meshlet_vertices = vec![0u32; indices.len()];
-    let mut meshlet_triangles = vec![0u8; indices.len()];
-
-    let count = if USE_SPATIAL {
-        build_meshlets_spatial(
-            &mut meshlets,
-            &mut meshlet_vertices,
-            &mut meshlet_triangles,
-            indices,
-            vertices,
-            MAX_VERTICES,
-            MIN_TRIANGLES,
-            MAX_TRIANGLES,
-            fill_weight,
-        )
-    } else {
-        build_meshlets_flex(
-            &mut meshlets,
-            &mut meshlet_vertices,
-            &mut meshlet_triangles,
-            indices,
-            vertices,
-            MAX_VERTICES,
-            MIN_TRIANGLES,
-            MAX_TRIANGLES,
-            0.0,
-            SPLIT_FACTOR,
-        )
-    };
-    meshlets.truncate(count);
-
-    let end = Instant::now();
-
-    let mut meshlet_boxes = vec![BoundingBox::default(); meshlets.len()];
-    let mut cluster_tris = vec![BoundingBox::default(); MAX_TRIANGLES];
+    let mut all_tris = Vec::new();
+    let mut cluster_tris = Vec::new();
+    let mut cluster_boxes = Vec::new();
 
     let mut sahc = 0f32;
-    let mut xformed = 0;
 
-    for (meshlet, box_) in meshlets.iter().zip(meshlet_boxes.iter_mut()) {
-        let local_vertices = meshlet.vertices(&meshlet_vertices);
-        let local_triangles = meshlet.triangles(&meshlet_triangles);
+    for cluster in clusters {
+        cluster_tris.clear();
 
-        *box_ = empty_box();
+        let mut cluster_box = DUMMY_BOX;
 
-        for index in local_vertices {
-            expand_box(box_, vertices[*index as usize].pos());
-        }
+        for abc in cluster.chunks_exact(3) {
+            let mut box_ = DUMMY_BOX;
 
-        for k in 0..3 {
-            box_.pos[k] = (box_.max[k] + box_.min[k]) * 0.5;
-        }
-
-        for (tri, abc) in cluster_tris.iter_mut().zip(local_triangles.chunks_exact(3)) {
-            *tri = empty_box();
-
-            for v in abc {
-                expand_box(tri, vertices[local_vertices[*v as usize] as usize].pos());
+            for index in abc {
+                let p = vertices[*index as usize].pos();
+                merge_box(&mut box_, &BoundingBox { min: p, max: p });
             }
 
-            for k in 0..3 {
-                tri.pos[k] /= 3.0;
-            }
+            merge_box(&mut cluster_box, &box_);
+
+            all_tris.push(box_.clone());
+            cluster_tris.push(box_);
         }
 
-        sahc += sah_cost(&cluster_tris[..meshlet.triangle_count as usize]);
-        sahc -= surface(box_); // box will be accounted for in tlas
+        sahc += sah_cost(&cluster_tris);
+        sahc -= surface(&cluster_box); // box will be accounted for in tlas
 
-        xformed += meshlet.vertex_count as usize;
+        cluster_boxes.push(cluster_box);
     }
 
-    sahc += sah_cost(&meshlet_boxes);
+    sahc += sah_cost(&cluster_boxes);
 
-    println!("BLAS SAH {:.6}", saht / sahr);
-    println!("CLAS SAH {:.6}", sahc / sahr);
-    println!(
-        "{} clusters, {:.1} tri/cl, {:.1} vtx/cl, SAH overhead {:.6}",
-        meshlet_boxes.len(),
-        (indices.len() / 3) as f64 / meshlet_boxes.len() as f64,
-        xformed as f64 / meshlet_boxes.len() as f64,
-        sahc / saht
-    );
-    println!(
-        "BVH build {:.1} ms, clusterize {:.1} ms",
-        (middle - start).as_micros() as f64 / 1000.0,
-        (end - middle).as_micros() as f64 / 1000.0
-    );
+    let saht = sah_cost(&all_tris);
+
+    sahc / saht
 }
