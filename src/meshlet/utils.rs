@@ -556,7 +556,7 @@ fn optimize_meshlet_inner(meshlet_vertices: &mut [u32], meshlet_triangles: &mut 
                 let mut needbc = false;
                 let mut needca = false;
 
-                for j in (i + 1)..triangle_count.min(i + 4) {
+                for j in (i + 1)..triangle_count.min(i + CACHE_CUTOFF as usize + 1) {
                     let oa = indices[j * 3 + 0];
                     let ob = indices[j * 3 + 1];
                     let oc = indices[j * 3 + 2];
@@ -572,6 +572,9 @@ fn optimize_meshlet_inner(meshlet_vertices: &mut [u32], meshlet_triangles: &mut 
                     (a, b, c) = (b, c, a);
                 } else if needab && !needca {
                     // abc -> cab
+                    (a, b, c) = (c, a, b);
+                } else if !needab && needbc && !needca {
+                    // abc -> cab: put bc at most recent FIFO position
                     (a, b, c) = (c, a, b);
                 }
             }
