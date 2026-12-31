@@ -17,7 +17,7 @@ const TAIL_MIN_SIZE: usize = 32; // must be >= BYTE_GROUP_DECODE_LIMIT
 const BITS_V0: [u32; 4] = [0, 2, 4, 8];
 const BITS_V1: [u32; 5] = [0, 1, 2, 4, 8];
 
-const ENCODE_MAX_CHANNEL: u8 = 3;
+const ENCODE_DEFAULT_LEVEL: u32 = 2;
 
 fn get_vertex_block_size(vertex_size: usize) -> usize {
     // make sure the entire block fits into the scratch buffer
@@ -30,14 +30,14 @@ fn get_vertex_block_size(vertex_size: usize) -> usize {
     result.min(VERTEX_BLOCK_MAX_SIZE)
 }
 
-macro_rules! zigzag {
-    ($type:ty, $val:expr) => {
-        (($val.cast_signed()) >> (<$type>::BITS - 1)) as $type ^ ($val << 1)
-    };
-}
-
 fn rotate(v: u32, r: u32) -> u32 {
     v.rotate_left(r)
+}
+
+macro_rules! zigzag {
+    ($type:ty, $val:expr) => {
+        ($val >> (<$type>::BITS - 1)).wrapping_neg() ^ ($val << 1)
+    };
 }
 
 macro_rules! unzigzag {
@@ -77,13 +77,16 @@ fn encode_bytes_group_measure(buffer: &[u8], bits: u32) -> usize {
     }
 }
 
-fn encode_bytes_group<W: Write>(data: &mut W, buffer: &[u8], bits: u32) -> Option<usize> {
+fn encode_bytes_group(data: &mut [u8], buffer: &[u8], bits: u32) -> usize {
     assert!(bits <= 8);
     assert!(BYTE_GROUP_SIZE.is_multiple_of(8));
 
     match bits {
-        0 => Some(0),
-        8 => write_exact(data, &buffer[0..BYTE_GROUP_SIZE]),
+        0 => 0,
+        8 => {
+            data[0..BYTE_GROUP_SIZE].copy_from_slice(&buffer[0..BYTE_GROUP_SIZE]);
+            BYTE_GROUP_SIZE
+        }
         _ => {
             let byte_size = 8 / bits as usize;
             assert!(BYTE_GROUP_SIZE.is_multiple_of(byte_size));
@@ -115,16 +118,17 @@ fn encode_bytes_group<W: Write>(data: &mut W, buffer: &[u8], bits: u32) -> Optio
                         as u8;
                 }
 
-                written += write_byte(data, byte);
+                data[written] = byte;
+                written += 1;
             }
 
-            for b in buffer.iter().take(BYTE_GROUP_SIZE) {
-                if *b >= sentinel {
-                    written += write_byte(data, *b);
-                }
+            for v in buffer.iter().copied().take(BYTE_GROUP_SIZE) {
+                // branchless append of out-of-range values
+                data[written] = v;
+                written += (v >= sentinel) as usize;
             }
 
-            Some(written)
+            written
         }
     }
 }
@@ -170,38 +174,16 @@ fn encode_bytes(data: &mut [u8], buffer: &[u8], bits: &[u32; 4]) -> Option<usize
         header[header_offset / 4] |= best_bitk << ((header_offset % 4) * 2);
 
         let best_bits = bits[best_bitk as usize];
-        let group_written = encode_bytes_group(&mut data, &buffer[i..], best_bits)?;
+        let group_written = encode_bytes_group(data, &buffer[i..], best_bits);
 
         assert_eq!(group_written, best_size);
+        data = &mut data[group_written..];
         written += group_written;
 
         last_bits = best_bits;
     }
 
     Some(written)
-}
-
-fn encode_bytes_measure(buffer: &[u8], bits: &[u32; 4]) -> usize {
-    assert!(buffer.len().is_multiple_of(BYTE_GROUP_SIZE));
-
-    let mut result = 0;
-
-    // round number of groups to 4 to get number of header bytes
-    let header_size = (buffer.len() / BYTE_GROUP_SIZE).div_ceil(4);
-    result += header_size;
-
-    for i in (0..buffer.len()).step_by(BYTE_GROUP_SIZE) {
-        let mut best_size = usize::MAX;
-
-        for bitk in 0..4 {
-            let size = encode_bytes_group_measure(&buffer[i..], bits[bitk as usize]);
-            best_size = best_size.min(size);
-        }
-
-        result += best_size;
-    }
-
-    result
 }
 
 macro_rules! impl_encode_deltas1 {
@@ -268,51 +250,52 @@ fn encode_deltas(
             vertex_size,
             last_vertex,
             k,
-            (channel >> 2) as u32,
+            (channel >> 4) as u32,
         ),
         _ => unreachable!("unsupported channel encoding"),
     }
 }
 
-fn estimate_rotate(vertex_data: &[u8], vertex_count: usize, vertex_size: usize, k: usize) -> u8 {
-    if vertex_count == 0 {
-        return 0;
+fn estimate_bits(v: u8) -> usize {
+    match v {
+        0 => 0,
+        1..=3 => 2,
+        4..=15 => 4,
+        _ => 8,
     }
+}
 
-    let mut block = [0u8; VERTEX_BLOCK_MAX_SIZE];
-
-    let mut last_vertex = [0u8; 256];
-    last_vertex[0..vertex_size].copy_from_slice(&vertex_data[0..vertex_size]);
-
+fn estimate_rotate(vertex_data: &[u8], vertex_count: usize, vertex_size: usize, k: usize, group_size: usize) -> u8 {
     let mut sizes = [0usize; 8];
 
-    let bits = &BITS_V1[1..].try_into().unwrap();
+    let read_vertex = |i: usize| {
+        let offset = i * vertex_size + k;
+        u32::from_le_bytes(vertex_data[offset..offset + 4].try_into().unwrap())
+    };
 
-    for i in (0..vertex_count).step_by(VERTEX_BLOCK_MAX_SIZE) {
-        let block_size = if i + VERTEX_BLOCK_MAX_SIZE < vertex_count {
-            VERTEX_BLOCK_MAX_SIZE
-        } else {
-            vertex_count - i
-        };
-        let block_size_aligned = (block_size + BYTE_GROUP_SIZE - 1) & !(BYTE_GROUP_SIZE - 1);
+    let mut last = read_vertex(0);
 
-        // we sometimes encode elements we didn't fill when rounding to `BYTE_GROUP_SIZE`
-        block[0..block_size_aligned].fill(0);
+    for i in (0..vertex_count).step_by(group_size) {
+        let mut bitg = 0u32;
 
-        for rot in 0..8 {
-            for j in 0..4 {
-                encode_deltas(
-                    &mut block,
-                    &vertex_data[i * vertex_size..],
-                    block_size,
-                    vertex_size,
-                    &last_vertex,
-                    k + j,
-                    2 | (rot << 2),
-                );
+        // calculate bit consistency mask for the group
+        for j in i..(i + group_size).min(vertex_count) {
+            let v = read_vertex(j);
+            let d = v ^ last;
 
-                sizes[rot as usize] += encode_bytes_measure(&block[0..block_size_aligned], bits);
-            }
+            bitg |= d;
+            last = v;
+        }
+
+        // ignore trivial groups for performance
+        if bitg == 0 || bitg == !0 {
+            continue;
+        }
+
+        for (j, size) in sizes.iter_mut().enumerate() {
+            let bitr = rotate(bitg, j as u32);
+
+            *size += bitr.to_le_bytes().into_iter().map(estimate_bits).sum::<usize>();
         }
     }
 
@@ -328,37 +311,38 @@ fn estimate_rotate(vertex_data: &[u8], vertex_count: usize, vertex_size: usize, 
     best_rot
 }
 
+#[allow(clippy::too_many_arguments)]
 fn estimate_channel(
     vertex_data: &[u8],
     vertex_count: usize,
     vertex_size: usize,
     k: usize,
+    vertex_block_size: usize,
+    block_skip: usize,
     max_channel: u8,
     xor_rot: u8,
 ) -> u8 {
-    if vertex_count == 0 || max_channel <= 1 {
-        return 0;
-    }
-
     let mut block = [0u8; VERTEX_BLOCK_MAX_SIZE];
+    assert!(vertex_block_size <= VERTEX_BLOCK_MAX_SIZE);
 
     let mut last_vertex = [0u8; 256];
-    last_vertex[0..vertex_size].copy_from_slice(&vertex_data[0..vertex_size]);
 
-    let mut sizes = [0usize; 4];
+    let mut sizes = [0usize; 3];
+    assert!(max_channel <= 3);
 
-    let bits = &BITS_V1[1..].try_into().unwrap();
-
-    for i in (0..vertex_count).step_by(VERTEX_BLOCK_MAX_SIZE) {
-        let block_size = if i + VERTEX_BLOCK_MAX_SIZE < vertex_count {
-            VERTEX_BLOCK_MAX_SIZE
+    for i in (0..vertex_count).step_by(vertex_block_size * block_skip) {
+        let block_size = if i + vertex_block_size < vertex_count {
+            vertex_block_size
         } else {
             vertex_count - i
         };
         let block_size_aligned = (block_size + BYTE_GROUP_SIZE - 1) & !(BYTE_GROUP_SIZE - 1);
 
+        let last_offset = i.saturating_sub(1) * vertex_size;
+        last_vertex[0..vertex_size].copy_from_slice(&vertex_data[last_offset..last_offset + vertex_size]);
+
         // we sometimes encode elements we didn't fill when rounding to `BYTE_GROUP_SIZE`
-        block[0..block_size_aligned].fill(0);
+        block[block_size..block_size_aligned].fill(0);
 
         for channel in 0..max_channel {
             for j in 0..4 {
@@ -369,10 +353,20 @@ fn estimate_channel(
                     vertex_size,
                     &last_vertex,
                     k + j,
-                    channel | (xor_rot << 2),
+                    channel | (xor_rot << 4),
                 );
 
-                sizes[channel as usize] += encode_bytes_measure(&block[0..block_size_aligned], bits);
+                for ig in (0..block_size).step_by(BYTE_GROUP_SIZE) {
+                    // to maximize encoding performance we only evaluate 1/2/4/8 bit groups
+                    let size1 = encode_bytes_group_measure(&block[ig..], 1);
+                    let size2 = encode_bytes_group_measure(&block[ig..], 2);
+                    let size4 = encode_bytes_group_measure(&block[ig..], 4);
+                    let size8 = encode_bytes_group_measure(&block[ig..], 8);
+
+                    let best_size = size1.min(size2).min(size4).min(size8);
+
+                    sizes[channel as usize] += best_size;
+                }
             }
         }
     }
@@ -387,12 +381,53 @@ fn estimate_channel(
     }
 
     if best_channel == 2 {
-        best_channel | (xor_rot << 2)
+        best_channel | (xor_rot << 4)
     } else {
         best_channel
     }
 }
 
+fn estimate_control(buffer: &[u8], vertex_count: usize, vertex_count_aligned: usize, level: u32) -> usize {
+    if can_encode_zero(&buffer[0..vertex_count]) {
+        // zero encoding
+        2
+    } else if level > 0 {
+        // round number of groups to 4 to get number of header bytes
+        let header_size = (vertex_count_aligned / BYTE_GROUP_SIZE).div_ceil(4);
+
+        let mut est_bytes0 = header_size;
+        let mut est_bytes1 = header_size;
+
+        for i in (0..vertex_count_aligned).step_by(BYTE_GROUP_SIZE) {
+            // assumes `BITS_V1` = [0, 1, 2, 4, 8] for performance
+            let size0 = encode_bytes_group_measure(&buffer[i..], 0);
+            let size1 = encode_bytes_group_measure(&buffer[i..], 1);
+            let size2 = encode_bytes_group_measure(&buffer[i..], 2);
+            let size4 = encode_bytes_group_measure(&buffer[i..], 4);
+            let size8 = encode_bytes_group_measure(&buffer[i..], 8);
+
+            // both control modes have access to 1/2/4 bit encoding
+            let size12 = size1.min(size2);
+            let size124 = size12.min(size4);
+
+            // each control mode has access to 0/8 bit encoding respectively
+            est_bytes0 += size124.min(size0);
+            est_bytes1 += size124.min(size8);
+        }
+
+        // pick shortest control entry but prefer literal encoding
+        if est_bytes0 < vertex_count || est_bytes1 < vertex_count {
+            if est_bytes0 < est_bytes1 { 0 } else { 1 }
+        } else {
+            3
+        }
+    } else {
+        // 1248 encoding
+        1
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_vertex_block(
     data: &mut [u8],
     vertex_data: &[u8],
@@ -401,6 +436,7 @@ fn encode_vertex_block(
     last_vertex: &mut [u8; 256],
     channels: &[u8],
     version: u8,
+    level: u32,
 ) -> Option<usize> {
     assert!(vertex_count > 0 && vertex_count <= VERTEX_BLOCK_MAX_SIZE);
     assert!(vertex_size.is_multiple_of(4));
@@ -432,52 +468,31 @@ fn encode_vertex_block(
             if version == 0 { 0 } else { channels[k / 4] },
         );
 
-        if version == 0xe {
-            let mut best_ctrl = 3; // literal encoding
-            let mut best_bytes = vertex_count;
+        let mut ctrl = 0;
 
-            if can_encode_zero(&buffer[0..vertex_count]) {
-                // zero encoding
-                best_ctrl = 2;
-                best_bytes = 0;
+        if version != 0 {
+            ctrl = estimate_control(&buffer, vertex_count, vertex_count_aligned, level);
+            assert!(ctrl < 4);
+            control[k / 4] |= (ctrl << ((k % 4) * 2)) as u8;
+        }
+
+        if ctrl == 3 {
+            // literal encoding
+            if data.len() < vertex_count {
+                return None;
+            }
+
+            // note: writing to a slice also advances it
+            written_sum += write_exact(&mut data, &buffer[0..vertex_count])?;
+        } else if ctrl != 2 {
+            // non-zero encoding
+            let bits = if version == 0 {
+                &BITS_V0
             } else {
-                // pick shortest control entry
-                for i in 0..2 {
-                    let est_bytes =
-                        encode_bytes_measure(&buffer[0..vertex_count_aligned], &BITS_V1[i..i + 4].try_into().unwrap()); // SAFETY: `i` is either 0 or 1, `BITS_V1.len()` is 5, so this always yields a 4-length slice
+                BITS_V1[ctrl..ctrl + 4].try_into().unwrap() // SAFETY: `ctrl` is either 0 or 1, `BITS_V1.len()` is 5, so this always yields a 4-length slice
+            };
 
-                    if est_bytes < best_bytes {
-                        best_ctrl = i;
-                        best_bytes = est_bytes;
-                    }
-                }
-            }
-
-            control[k / 4] |= (best_ctrl << ((k % 4) * 2)) as u8;
-
-            if best_ctrl == 3 {
-                // literal encoding
-                if data.len() < vertex_count {
-                    return None;
-                }
-
-                // note: writing to a slice also advances it
-                written_sum += write_exact(&mut data, &buffer[0..vertex_count])?;
-            } else if best_ctrl != 2 {
-                if let Some(next) = encode_bytes(
-                    data,
-                    &buffer[0..vertex_count_aligned],
-                    &BITS_V1[best_ctrl..best_ctrl + 4].try_into().unwrap(), // SAFETY: `best_ctrl` is either 0 or 1, `BITS_V1.len()` is 5, so this always yields a 4-length slice
-                ) {
-                    assert_eq!(best_bytes, next);
-                    written_sum += next;
-                    data = &mut data[next..];
-                } else {
-                    return None;
-                }
-            }
-        } else {
-            let written = encode_bytes(data, &buffer[0..vertex_count_aligned], &BITS_V0)?;
+            let written = encode_bytes(data, &buffer[0..vertex_count_aligned], bits)?;
             data = &mut data[written..];
             written_sum += written;
         }
@@ -740,7 +755,7 @@ fn decode_vertex_block(
                 vertex_count,
                 vertex_size,
                 &last_vertex[k..],
-                32u32.wrapping_sub((channel >> 2) as u32) & 31,
+                (32 - (channel >> 4) as u32) & 31,
             ),
             _ => return Err(DecodeError::InvalidChannelType),
         }
@@ -770,10 +785,28 @@ pub fn encode_vertex_buffer<Vertex>(
     vertices: &[Vertex],
     version: VertexEncodingVersion,
 ) -> Option<usize> {
+    encode_vertex_buffer_level(buffer, vertices, version, ENCODE_DEFAULT_LEVEL)
+}
+
+/// Experimental: Encodes vertex data just like [encode_vertex_buffer], but allows to override compression level.
+///
+/// For compression level to take effect, the experimental vertex encoding version must be used.
+/// The default compression level implied by [encode_vertex_buffer] is 2.
+///
+/// # Arguments
+///
+/// * `level`: should be in the range [0, 3] with 0 being the fastest and 3 being the slowest and producing the best compression ratio
+pub fn encode_vertex_buffer_level<Vertex>(
+    buffer: &mut [u8],
+    vertices: &[Vertex],
+    version: VertexEncodingVersion,
+    level: u32,
+) -> Option<usize> {
     let vertex_size = std::mem::size_of::<Vertex>();
 
     assert!(vertex_size > 0 && vertex_size <= 256);
     assert!(vertex_size.is_multiple_of(4));
+    assert!(level <= 9); // only a subset of this range is used right now
 
     let vertex_data = as_bytes(vertices);
 
@@ -795,22 +828,31 @@ pub fn encode_vertex_buffer<Vertex>(
     let mut last_vertex = [0; 256];
     last_vertex[0..vertex_size].copy_from_slice(&first_vertex[0..vertex_size]);
 
+    let vertex_block_size = get_vertex_block_size(vertex_size);
+
     let mut channels = [0u8; 64];
-    if version != 0 {
+    if version != 0 && level > 1 && vertices.len() > 1 {
         for k in (0..vertex_size).step_by(4) {
-            let rot = if ENCODE_MAX_CHANNEL >= 3 {
-                estimate_rotate(vertex_data, vertices.len(), vertex_size, k)
+            let rot = if level >= 3 {
+                estimate_rotate(vertex_data, vertices.len(), vertex_size, k, 16)
             } else {
                 0
             };
-            let channel = estimate_channel(vertex_data, vertices.len(), vertex_size, k, ENCODE_MAX_CHANNEL, rot);
+            let channel = estimate_channel(
+                vertex_data,
+                vertices.len(),
+                vertex_size,
+                k,
+                vertex_block_size,
+                3,
+                if level >= 3 { 3 } else { 2 },
+                rot,
+            );
 
-            assert!(channel < 2 || ((channel & 3) == 2 && (channel >> 2) < 8));
+            assert!(channel < 2 || ((channel & 3) == 2 && (channel >> 4) < 8));
             channels[k / 4] = channel;
         }
     }
-
-    let vertex_block_size = get_vertex_block_size(vertex_size);
 
     let mut vertex_offset = 0;
 
@@ -829,6 +871,7 @@ pub fn encode_vertex_buffer<Vertex>(
             &mut last_vertex,
             &channels,
             version,
+            level,
         )?;
 
         data = &mut data[written..];
@@ -1151,7 +1194,7 @@ mod test {
 
         let mut buffer = vec![0; encode_vertex_buffer_bound(data.len(), std::mem::size_of::<[u16; 4]>())];
 
-        let written = encode_vertex_buffer(&mut buffer, &data, version).unwrap();
+        let written = encode_vertex_buffer_level(&mut buffer, &data, version, 2).unwrap();
         buffer.truncate(written);
 
         let mut decoded = [[0u16; 4]; 16];
@@ -1169,12 +1212,12 @@ mod test {
         // this forces xors by using bit values at an offset
         for (i, v) in data.iter_mut().enumerate() {
             let i = i as u32;
-            *v = [i << 0, i << 2, i << 17, i << 28];
+            *v = [i << 0, i << 2, i << 15, i << 28];
         }
 
         let mut buffer = vec![0; encode_vertex_buffer_bound(data.len(), std::mem::size_of::<[u32; 4]>())];
 
-        let written = encode_vertex_buffer(&mut buffer, &data, version).unwrap();
+        let written = encode_vertex_buffer_level(&mut buffer, &data, version, 3).unwrap();
         buffer.truncate(written);
 
         let mut decoded = [[0u32; 4]; 16];

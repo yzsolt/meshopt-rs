@@ -528,21 +528,21 @@ fn pack_vertex(mesh: &Mesh) {
     );
 }
 
-fn encode_vertex(mesh: &Mesh, version: VertexEncodingVersion, pvn: char) {
+fn encode_vertex(mesh: &Mesh, version: VertexEncodingVersion, pvn: char, level: u32) {
     let mut pv = vec![PackedVertex::default(); mesh.vertices.len()];
     pack_mesh(&mut pv, &mesh.vertices);
 
-    encode_vertex_internal(&pv, version, pvn);
+    encode_vertex_internal(&pv, version, pvn, level);
 }
 
-fn encode_vertex_oct(mesh: &Mesh, version: VertexEncodingVersion, pvn: char) {
+fn encode_vertex_oct(mesh: &Mesh, version: VertexEncodingVersion, pvn: char, level: u32) {
     let mut pv = vec![PackedVertexOct::default(); mesh.vertices.len()];
     pack_mesh_oct(&mut pv, &mesh.vertices);
 
-    encode_vertex_internal(&pv, version, pvn);
+    encode_vertex_internal(&pv, version, pvn, level);
 }
 
-fn encode_vertex_internal<PV>(pv: &[PV], version: VertexEncodingVersion, pvn: char)
+fn encode_vertex_internal<PV>(pv: &[PV], version: VertexEncodingVersion, pvn: char, level: u32)
 where
     PV: Clone + Debug + Default + PartialEq,
 {
@@ -552,7 +552,7 @@ where
     let start = Instant::now();
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(pv.len(), std::mem::size_of::<PV>())];
-    let vb_size = encode_vertex_buffer(&mut vbuf, pv, version).unwrap();
+    let vb_size = encode_vertex_buffer_level(&mut vbuf, pv, version, level).unwrap();
     vbuf.resize(vb_size, 0);
 
     let encode = start.elapsed();
@@ -1542,8 +1542,8 @@ fn process(mesh: &Mesh) {
     encode_index_sequence1(&strip, copystrip.vertices.len(), 'D');
 
     pack_vertex(&copy);
-    encode_vertex(&copy, VertexEncodingVersion::default(), ' ');
-    encode_vertex_oct(&copy, VertexEncodingVersion::default(), 'O');
+    encode_vertex(&copy, VertexEncodingVersion::default(), ' ', 2);
+    encode_vertex_oct(&copy, VertexEncodingVersion::default(), 'O', 2);
 
     simplify_mesh(mesh, 0.2, SimplificationOptions::empty());
     simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
@@ -1569,9 +1569,14 @@ fn process_dev(mesh: &Mesh) {
     let copy_vertices = copy.vertices.clone();
     optimize_vertex_fetch(&mut copy.vertices, &mut copy.indices, &copy_vertices);
 
-    encode_vertex(&copy, VertexEncodingVersion::V0, '0');
+    encode_vertex(&copy, VertexEncodingVersion::V0, 'L', 2);
     #[cfg(feature = "experimental")]
-    encode_vertex(&copy, VertexEncodingVersion::VE, '1');
+    {
+        encode_vertex(&copy, VertexEncodingVersion::VE, '0', 0);
+        encode_vertex(&copy, VertexEncodingVersion::VE, '1', 1);
+        encode_vertex(&copy, VertexEncodingVersion::VE, '2', 2);
+        encode_vertex(&copy, VertexEncodingVersion::VE, '3', 3);
+    }
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {
