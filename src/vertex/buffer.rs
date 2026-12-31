@@ -21,12 +21,9 @@ const BITS_V1: [u32; 5] = [0, 1, 2, 4, 8];
 const ENCODE_DEFAULT_LEVEL: u32 = 2;
 
 fn get_vertex_block_size(vertex_size: usize) -> usize {
-    // make sure the entire block fits into the scratch buffer
-    let mut result = VERTEX_BLOCK_SIZE_BYTES / vertex_size;
-
-    // align to byte group size; we encode each byte as a byte group
-    // if vertex block is misaligned, it results in wasted bytes, so just truncate the block size
-    result &= !(BYTE_GROUP_SIZE - 1);
+    // make sure the entire block fits into the scratch buffer and is aligned to byte group size
+    // note: the block size is implicitly part of the format, so we can't change it without breaking compatibility
+    let result = (VERTEX_BLOCK_SIZE_BYTES / vertex_size) & !(BYTE_GROUP_SIZE - 1);
 
     result.min(VERTEX_BLOCK_MAX_SIZE)
 }
@@ -47,8 +44,16 @@ macro_rules! unzigzag {
     };
 }
 
-fn can_encode_zero(buffer: &[u8]) -> bool {
-    !buffer.iter().any(|b| *b > 0)
+fn encode_bytes_group_zero(buffer: &[u8]) -> bool {
+    const SIZE: usize = std::mem::size_of::<u64>();
+    const { assert!(BYTE_GROUP_SIZE == SIZE * 2) };
+
+    let v = [
+        u64::from_ne_bytes(buffer[0..SIZE].try_into().unwrap()),
+        u64::from_ne_bytes(buffer[SIZE..SIZE * 2].try_into().unwrap()),
+    ];
+
+    (v[0] | v[1]) == 0
 }
 
 fn encode_bytes_group_measure(buffer: &[u8], bits: u32) -> usize {
@@ -56,7 +61,7 @@ fn encode_bytes_group_measure(buffer: &[u8], bits: u32) -> usize {
 
     match bits {
         0 => {
-            if can_encode_zero(&buffer[0..BYTE_GROUP_SIZE]) {
+            if encode_bytes_group_zero(buffer) {
                 0
             } else {
                 usize::MAX
@@ -385,8 +390,18 @@ fn estimate_channel(
     }
 }
 
+fn estimate_control_zero(buffer: &[u8], vertex_count_aligned: usize) -> bool {
+    for i in (0..vertex_count_aligned).step_by(BYTE_GROUP_SIZE) {
+        if !encode_bytes_group_zero(&buffer[i..]) {
+            return false;
+        }
+    }
+
+    true
+}
+
 fn estimate_control(buffer: &[u8], vertex_count: usize, vertex_count_aligned: usize, level: u32) -> usize {
-    if can_encode_zero(&buffer[0..vertex_count]) {
+    if estimate_control_zero(buffer, vertex_count_aligned) {
         return 2; // zero encoding
     }
 
