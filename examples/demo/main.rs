@@ -1116,8 +1116,8 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
     let mut vertices = 0;
     let mut triangles = 0;
     let mut boundaries = 0;
+    let mut connected = 0;
     let mut not_full = 0;
-    let mut not_connected = 0;
 
     let mut boundary = vec![0u32; mesh.vertices.len()];
 
@@ -1166,11 +1166,11 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
         }
 
         assert_ne!(roots, 0);
-        not_connected += (roots > 1) as usize;
+        connected += roots;
     }
 
     println!(
-        "Meshlets{}: {} meshlets (avg vertices {:.1}, avg triangles {:.1}, avg boundary {:.1}, not full {}, not connected {}) in {:.2} msec",
+        "Meshlets{}: {} meshlets (avg vertices {:.1}, avg triangles {:.1}, avg boundary {:.1}, avg connected {:.2}, not full {}) in {:.2} msec",
         if scan {
             'S'
         } else if uniform {
@@ -1182,8 +1182,8 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
         vertices as f64 / meshlets.len() as f64,
         triangles as f64 / meshlets.len() as f64,
         boundaries as f64 / meshlets.len() as f64,
+        connected as f64 / meshlets.len() as f64,
         not_full,
-        not_connected,
         duration.as_micros() as f64 / 1000.0
     );
 
@@ -1564,16 +1564,7 @@ fn process(mesh: &Mesh) {
 }
 
 fn process_dev(mesh: &Mesh) {
-    let mut copy = mesh.clone();
-    optimize_vertex_cache(&mut copy.indices, &mesh.indices, copy.vertices.len());
-    let copy_vertices = copy.vertices.clone();
-    optimize_vertex_fetch(&mut copy.vertices, &mut copy.indices, &copy_vertices);
-
-    encode_vertex(&copy, VertexEncodingVersion::V0, 'L', 2);
-    encode_vertex(&copy, VertexEncodingVersion::V1, '0', 0);
-    encode_vertex(&copy, VertexEncodingVersion::V1, '1', 1);
-    encode_vertex(&copy, VertexEncodingVersion::V1, '2', 2);
-    encode_vertex(&copy, VertexEncodingVersion::V1, '3', 3);
+    meshlets(mesh, false, false);
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {
