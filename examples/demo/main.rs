@@ -1125,13 +1125,19 @@ fn follow(parents: &mut [u32], mut index: u32) -> u32 {
     index
 }
 
-fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
+fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, split: bool) {
     // NVidia-recommends 64/126; we round 126 down to a multiple of 4
     // alternatively we also test uniform configuration with 64/64 which is better for AMD
     const MAX_VERTICES: usize = 64;
 
     let max_triangles = if uniform { 64 } else { 124 };
-    let min_triangles = if uniform { 24 } else { 32 }; // only used in flex mode
+    let min_triangles = if split {
+        16
+    } else if uniform {
+        24
+    } else {
+        32
+    }; // only used in flex/split modes
 
     // note: should be set to 0 unless cone culling is used at runtime!
     let cone_weight = if flex { -1.0 } else { 0.25 };
@@ -1170,6 +1176,20 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
             max_triangles,
             cone_weight,
             split_factor,
+        )
+    } else if split {
+        #[cfg(not(feature = "experimental"))]
+        unreachable!("raytracing optimized clusters are experimental");
+        #[cfg(feature = "experimental")]
+        build_meshlets_split(
+            &mut meshlets,
+            &mut meshlet_vertices,
+            &mut meshlet_triangles,
+            &mesh.indices,
+            &mesh.vertices,
+            MAX_VERTICES,
+            min_triangles,
+            max_triangles,
         )
     } else {
         // note: equivalent to the call of build_meshlets_flex() with non-negative cone_weight and split_factor = 0
@@ -1234,7 +1254,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
         }
 
         // union-find vertices to check if the meshlet is connected
-        let mut parents = [0u32; MAX_VERTICES];
+        let mut parents = [0u32; 256];
         for j in 0..m.vertex_count {
             parents[j as usize] = j;
         }
@@ -1266,6 +1286,8 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
             'S'
         } else if flex {
             'F'
+        } else if split {
+            'X'
         } else if uniform {
             'U'
         } else {
@@ -1681,12 +1703,16 @@ fn process(mesh: &Mesh) {
     stripify_mesh(&copy, /* use_restart= */ true, 'R');
     stripify_mesh(&copystrip, /* use_restart= */ true, 'S');
 
-    meshlets(&copy, /* scan= */ true, false, false);
-    meshlets(&copy, /* scan= */ false, false, false);
-    meshlets(&copy, /* scan= */ false, /* uniform= */ true, false);
+    meshlets(&copy, /* scan= */ true, false, false, false);
+    meshlets(&copy, /* scan= */ false, false, false, false);
+    meshlets(&copy, /* scan= */ false, /* uniform= */ true, false, false);
     #[cfg(feature = "experimental")]
     meshlets(
-        &copy, /* scan= */ false, /* uniform= */ false, /* flex= */ true,
+        &copy, /* scan= */ false, /* uniform= */ false, /* flex= */ true, false,
+    );
+    #[cfg(feature = "experimental")]
+    meshlets(
+        &copy, /* scan= */ false, /* uniform= */ true, /* flex= */ false, /* split= */ true,
     );
 
     shadow(&copy);
@@ -1731,14 +1757,14 @@ fn process(mesh: &Mesh) {
 
 fn process_dev(mesh: &Mesh) {
     meshlets(
-        mesh, /* scan= */ false, /* uniform= */ false, /* flex= */ false,
+        mesh, /* scan= */ false, /* uniform= */ false, /* flex= */ false, false,
     );
     meshlets(
-        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ false,
+        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ false, false,
     );
     #[cfg(feature = "experimental")]
     meshlets(
-        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ true,
+        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ false, /* split= */ true,
     );
 }
 

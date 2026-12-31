@@ -11,8 +11,8 @@ use std::time::Instant;
 use meshopt_rs::{
     Stream,
     cluster::{
-        Meshlet, build_meshlets_bound, build_meshlets_flex, compute_cluster_bounds, compute_sphere_bounds,
-        optimize_meshlet,
+        Meshlet, build_meshlets_bound, build_meshlets_flex, build_meshlets_split, compute_cluster_bounds,
+        compute_sphere_bounds, optimize_meshlet,
     },
     index::generator::generate_vertex_remap_multi,
     partition::partition_clusters,
@@ -719,6 +719,7 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
 
     let middle = Instant::now();
 
+    const USE_SPLITALGO: bool = true;
     const MAX_VERTICES: usize = 64;
     const MIN_TRIANGLES: usize = 16;
     const MAX_TRIANGLES: usize = 64;
@@ -731,18 +732,31 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
     let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
     let mut meshlet_triangles = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
 
-    let count = build_meshlets_flex(
-        &mut meshlets,
-        &mut meshlet_vertices,
-        &mut meshlet_triangles,
-        indices,
-        vertices,
-        MAX_VERTICES,
-        MIN_TRIANGLES,
-        MAX_TRIANGLES,
-        CONE_WEIGHT,
-        SPLIT_FACTOR,
-    );
+    let count = if USE_SPLITALGO {
+        build_meshlets_split(
+            &mut meshlets,
+            &mut meshlet_vertices,
+            &mut meshlet_triangles,
+            indices,
+            vertices,
+            MAX_VERTICES,
+            MIN_TRIANGLES,
+            MAX_TRIANGLES,
+        )
+    } else {
+        build_meshlets_flex(
+            &mut meshlets,
+            &mut meshlet_vertices,
+            &mut meshlet_triangles,
+            indices,
+            vertices,
+            MAX_VERTICES,
+            MIN_TRIANGLES,
+            MAX_TRIANGLES,
+            CONE_WEIGHT,
+            SPLIT_FACTOR,
+        )
+    };
     meshlets.truncate(count);
 
     let end = Instant::now();
@@ -782,11 +796,7 @@ fn clrt(vertices: &[impl Vertex], indices: &[u32]) {
         sahc += sah_cost(&cluster_tris[..meshlet.triangle_count as usize]);
         sahc -= surface(box_); // box will be accounted for in tlas
 
-        let mut used = [false; 256];
-        for v in local_triangles {
-            xformed += !used[*v as usize] as usize;
-            used[*v as usize] = true;
-        }
+        xformed += meshlet.vertex_count as usize;
     }
 
     sahc += sah_cost(&meshlet_boxes);
