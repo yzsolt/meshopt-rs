@@ -42,7 +42,7 @@ After porting an upstream commit, compare the demo output with the C++ one built
 
 ## Cargo features
 
-- `experimental` mirrors upstream's `MESHOPTIMIZER_EXPERIMENTAL`. It gates public APIs (e.g. `vertex::filter`, `simplify_with_attributes`, `simplify_sloppy`), enum variants and their tests, so code has to build with and without it.
+- `experimental` mirrors upstream's `MESHOPTIMIZER_EXPERIMENTAL`. It gates public APIs (e.g. `partition`, `build_meshlets_flex`, `simplify_sloppy`), enum variants and their tests, so code has to build with and without it.
 - `trace` prints simplifier diagnostics.
 
 ## Architecture

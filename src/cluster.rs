@@ -782,8 +782,39 @@ fn get_neighbor_triangle(
 /// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 255 - not 256!, `max_triangles` <= 512; `min_triangles` <= `max_triangles`; both `min_triangles` and `max_triangles` must be divisible by 4)
 /// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency; additionally, it can be set to a negative value to prioritize axis aligned clusters (for raytracing) instead
 /// * `split_factor`: should be set to a non-negative value; when greater than 0, clusters that have large bounds may be split unless they are under the `min_triangles` threshold
+#[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
 pub fn build_meshlets_flex<V>(
+    meshlets: &mut [Meshlet],
+    meshlet_vertices: &mut [u32],
+    meshlet_triangles: &mut [u8],
+    indices: &[u32],
+    vertices: &[V],
+    max_vertices: usize,
+    min_triangles: usize,
+    max_triangles: usize,
+    cone_weight: f32,
+    split_factor: f32,
+) -> usize
+where
+    V: Vertex,
+{
+    build_meshlets_inner(
+        meshlets,
+        meshlet_vertices,
+        meshlet_triangles,
+        indices,
+        vertices,
+        max_vertices,
+        min_triangles,
+        max_triangles,
+        cone_weight,
+        split_factor,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_meshlets_inner<V>(
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
     meshlet_triangles: &mut [u8],
@@ -1014,7 +1045,7 @@ where
 {
     assert!(cone_weight >= 0.0); // to use negative cone weight, use build_meshlets_flex
 
-    build_meshlets_flex(
+    build_meshlets_inner(
         meshlets,
         meshlet_vertices,
         meshlet_triangles,
@@ -1243,7 +1274,6 @@ where
 ///
 /// * `meshlet_vertices` and `meshlet_triangles`: must refer to meshlet triangle and vertex index data; when [`build_meshlets`] is used, these
 ///   need to be computed from [Meshlet::vertex_offset] and [Meshlet::triangle_offset]
-#[cfg(feature = "experimental")]
 pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u8]) {
     let triangle_count = meshlet_triangles.len() / 3;
     let vertex_count = meshlet_vertices.len();
@@ -1465,6 +1495,7 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "experimental")]
     fn test_meshlets_flex() {
         // two tetrahedrons far apart
         #[rustfmt::skip]

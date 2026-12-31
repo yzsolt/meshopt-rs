@@ -554,7 +554,13 @@ where
     let start = Instant::now();
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(pv.len(), std::mem::size_of::<PV>())];
+    #[cfg(feature = "experimental")]
     let vb_size = encode_vertex_buffer_level(&mut vbuf, pv, version, level).unwrap();
+    #[cfg(not(feature = "experimental"))]
+    let vb_size = {
+        assert_eq!(level, 2); // only the default level is available
+        encode_vertex_buffer(&mut vbuf, pv, version).unwrap()
+    };
     vbuf.resize(vb_size, 0);
 
     let encode = start.elapsed();
@@ -618,7 +624,6 @@ fn simplify_mesh(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn simplify_attr(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     let mut lod = Mesh::default();
 
@@ -706,7 +711,6 @@ fn simplify_mesh_sloppy(mesh: &Mesh, threshold: f32) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn simplify_mesh_points(mesh: &Mesh, threshold: f32) {
     let start = Instant::now();
 
@@ -730,7 +734,6 @@ fn simplify_mesh_points(mesh: &Mesh, threshold: f32) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn simplify_mesh_complete(mesh: &Mesh) {
     const LOD_COUNT: usize = 5;
 
@@ -1132,6 +1135,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
 
     // note: should be set to 0 unless cone culling is used at runtime!
     let cone_weight = if flex { -1.0 } else { 0.25 };
+    #[cfg(feature = "experimental")]
     let split_factor = if flex { 2.0 } else { 0.0 };
 
     // note: input mesh is assumed to be optimized for vertex cache and vertex fetch
@@ -1152,6 +1156,9 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
             max_triangles,
         )
     } else if flex {
+        #[cfg(not(feature = "experimental"))]
+        unreachable!("flexible cluster sizing is experimental");
+        #[cfg(feature = "experimental")]
         build_meshlets_flex(
             &mut meshlets,
             &mut meshlet_vertices,
@@ -1180,7 +1187,6 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
 
     meshlets.truncate(size);
 
-    #[cfg(feature = "experimental")]
     for meshlet in &meshlets {
         optimize_meshlet(
             meshlet.vertices_mut(&mut meshlet_vertices),
@@ -1614,6 +1620,7 @@ fn process(mesh: &Mesh) {
     meshlets(&copy, /* scan= */ true, false, false);
     meshlets(&copy, /* scan= */ false, false, false);
     meshlets(&copy, /* scan= */ false, /* uniform= */ true, false);
+    #[cfg(feature = "experimental")]
     meshlets(
         &copy, /* scan= */ false, /* uniform= */ false, /* flex= */ true,
     );
@@ -1639,14 +1646,13 @@ fn process(mesh: &Mesh) {
     simplify_mesh(mesh, 0.2, SimplificationOptions::empty());
     simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
 
+    simplify_attr(mesh, 0.2, SimplificationOptions::empty());
     #[cfg(feature = "experimental")]
-    {
-        simplify_attr(mesh, 0.2, SimplificationOptions::empty());
-        simplify_mesh_sloppy(mesh, 0.2);
-        simplify_mesh_complete(mesh);
-        simplify_mesh_points(mesh, 0.2);
-        simplify_mesh_clusters(mesh, 0.2);
-    }
+    simplify_mesh_sloppy(mesh, 0.2);
+    simplify_mesh_complete(mesh);
+    simplify_mesh_points(mesh, 0.2);
+    #[cfg(feature = "experimental")]
+    simplify_mesh_clusters(mesh, 0.2);
 
     spatial_sort_mesh(mesh);
 
@@ -1658,6 +1664,7 @@ fn process_dev(mesh: &Mesh) {
     meshlets(
         mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ false,
     );
+    #[cfg(feature = "experimental")]
     meshlets(
         mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ true,
     );
