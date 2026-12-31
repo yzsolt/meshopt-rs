@@ -128,9 +128,15 @@ impl Mesh {
         let start = Instant::now();
 
         let total_indices = indices.len();
-        let mut remap = vec![0; total_indices];
-
         let mut result = Mesh::default();
+
+        // empty mesh
+        if total_indices == 0 {
+            println!("Mesh {:?} is empty, skipping", path);
+            return Ok(result);
+        }
+
+        let mut remap = vec![0; total_indices];
 
         let total_vertices = generate_vertex_remap(&mut remap, None, &Stream::from_slice(&vertices));
 
@@ -1805,6 +1811,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for arg in args.iter().skip(if dev_mode || nanite { 1 } else { 0 }) {
         let mesh = Mesh::load(arg.clone())?;
+
+        if mesh.vertices.is_empty() {
+            continue;
+        }
 
         if dev_mode {
             process_dev(&mesh);
