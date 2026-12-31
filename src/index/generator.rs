@@ -1,10 +1,13 @@
 //! Index buffer generation and index/vertex buffer remapping
 
 // This work is based on:
+// Matthias Teschner, Bruno Heidelberger, Matthias Mueller, Danat Pomeranets, Markus Gross. Optimized Spatial Hashing for Collision Detection of Deformable Objects. 2003
 // John McDonald, Mark Kilgard. Crack-Free Point-Normal Triangles using Adjacent Edge Normals. 2010
 // John Hable. Variable Rate Shading with Visibility Buffer Rendering. 2024
 
 use crate::hash::BuildNoopHasher;
+#[cfg(feature = "experimental")]
+use crate::vertex::Vertex;
 use crate::{INVALID_INDEX, Stream};
 
 use std::collections::HashMap;
@@ -178,6 +181,91 @@ pub fn generate_vertex_remap_multi(destination: &mut [u32], indices: Option<&[u3
 
     generate_vertex_remap_inner(destination, indices, vertex_count, |index| StreamVertex {
         streams,
+        index,
+    })
+}
+
+#[cfg(feature = "experimental")]
+struct CustomVertex<'a, V, F> {
+    vertices: &'a [V],
+    callback: &'a F,
+    index: usize,
+}
+
+#[cfg(feature = "experimental")]
+impl<'a, V, F> PartialEq for CustomVertex<'a, V, F>
+where
+    V: Vertex,
+    F: Fn(usize, usize) -> bool,
+{
+    fn eq(&self, other: &Self) -> bool {
+        let lp = self.vertices[self.index].pos();
+        let rp = other.vertices[other.index].pos();
+
+        if lp != rp {
+            return false;
+        }
+
+        (self.callback)(self.index, other.index)
+    }
+}
+
+#[cfg(feature = "experimental")]
+impl<'a, V, F> Eq for CustomVertex<'a, V, F>
+where
+    V: Vertex,
+    F: Fn(usize, usize) -> bool,
+{
+}
+
+#[cfg(feature = "experimental")]
+impl<'a, V, F> std::hash::Hash for CustomVertex<'a, V, F>
+where
+    V: Vertex,
+{
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let [x, y, z] = self.vertices[self.index].pos().map(f32::to_bits);
+
+        // replace negative zero with zero
+        let x = if x == 0x80000000 { 0 } else { x };
+        let y = if y == 0x80000000 { 0 } else { y };
+        let z = if z == 0x80000000 { 0 } else { z };
+
+        // scramble bits to make sure that integer coordinates have entropy in lower bits
+        let x = x ^ (x >> 17);
+        let y = y ^ (y >> 17);
+        let z = z ^ (z >> 17);
+
+        // Optimized Spatial Hashing for Collision Detection of Deformable Objects
+        state.write_u32((x.wrapping_mul(73856093)) ^ (y.wrapping_mul(19349663)) ^ (z.wrapping_mul(83492791)));
+    }
+}
+
+/// Generates a vertex remap table from the vertex buffer and an optional index buffer and returns number of unique vertices.
+///
+/// As a result, all vertices that are equivalent map to the same (new) location, with no gaps in the resulting sequence.
+/// Equivalence is checked in two steps: vertex positions are compared for equality, and then the user-specified equality function is called.
+/// Resulting remap table maps old vertices to new vertices and can be used in [remap_vertex_buffer]/[remap_index_buffer].
+///
+/// # Arguments
+///
+/// * `destination`: must contain enough space for the resulting remap table (`vertices.len()` elements)
+/// * `indices`: can be `None` if the input is unindexed
+/// * `callback`: should return `true` if vertices with specified indices are equivalent; use `|_, _| true` if no additional equality check is needed
+#[cfg(feature = "experimental")]
+pub fn generate_vertex_remap_custom<V, F>(
+    destination: &mut [u32],
+    indices: Option<&[u32]>,
+    vertices: &[V],
+    callback: F,
+) -> usize
+where
+    V: Vertex,
+    F: Fn(usize, usize) -> bool,
+{
+    generate_vertex_remap_inner(destination, indices, vertices.len(), |index| CustomVertex {
+        vertices,
+        callback: &callback,
         index,
     })
 }
@@ -658,6 +746,29 @@ mod test {
         assert_eq!(6, res);
         assert_eq!(expectedib, pib);
         assert_eq!(expectedre, &pre[..expectedre.len()]);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_remap_custom() {
+        const VB: [[f32; 3]; 6] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, -0.0, 1.0],
+        ];
+
+        let mut remap = [0u32; 6];
+
+        let res = generate_vertex_remap_custom(&mut remap, None, &VB, |_, _| true);
+        assert_eq!(res, 4);
+        assert_eq!(remap, [0, 1, 2, 3, 1, 3]);
+
+        let res = generate_vertex_remap_custom(&mut remap, None, &VB, |_, _| false);
+        assert_eq!(res, 6);
+        assert_eq!(remap, [0, 1, 2, 3, 4, 5]);
     }
 
     #[test]

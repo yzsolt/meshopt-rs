@@ -1592,6 +1592,53 @@ fn provoking(mesh: &Mesh) {
     );
 }
 
+#[cfg(feature = "experimental")]
+fn reindex_compare(vertices: &[DemoVertex], lhs: usize, rhs: usize) -> bool {
+    let lv = &vertices[lhs];
+    let rv = &vertices[rhs];
+
+    let ln = lv.n[0] * lv.n[0] + lv.n[1] * lv.n[1] + lv.n[2] * lv.n[2];
+    let rn = rv.n[0] * rv.n[0] + rv.n[1] * rv.n[1] + rv.n[2] * rv.n[2];
+
+    // 1/1024px UV tolerance, 3 degree normal tolerance
+    (lv.t[0] - rv.t[0]).abs() < 1e-3
+        && (lv.t[1] - rv.t[1]).abs() < 1e-3
+        && (lv.n[0] * rv.n[0] + lv.n[1] * rv.n[1] + lv.n[2] * rv.n[2] >= 0.9986 * (ln * rn).sqrt())
+}
+
+#[cfg(feature = "experimental")]
+fn reindex_fuzzy(mesh: &Mesh) {
+    let mut pv = vec![PackedVertex::default(); mesh.vertices.len()];
+    pack_mesh(&mut pv, &mesh.vertices);
+
+    let mut remap = vec![0u32; mesh.vertices.len()];
+
+    let start = Instant::now();
+
+    let up = generate_vertex_remap(&mut remap, Some(&mesh.indices), &Stream::from_slice(&pv));
+
+    let middle = Instant::now();
+
+    let uf = generate_vertex_remap_custom(&mut remap, Some(&mesh.indices), &mesh.vertices, |lhs, rhs| {
+        reindex_compare(&mesh.vertices, lhs, rhs)
+    });
+
+    let end = Instant::now();
+
+    println!(
+        "ReindexQ : {} vertices => {} unique vertices in {:.2} msec",
+        mesh.vertices.len(),
+        up,
+        (middle - start).as_micros() as f64 / 1000.0
+    );
+    println!(
+        "ReindexF : {} vertices => {} unique vertices in {:.2} msec",
+        mesh.vertices.len(),
+        uf,
+        (end - middle).as_micros() as f64 / 1000.0
+    );
+}
+
 fn process(mesh: &Mesh) {
     optimize(mesh, "Original", |_| {});
     optimize(mesh, "Random", opt_random_shuffle);
@@ -1658,6 +1705,9 @@ fn process(mesh: &Mesh) {
 
     #[cfg(feature = "experimental")]
     spatial_sort_mesh_triangles(mesh);
+
+    #[cfg(feature = "experimental")]
+    reindex_fuzzy(mesh);
 }
 
 fn process_dev(mesh: &Mesh) {
