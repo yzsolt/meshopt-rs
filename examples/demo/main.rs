@@ -940,7 +940,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
     let end = Instant::now();
 
     println!(
-        "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec, clusterized in {:.2} msec, partitioned in {:.2} msec ({} clusters in {} groups)",
+        "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec, clusterized in {:.2} msec, partitioned in {:.2} msec ({} clusters in {} groups, {:.1} avg)",
         "SimplifyG",
         mesh.indices.len() / 3,
         lod.len() / 3,
@@ -949,7 +949,8 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
         (middle - start).as_micros() as f64 / 1000.0,
         (parttime - middle).as_micros() as f64 / 1000.0,
         meshlets.len(),
-        partition_count
+        partition_count,
+        meshlets.len() as f64 / partition_count as f64
     );
 }
 

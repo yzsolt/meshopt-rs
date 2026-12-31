@@ -35,6 +35,7 @@ struct Stats {
     vertices: usize,
 
     full_clusters: usize,
+    singleton_groups: usize,
 
     stuck_clusters: usize,
     stuck_triangles: usize,
@@ -93,6 +94,7 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
         let stuck = group.simplified.error == f32::MAX;
 
         level.groups += 1;
+        level.singleton_groups += (clusters.len() == 1) as usize;
         level.clusters += clusters.len();
         if stuck {
             level.stuck_clusters += clusters.len();
@@ -160,7 +162,7 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
         let inv_clusters = 1.0 / level.clusters as f64;
 
         print!(
-            "lod {}: {} clusters ({:.1}% full, {:.1} tri/cl, {:.1} vtx/cl, {:.2} connected, {:.1} boundary, {:.1} partition, {:.3} sah overhead, {:.6} radius), {} triangles",
+            "lod {}: {} clusters ({:.1}% full, {:.1} tri/cl, {:.1} vtx/cl, {:.2} connected, {:.1} boundary, {:.1} partition, {} singletons, {:.3} sah overhead, {:.6} radius), {} triangles",
             i,
             level.clusters,
             level.full_clusters as f64 * inv_clusters * 100.0,
@@ -169,6 +171,7 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
             connected as f64 * inv_clusters,
             boundary as f64 * inv_clusters,
             level.clusters as f64 / level.groups as f64,
+            level.singleton_groups,
             saho,
             level.radius * inv_clusters,
             level.triangles

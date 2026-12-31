@@ -50,51 +50,43 @@ fn filter_cluster_indices(
     offsets[cluster_index_counts.len()] = cluster_write as u32;
 }
 
-fn compute_cluster_bounds<V>(
-    cluster_bounds: &mut [[f32; 4]],
-    cluster_indices: &[u32],
-    cluster_offsets: &[u32],
-    cluster_count: usize,
-    vertices: &[V],
-) where
+fn compute_cluster_bounds<V>(indices: &[u32], vertices: &[V], out_center: &mut [f32; 3]) -> f32
+where
     V: Vertex,
 {
-    for i in 0..cluster_count {
-        let cluster = &cluster_indices[cluster_offsets[i] as usize..cluster_offsets[i + 1] as usize];
+    let mut center = [0f32; 3];
 
-        let mut center = [0f32; 3];
+    // approximate center of the cluster by averaging all vertex positions
+    for v in indices {
+        let p = vertices[*v as usize].pos();
 
-        // approximate center of the cluster by averaging all vertex positions
-        for v in cluster {
-            let p = vertices[*v as usize].pos();
-
-            center[0] += p[0];
-            center[1] += p[1];
-            center[2] += p[2];
-        }
-
-        // note: technically clusters can't be empty per partition_clusters but we check for a division by zero in case that changes
-        if !cluster.is_empty() {
-            center[0] /= cluster.len() as f32;
-            center[1] /= cluster.len() as f32;
-            center[2] /= cluster.len() as f32;
-        }
-
-        // compute radius of the bounding sphere for each cluster
-        let mut radiussq = 0f32;
-
-        for v in cluster {
-            let p = vertices[*v as usize].pos();
-
-            let d2 = (p[0] - center[0]) * (p[0] - center[0])
-                + (p[1] - center[1]) * (p[1] - center[1])
-                + (p[2] - center[2]) * (p[2] - center[2]);
-
-            radiussq = if radiussq < d2 { d2 } else { radiussq };
-        }
-
-        cluster_bounds[i] = [center[0], center[1], center[2], radiussq.sqrt()];
+        center[0] += p[0];
+        center[1] += p[1];
+        center[2] += p[2];
     }
+
+    // note: technically clusters can't be empty per partition_clusters but we check for a division by zero in case that changes
+    if !indices.is_empty() {
+        center[0] /= indices.len() as f32;
+        center[1] /= indices.len() as f32;
+        center[2] /= indices.len() as f32;
+    }
+
+    // compute radius of the bounding sphere for each cluster
+    let mut radiussq = 0f32;
+
+    for v in indices {
+        let p = vertices[*v as usize].pos();
+
+        let d2 = (p[0] - center[0]) * (p[0] - center[0])
+            + (p[1] - center[1]) * (p[1] - center[1])
+            + (p[2] - center[2]) * (p[2] - center[2]);
+
+        radiussq = if radiussq < d2 { d2 } else { radiussq };
+    }
+
+    *out_center = center;
+    radiussq.sqrt()
 }
 
 fn build_cluster_adjacency(
@@ -215,6 +207,9 @@ struct ClusterGroup {
     next: i32,
     size: u32, // 0 unless root
     vertices: u32,
+
+    center: [f32; 3],
+    radius: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -289,35 +284,36 @@ fn count_shared(groups: &[ClusterGroup], group1: i32, group2: i32, adjacency: &C
     total
 }
 
-fn merge_bounds(target: &mut [f32; 4], source: &[f32; 4]) {
-    let r1 = target[3];
-    let r2 = source[3];
-    let dx = source[0] - target[0];
-    let dy = source[1] - target[1];
-    let dz = source[2] - target[2];
+fn merge_bounds(target: &mut ClusterGroup, source: &ClusterGroup) {
+    let r1 = target.radius;
+    let r2 = source.radius;
+    let dx = source.center[0] - target.center[0];
+    let dy = source.center[1] - target.center[1];
+    let dz = source.center[2] - target.center[2];
     let d = (dx * dx + dy * dy + dz * dz).sqrt();
 
     if d + r1 < r2 {
-        *target = *source;
+        target.center = source.center;
+        target.radius = source.radius;
         return;
     }
 
     if d + r2 > r1 {
         let k = if d > 0.0 { (d + r2 - r1) / (2.0 * d) } else { 0.0 };
 
-        target[0] += dx * k;
-        target[1] += dy * k;
-        target[2] += dz * k;
-        target[3] = (d + r2 + r1) / 2.0;
+        target.center[0] += dx * k;
+        target.center[1] += dy * k;
+        target.center[2] += dz * k;
+        target.radius = (d + r2 + r1) / 2.0;
     }
 }
 
-fn bounds_score(target: &[f32; 4], source: &[f32; 4]) -> f32 {
-    let r1 = target[3];
-    let r2 = source[3];
-    let dx = source[0] - target[0];
-    let dy = source[1] - target[1];
-    let dz = source[2] - target[2];
+fn bounds_score(target: &ClusterGroup, source: &ClusterGroup) -> f32 {
+    let r1 = target.radius;
+    let r2 = source.radius;
+    let dx = source.center[0] - target.center[0];
+    let dy = source.center[1] - target.center[1];
+    let dz = source.center[2] - target.center[2];
     let d = (dx * dx + dy * dy + dz * dz).sqrt();
 
     let mr = if d + r1 < r2 {
@@ -336,7 +332,7 @@ fn pick_group_to_merge(
     id: i32,
     adjacency: &ClusterAdjacency,
     max_partition_size: usize,
-    cluster_bounds: Option<&[[f32; 4]]>,
+    use_bounds: bool,
 ) -> Option<i32> {
     assert!(groups[id as usize].size > 0);
 
@@ -365,8 +361,8 @@ fn pick_group_to_merge(
             let mut score = shared as i32 as f32 * (group_rsqrt + other_rsqrt);
 
             // incorporate spatial score to favor merging nearby groups
-            if let Some(cluster_bounds) = cluster_bounds {
-                score *= 1.0 + 0.4 * bounds_score(&cluster_bounds[id as usize], &cluster_bounds[other as usize]);
+            if use_bounds {
+                score *= 1.0 + 0.4 * bounds_score(&groups[id as usize], &groups[other as usize]);
             }
 
             if score > best_score {
@@ -381,7 +377,136 @@ fn pick_group_to_merge(
     best_group
 }
 
+fn merge_leaf(groups: &mut [ClusterGroup], order: &[u32], target_partition_size: usize, max_partition_size: usize) {
+    for id in order {
+        let id = *id as usize;
+        if groups[id].size == 0 || groups[id].size as usize >= target_partition_size {
+            continue;
+        }
+
+        let mut best_score = -1.0;
+        let mut best_group = None;
+
+        for other in order {
+            let other = *other as usize;
+            if id == other || groups[other].size == 0 {
+                continue;
+            }
+
+            if (groups[id].size + groups[other].size) as usize > max_partition_size {
+                continue;
+            }
+
+            // favor merging nearby groups
+            let score = bounds_score(&groups[id], &groups[other]);
+
+            if score > best_score {
+                best_score = score;
+                best_group = Some(other);
+            }
+        }
+
+        // merge id *into* best_group; that way, we may merge more groups into the same best_group, maximizing the chance of reaching target
+        if let Some(best_group) = best_group {
+            // combine groups by linking them together
+            let mut tail = best_group;
+            while groups[tail].next >= 0 {
+                tail = groups[tail].next as usize;
+            }
+
+            groups[tail].next = id as i32;
+
+            // update group sizes; note, we omit vertices update for simplicity as it's not used for spatial merge
+            groups[best_group].size += groups[id].size;
+            groups[id].size = 0;
+
+            // merge bounding spheres
+            let source = groups[id].clone();
+            merge_bounds(&mut groups[best_group], &source);
+            groups[id].radius = 0.0;
+        }
+    }
+}
+
+fn merge_partition(order: &mut [u32], groups: &[ClusterGroup], axis: usize, pivot: f32) -> usize {
+    let mut m = 0;
+
+    // invariant: elements in range [0, m) are < pivot, elements in range [m, i) are >= pivot
+    for i in 0..order.len() {
+        let v = groups[order[i] as usize].center[axis];
+
+        // swap(m, i) unconditionally
+        order.swap(m, i);
+
+        // when v >= pivot, we swap i with m without advancing it, preserving invariants
+        m += (v < pivot) as usize;
+    }
+
+    m
+}
+
+fn merge_spatial(
+    groups: &mut [ClusterGroup],
+    order: &mut [u32],
+    target_partition_size: usize,
+    max_partition_size: usize,
+    leaf_size: usize,
+) {
+    let count = order.len();
+
+    let mut total = 0;
+    for id in order.iter() {
+        total += groups[*id as usize].size as usize;
+    }
+
+    if total <= max_partition_size || count <= leaf_size {
+        return merge_leaf(groups, order, target_partition_size, max_partition_size);
+    }
+
+    let mut mean = [0f32; 3];
+    let mut vars = [0f32; 3];
+    let mut runc = 1.0;
+    let mut runs = 1.0;
+
+    // gather statistics on the points in the subtree using Welford's algorithm
+    for id in order.iter() {
+        let point = &groups[*id as usize].center;
+
+        for k in 0..3 {
+            let delta = point[k] - mean[k];
+            mean[k] += delta * runs;
+            vars[k] += delta * (point[k] - mean[k]);
+        }
+
+        runc += 1.0;
+        runs = 1.0 / runc;
+    }
+
+    // split axis is one where the variance is largest
+    let axis = if vars[0] >= vars[1] && vars[0] >= vars[2] {
+        0
+    } else if vars[1] >= vars[2] {
+        1
+    } else {
+        2
+    };
+
+    let split = mean[axis];
+    let mut middle = merge_partition(order, groups, axis, split);
+
+    // enforce balance for degenerate partitions
+    if middle <= leaf_size / 2 || count - middle <= leaf_size / 2 {
+        middle = count / 2;
+    }
+
+    let (left, right) = order.split_at_mut(middle);
+
+    merge_spatial(groups, left, target_partition_size, max_partition_size, leaf_size);
+    merge_spatial(groups, right, target_partition_size, max_partition_size, leaf_size);
+}
+
 /// Partitions clusters into groups of similar size, prioritizing grouping clusters that share vertices or are close to each other.
+/// When vertices are not provided, only clusters that share vertices will be grouped together, which may result in small partitions for some inputs.
 ///
 /// Returns the total number of partitions. `destination[i]` will contain the partition id for cluster `i`.
 ///
@@ -390,8 +515,8 @@ fn pick_group_to_merge(
 /// * `destination`: must contain enough space for the resulting partition data (`cluster_index_counts.len()` elements)
 /// * `cluster_indices`: should have the vertex indices referenced by each cluster, stored sequentially
 /// * `cluster_index_counts`: should have the number of indices in each cluster; sum of all counts must be equal to `cluster_indices.len()`
-/// * `vertices`: can be `None` if positions should not be used
-/// * `target_partition_size`: target size for each partition, in clusters; the resulting partitions may be smaller or larger
+/// * `vertices`: can be `None`; when it's not `None`, their positions are used to group clusters that are close to each other
+/// * `target_partition_size`: target size for each partition, in clusters; the resulting partitions may be smaller or larger (up to target + target/3)
 pub fn partition_clusters<V>(
     destination: &mut [u32],
     cluster_indices: &[u32],
@@ -425,19 +550,6 @@ where
     );
     let cluster_indices = &cluster_newindices[..];
 
-    // compute bounding sphere for each cluster if positions are provided
-    let mut cluster_bounds = vertices.map(|vertices| {
-        let mut cluster_bounds = vec![[0f32; 4]; cluster_count];
-        compute_cluster_bounds(
-            &mut cluster_bounds,
-            cluster_indices,
-            &cluster_offsets,
-            cluster_count,
-            vertices,
-        );
-        cluster_bounds
-    });
-
     // build cluster adjacency along with edge weights (shared vertex count)
     let adjacency = build_cluster_adjacency(cluster_indices, &cluster_offsets, cluster_count, vertex_count);
 
@@ -453,6 +565,15 @@ where
         groups[i].size = 1;
         groups[i].vertices = cluster_offsets[i + 1] - cluster_offsets[i];
         assert!(groups[i].vertices > 0);
+
+        // compute bounding sphere for each cluster if positions are provided
+        if let Some(vertices) = vertices {
+            groups[i].radius = compute_cluster_bounds(
+                &cluster_indices[cluster_offsets[i] as usize..cluster_offsets[i + 1] as usize],
+                vertices,
+                &mut groups[i].center,
+            );
+        }
 
         let item = GroupOrder {
             id: i as u32,
@@ -494,7 +615,7 @@ where
             id as i32,
             &adjacency,
             max_partition_size,
-            cluster_bounds.as_deref(),
+            /* use_bounds= */ vertices.is_some(),
         );
 
         // we can't grow the group any more, emit as is
@@ -506,13 +627,12 @@ where
         let shared = count_shared(&groups, id as i32, best_group, &adjacency);
 
         // combine groups by linking them together
-        assert!(groups[best_group as usize].size > 0);
-
-        let mut i = id;
-        while groups[i].next >= 0 {
-            i = groups[i].next as usize;
+        let mut tail = id;
+        while groups[tail].next >= 0 {
+            tail = groups[tail].next as usize;
         }
-        groups[i].next = best_group;
+
+        groups[tail].next = best_group;
 
         // update group sizes; note, the vertex update is a O(1) approximation which avoids recomputing the true size
         let best_group = best_group as usize;
@@ -529,10 +649,10 @@ where
         groups[best_group].vertices = 0;
 
         // merge bounding spheres if bounds are available
-        if let Some(cluster_bounds) = &mut cluster_bounds {
-            let source = cluster_bounds[best_group];
-            merge_bounds(&mut cluster_bounds[id], &source);
-            cluster_bounds[best_group] = [0.0; 4];
+        if vertices.is_some() {
+            let source = groups[best_group].clone();
+            merge_bounds(&mut groups[id], &source);
+            groups[best_group].radius = 0.0;
         }
 
         // re-associate all clusters back to the merged group
@@ -548,6 +668,22 @@ where
         pending += 1;
     }
 
+    // if vertex positions are provided, we do a final pass to see if we can merge small groups based on spatial locality alone
+    if vertices.is_some() {
+        let mut merge_order: Vec<u32> = (0..cluster_count as u32)
+            .filter(|i| groups[*i as usize].size > 0)
+            .collect();
+
+        merge_spatial(
+            &mut groups,
+            &mut merge_order,
+            target_partition_size,
+            max_partition_size,
+            /* leaf_size= */ 8,
+        );
+    }
+
+    // output each remaining group
     let mut next_group = 0;
 
     for i in 0..cluster_count {
@@ -630,6 +766,37 @@ mod test {
 
         assert_eq!(partition_clusters(&mut part, &ci, &cc, Some(&vb), 7, 2), 2);
         assert_eq!(part, [0, 1, 0]);
+    }
+
+    #[test]
+    fn test_partition_spatial_merge() {
+        #[rustfmt::skip]
+        let ci = [
+            0, 1, 2,
+            3, 4, 5,
+            6, 7, 8,
+        ];
+
+        let vb = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 1.0, 0.0],
+            [10.0, 2.0, 0.0],
+        ];
+
+        let cc = [3; 3];
+        let mut part = [0; 3];
+
+        assert_eq!(partition_clusters(&mut part, &ci, &cc, NO_VERTICES, 9, 2), 3);
+        assert_eq!(part, [0, 1, 2]);
+
+        assert_eq!(partition_clusters(&mut part, &ci, &cc, Some(&vb), 9, 2), 2);
+        assert_eq!(part, [0, 0, 1]);
     }
 
     #[test]

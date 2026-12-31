@@ -27,8 +27,9 @@ pub struct ClodConfig {
     pub min_triangles: usize,
     pub max_triangles: usize,
 
-    // partition size; maps to partition_clusters parameter
-    // note: this is the target size; actual partitions may be up to 1/3 larger (e.g. target 24 results in maximum 32)
+    // partitioning setup; maps to partition_clusters parameters
+    // note: partition size is the target size, not maximum; actual partitions may be up to 1/3 larger (e.g. target 24 results in maximum 32)
+    pub partition_spatial: bool,
     pub partition_size: usize,
 
     // clusterization setup; maps to build_meshlets_spatial / build_meshlets_flex
@@ -227,7 +228,7 @@ fn clusterize(config: &ClodConfig, vertices: &[impl Vertex], indices: &[u32]) ->
 }
 
 fn partition<V, const ATTR_COUNT: usize>(
-    partition_size: usize,
+    config: &ClodConfig,
     mesh: &ClodMesh<V, ATTR_COUNT>,
     clusters: &[Cluster],
     pending: &[i32],
@@ -236,7 +237,7 @@ fn partition<V, const ATTR_COUNT: usize>(
 where
     V: Vertex,
 {
-    if pending.len() <= partition_size {
+    if pending.len() <= config.partition_size {
         return vec![pending.to_vec()];
     }
 
@@ -260,13 +261,13 @@ where
         &mut cluster_part,
         &cluster_indices,
         &cluster_counts,
-        Some(mesh.vertices),
+        config.partition_spatial.then_some(mesh.vertices),
         remap.len(),
-        partition_size,
+        config.partition_size,
     );
 
     let mut partitions: Vec<_> = (0..partition_count)
-        .map(|_| Vec::with_capacity(partition_size + partition_size / 2))
+        .map(|_| Vec::with_capacity(config.partition_size + config.partition_size / 3))
         .collect();
 
     for (p, part) in pending.iter().zip(&cluster_part) {
@@ -474,6 +475,7 @@ pub fn clod_default_config(max_triangles: usize) -> ClodConfig {
         min_triangles: (max_triangles / 3) & !3,
         max_triangles,
 
+        partition_spatial: true,
         partition_size: 16,
 
         cluster_spatial: false,
@@ -562,7 +564,7 @@ where
 
     // merge and simplify clusters until we can't merge anymore
     while pending.len() > 1 {
-        let groups = partition(config.partition_size, mesh, &clusters, &pending, &remap);
+        let groups = partition(config, mesh, &clusters, &pending, &remap);
 
         pending.clear();
 
