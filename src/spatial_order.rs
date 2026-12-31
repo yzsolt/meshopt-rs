@@ -17,7 +17,7 @@ fn part_1_by_2(mut x: u64) -> u64 {
     x
 }
 
-fn compute_order<V>(result: &mut [u64], vertices: &[V])
+fn compute_order<V>(result: &mut [u64], vertices: &[V], morton: bool)
 where
     V: Vertex,
 {
@@ -34,21 +34,53 @@ where
         let y = ((v[1] - minv[1]) * scale + 0.5) as i32;
         let z = ((v[2] - minv[2]) * scale + 0.5) as i32;
 
-        result[i] = part_1_by_2(x as u64) | (part_1_by_2(y as u64) << 1) | (part_1_by_2(z as u64) << 2);
+        result[i] = if morton {
+            part_1_by_2(x as u64) | (part_1_by_2(y as u64) << 1) | (part_1_by_2(z as u64) << 2)
+        } else {
+            ((x as u64) << 0) | ((y as u64) << 20) | ((z as u64) << 40)
+        };
     }
 }
 
-fn compute_histogram(hist: &mut [[u32; 5]; 1024], data: &[u64]) {
-    // compute 5 10-bit histograms in parallel
-    for id in data {
-        hist[((id >> 0) & 1023) as usize][0] += 1;
-        hist[((id >> 10) & 1023) as usize][1] += 1;
-        hist[((id >> 20) & 1023) as usize][2] += 1;
-        hist[((id >> 30) & 1023) as usize][3] += 1;
-        hist[((id >> 40) & 1023) as usize][4] += 1;
+fn radix_sort_10(destination: &mut [u32], source: &[u32], keys: &[u16]) {
+    let mut hist = [0u32; 1024];
+
+    // compute histogram (assume keys are 10-bit)
+    for key in keys {
+        hist[*key as usize] += 1;
     }
 
-    let mut sum = [0; 5];
+    let mut sum = 0;
+
+    // replace histogram data with prefix histogram sums in-place
+    for h in &mut hist {
+        let sav = *h;
+        *h = sum;
+        sum += sav;
+    }
+
+    assert_eq!(sum as usize, keys.len());
+
+    // reorder values
+    for s in source {
+        let h = &mut hist[keys[*s as usize] as usize];
+
+        destination[*h as usize] = *s;
+        *h += 1;
+    }
+}
+
+#[cfg(feature = "experimental")]
+fn compute_histogram(hist: &mut [[u32; 2]; 256], data: &[u16]) {
+    // compute 2 8-bit histograms in parallel
+    for id in data {
+        let id = *id as usize;
+
+        hist[(id >> 0) & 255][0] += 1;
+        hist[(id >> 8) & 255][1] += 1;
+    }
+
+    let mut sum = [0; 2];
 
     // replace histogram data with prefix histogram sums in-place
     for h in hist {
@@ -56,24 +88,120 @@ fn compute_histogram(hist: &mut [[u32; 5]; 1024], data: &[u64]) {
 
         h.copy_from_slice(&sum);
 
-        for (s, h) in sum.iter_mut().zip(sav) {
-            *s += h;
-        }
+        sum[0] += sav[0];
+        sum[1] += sav[1];
     }
 
     assert!(sum.iter().all(|s| *s as usize == data.len()));
 }
 
-fn radix_pass(destination: &mut [u32], source: &[u32], keys: &[u64], hist: &mut [[u32; 5]; 1024], pass: i32) {
-    let bitoff = pass * 10;
+#[cfg(feature = "experimental")]
+fn radix_pass(destination: &mut [u32], source: &[u32], keys: &[u16], hist: &mut [[u32; 2]; 256], pass: usize) {
+    let bitoff = pass * 8;
 
     for s in source {
-        let id = (keys[*s as usize] >> bitoff) & 1023;
+        let id = (keys[*s as usize] >> bitoff) & 255;
 
-        let h = &mut hist[id as usize][pass as usize];
+        let h = &mut hist[id as usize][pass];
         destination[*h as usize] = *s;
         *h += 1;
     }
+}
+
+#[cfg(feature = "experimental")]
+fn partition_points(target: &mut [u32], order: &[u32], sides: &[u8], split: usize) {
+    let mut l = 0;
+    let mut r = split;
+
+    for index in order {
+        let side = sides[*index as usize] as usize;
+        target[if side != 0 { r } else { l }] = *index;
+        l += 1;
+        l -= side;
+        r += side;
+    }
+
+    assert!(l == split && r == order.len());
+}
+
+#[cfg(feature = "experimental")]
+fn split_points(
+    destination: &mut [u32],
+    axes: [&mut [u32]; 3],
+    keys: &[u64],
+    temp: &mut [u32],
+    sides: &mut [u8],
+    cluster_size: usize,
+) {
+    let count = axes[0].len();
+
+    if count <= cluster_size {
+        destination[..count].copy_from_slice(axes[0]);
+        return;
+    }
+
+    let mut bestk = None;
+    let mut bestdim = 0;
+
+    for k in 0..3 {
+        const MASK: u32 = (1 << 20) - 1;
+        let dim = ((keys[axes[k][count - 1] as usize] >> (k * 20)) as u32 & MASK)
+            - ((keys[axes[k][0] as usize] >> (k * 20)) as u32 & MASK);
+
+        if dim >= bestdim {
+            bestk = Some(k);
+            bestdim = dim;
+        }
+    }
+
+    let bestk = bestk.unwrap();
+
+    // split roughly in half, with the left split always being aligned to cluster size
+    let split = (count / 2).div_ceil(cluster_size) * cluster_size;
+    assert!(split > 0 && split < count);
+
+    // mark sides of split for partitioning
+    for index in &axes[bestk][..split] {
+        sides[*index as usize] = 0;
+    }
+
+    for index in &axes[bestk][split..] {
+        sides[*index as usize] = 1;
+    }
+
+    // partition all axes into two sides, maintaining order
+    for k in 0..3 {
+        if k == bestk {
+            continue;
+        }
+
+        let temp = &mut temp[..count];
+        temp.copy_from_slice(axes[k]);
+        partition_points(axes[k], temp, sides, split);
+    }
+
+    let [orderx, ordery, orderz] = axes;
+    let (orderxl, orderxr) = orderx.split_at_mut(split);
+    let (orderyl, orderyr) = ordery.split_at_mut(split);
+    let (orderzl, orderzr) = orderz.split_at_mut(split);
+    let (destinationl, destinationr) = destination.split_at_mut(split);
+
+    split_points(
+        destinationl,
+        [orderxl, orderyl, orderzl],
+        keys,
+        temp,
+        sides,
+        cluster_size,
+    );
+    split_points(
+        destinationr,
+        [orderxr, orderyr, orderzr],
+        keys,
+        temp,
+        sides,
+        cluster_size,
+    );
 }
 
 /// Generates a remap table that can be used to reorder points for spatial locality.
@@ -88,23 +216,28 @@ where
     V: Vertex,
 {
     let mut keys = vec![0; vertices.len()];
-    compute_order(&mut keys, vertices);
+    compute_order(&mut keys, vertices, /* morton= */ true);
 
-    let mut hist = [[0u32; 5]; 1024];
-    compute_histogram(&mut hist, &keys);
-
-    let mut scratch = vec![0; vertices.len()];
+    let mut scratch = vec![0u32; vertices.len()];
+    let mut keyk = vec![0u16; vertices.len()];
 
     for (i, d) in destination[0..vertices.len()].iter_mut().enumerate() {
         *d = i as u32;
     }
 
     // 5-pass radix sort computes the resulting order into scratch
-    radix_pass(&mut scratch, destination, &keys, &mut hist, 0);
-    radix_pass(destination, &scratch, &keys, &mut hist, 1);
-    radix_pass(&mut scratch, destination, &keys, &mut hist, 2);
-    radix_pass(destination, &scratch, &keys, &mut hist, 3);
-    radix_pass(&mut scratch, destination, &keys, &mut hist, 4);
+    for k in 0..5 {
+        // copy 10-bit key segments into keyk to reduce cache pressure during radix pass
+        for (kk, key) in keyk.iter_mut().zip(&keys) {
+            *kk = ((key >> (k * 10)) & 1023) as u16;
+        }
+
+        if k % 2 == 0 {
+            radix_sort_10(&mut scratch, &destination[0..vertices.len()], &keyk);
+        } else {
+            radix_sort_10(destination, &scratch, &keyk);
+        }
+    }
 
     // since our remap table is mapping old=>new, we need to reverse it
     for (i, s) in scratch.iter().enumerate() {
@@ -155,5 +288,77 @@ where
         let r = remap[i] as usize;
 
         destination[r * 3..r * 3 + 3].copy_from_slice(abc);
+    }
+}
+
+/// Reorders points into clusters optimized for spatial locality, and generates a new index buffer.
+///
+/// Ensures the output can be split into `cluster_size` chunks where each chunk has good positional locality. Only the last chunk will be smaller than `cluster_size`.
+///
+/// # Arguments
+///
+/// * `destination`: must contain enough space for the resulting index buffer (`vertices.len()` elements)
+#[cfg(feature = "experimental")]
+pub fn spatial_cluster_points<V>(destination: &mut [u32], vertices: &[V], cluster_size: usize)
+where
+    V: Vertex,
+{
+    assert!(cluster_size > 0);
+
+    let mut keys = vec![0; vertices.len()];
+    compute_order(&mut keys, vertices, /* morton= */ false);
+
+    let mut scratch = vec![0u32; vertices.len()];
+    let mut keyk = vec![0u16; vertices.len()];
+
+    let mut order: [Vec<u32>; 3] = std::array::from_fn(|k| {
+        // copy 16-bit key segments into keyk to reduce cache pressure during radix pass
+        for (kk, key) in keyk.iter_mut().zip(&keys) {
+            *kk = (key >> (k * 20)) as u16;
+        }
+
+        let mut hist = [[0u32; 2]; 256];
+        compute_histogram(&mut hist, &keyk);
+
+        let mut order: Vec<u32> = (0..vertices.len() as u32).collect();
+
+        radix_pass(&mut scratch, &order, &keyk, &mut hist, 0);
+        radix_pass(&mut order, &scratch, &keyk, &mut hist, 1);
+
+        order
+    });
+
+    let mut sides = vec![0u8; vertices.len()];
+
+    split_points(
+        destination,
+        order.each_mut().map(|o| o.as_mut_slice()),
+        &keys,
+        &mut scratch,
+        &mut sides,
+        cluster_size,
+    );
+}
+
+#[cfg(test)]
+mod test {
+    #[cfg(feature = "experimental")]
+    use super::*;
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_spatial_cluster_points() {
+        // two groups of points far apart, interleaved
+        let vb: Vec<_> = (0..10).map(|i| [(i % 2) as f32 * 100.0 + i as f32, 0.0, 0.0]).collect();
+
+        let mut index = [0u32; 10];
+        spatial_cluster_points(&mut index, &vb, 5);
+        assert_eq!(index, [0, 2, 4, 6, 8, 1, 3, 5, 7, 9]);
+
+        // only the last cluster can be smaller, and every point has to be used exactly once
+        spatial_cluster_points(&mut index, &vb, 4);
+        assert_eq!(index, [0, 2, 4, 6, 8, 1, 3, 5, 7, 9]);
+
+        spatial_cluster_points::<[f32; 3]>(&mut [], &[], 4);
     }
 }

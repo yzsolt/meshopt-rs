@@ -1621,6 +1621,34 @@ fn provoking(mesh: &Mesh) {
 }
 
 #[cfg(feature = "experimental")]
+fn spatial_cluster_mesh_points(mesh: &Mesh, cluster_size: usize) {
+    let start = Instant::now();
+
+    let mut index = vec![0u32; mesh.vertices.len()];
+    spatial_cluster_points(&mut index, &mesh.vertices, cluster_size);
+
+    let duration = start.elapsed();
+
+    let mut pv = vec![PackedVertexOct::default(); mesh.vertices.len()];
+    pack_mesh_oct(&mut pv, &mesh.vertices);
+
+    let pvo: Vec<_> = index.iter().map(|i| pv[*i as usize]).collect();
+
+    let mut vbuf = vec![0; encode_vertex_buffer_bound(mesh.vertices.len(), std::mem::size_of::<PackedVertexOct>())];
+    let vb_size = encode_vertex_buffer(&mut vbuf, &pvo, VertexEncodingVersion::V1).unwrap();
+    vbuf.resize(vb_size, 0);
+
+    let csize = compress_data(&vbuf);
+
+    println!(
+        "SpatialCP: {:.1} bits/vertex (post-deflate {:.1} bits/vertex); sort {:.2} msec",
+        (vbuf.len() * 8) as f64 / mesh.vertices.len() as f64,
+        (csize * 8) as f64 / mesh.vertices.len() as f64,
+        duration.as_micros() as f64 / 1000.0
+    );
+}
+
+#[cfg(feature = "experimental")]
 fn reindex_compare(vertices: &[DemoVertex], lhs: usize, rhs: usize) -> bool {
     let lv = &vertices[lhs];
     let rv = &vertices[rhs];
@@ -1754,6 +1782,9 @@ fn process(mesh: &Mesh) {
 
     #[cfg(feature = "experimental")]
     spatial_sort_mesh_triangles(mesh);
+
+    #[cfg(feature = "experimental")]
+    spatial_cluster_mesh_points(mesh, 64);
 
     #[cfg(feature = "experimental")]
     reindex_fuzzy(mesh);
