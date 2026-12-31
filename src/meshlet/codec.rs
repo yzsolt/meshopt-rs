@@ -134,32 +134,44 @@ fn encode_triangles(codes: &mut [u8], extra: &mut [u8], triangles: &[u8]) -> usi
 }
 
 fn encode_vertices(ctrl: &mut [u8], data: &mut [u8], vertices: &[u32]) -> usize {
-    // grouped varint, 2 bit per value to indicate 0/1/2/4 byte deltas
+    // grouped varint, 2 bit per value to indicate 0/1/2/3 byte deltas, with per-group 4-byte fallback
     ctrl.fill(0);
 
     let mut offset = 0;
 
     let mut last: u32 = u32::MAX;
 
-    for (i, vertex) in vertices.iter().enumerate() {
-        let d = vertex.wrapping_sub(last).wrapping_sub(1);
-        let v = (d << 1) ^ ((d as i32) >> 31) as u32;
+    for (group, ctrl) in vertices.chunks(4).zip(ctrl) {
+        let mut gv = [0u32; 4];
 
-        // 0/1/2/4 bytes per value
-        let code = match v {
-            0 => 0,
-            1..256 => 1,
-            256..65536 => 2,
-            _ => 3,
-        };
-        let length = if code == 3 { 4 } else { code };
+        for (v, vertex) in gv.iter_mut().zip(group) {
+            let d = vertex.wrapping_sub(last).wrapping_sub(1);
 
-        data[offset..offset + length].copy_from_slice(&v.to_le_bytes()[..length]);
-        offset += length;
+            *v = (d << 1) ^ ((d as i32) >> 31) as u32;
+            last = *vertex;
+        }
 
-        ctrl[i / 4] |= (code as u8) << ((i % 4) * 2);
+        // if any value needs 4 bytes, or if *all* values need 3 bytes, we use 4 bytes for all values
+        // this allows us to encode most 3-byte deltas with 3 bytes which saves space overall
+        let use4 = (gv[0] | gv[1] | gv[2] | gv[3]) > 0xffffff || gv.iter().all(|v| *v > 0xffff);
 
-        last = *vertex;
+        for (k, v) in gv.into_iter().enumerate() {
+            // 0/1/2/3 bytes per value, or all 4 values use 4 bytes
+            let code = match v {
+                _ if use4 => 3,
+                0 => 0,
+                1..256 => 1,
+                256..65536 => 2,
+                _ => 3,
+            };
+            let length = if use4 { 4 } else { code };
+
+            data[offset..offset + length].copy_from_slice(&v.to_le_bytes()[..length]);
+            offset += length;
+
+            // split low and high bits into two nibbles for better packing
+            *ctrl |= (((code & 1) << k) | ((code >> 1) << (k + 4))) as u8;
+        }
     }
 
     offset
@@ -278,27 +290,31 @@ fn decode_vertices<V: MeshletVertex>(
 ) -> Result<usize, DecodeError> {
     let mut last: u32 = u32::MAX;
 
-    const MASKS: [u32; 4] = [0, 0xff, 0xffff, 0xffffffff];
-    const LENGTHS: [usize; 4] = [0, 1, 2, 4];
+    const MASKS: [u32; 5] = [0, 0xff, 0xffff, 0xffffff, 0xffffffff];
 
-    for (i, vertex) in vertices.iter_mut().enumerate() {
+    for (group, code4) in vertices.chunks_mut(4).zip(ctrl) {
         if data > bound {
             return Err(DecodeError::UnexpectedEof);
         }
 
-        let code = ((ctrl[i / 4] >> ((i % 4) * 2)) & 3) as usize;
+        for k in 0..4 {
+            let code = ((code4 >> k) & 1) | ((code4 >> (k + 3)) & 2);
+            let length = if *code4 == 0xff { 4 } else { code as usize };
 
-        // branchlessly read up to 4 bytes
-        let v = u32::from_le_bytes(buffer[data..data + 4].try_into().unwrap()) & MASKS[code];
+            // branchlessly read up to 4 bytes
+            let v = u32::from_le_bytes(buffer[data..data + 4].try_into().unwrap()) & MASKS[length];
 
-        // unzigzag + 1
-        let d = (v >> 1) ^ (v & 1).wrapping_neg();
-        let r = last.wrapping_add(d).wrapping_add(1);
+            // unzigzag + 1
+            let d = (v >> 1) ^ (v & 1).wrapping_neg();
+            let r = last.wrapping_add(d).wrapping_add(1);
 
-        *vertex = V::from_index(r);
+            if let Some(vertex) = group.get_mut(k) {
+                *vertex = V::from_index(r);
+            }
 
-        data += LENGTHS[code];
-        last = r;
+            data += length;
+            last = r;
+        }
     }
 
     Ok(data)
@@ -310,7 +326,7 @@ pub fn encode_meshlet_bound(max_vertices: usize, max_triangles: usize) -> usize 
     let extra_size = max_triangles * 3;
 
     let ctrl_size = max_vertices.div_ceil(4);
-    let data_size = max_vertices * 4;
+    let data_size = max_vertices.div_ceil(4) * 16; // worst case: 16 bytes per vertex group
 
     let gap_size = 16usize.saturating_sub(codes_size + ctrl_size);
 

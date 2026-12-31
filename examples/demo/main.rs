@@ -478,9 +478,13 @@ fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reord
 
         let mbs = encode_meshlet(&mut cbuf, vertices, triangles).unwrap();
 
-        packed.push(meshlet.vertex_count as u8);
-        packed.push(meshlet.triangle_count as u8);
-        packed.extend((mbs as u16).to_le_bytes());
+        // 24-bit header: 7 bit (vertex_count-1), 7 bit (triangle_count-1), 10 bit size
+        // fits up to 128v/128t meshlet with 1024 bytes of encoded data; encode_meshlet_bound(128, 128) < 1000
+        assert!(meshlet.vertex_count - 1 < 128 && meshlet.triangle_count - 1 < 128 && mbs < 1024);
+        let header = ((meshlet.vertex_count - 1) & 0x7f)
+            | (((meshlet.triangle_count - 1) & 0x7f) << 7)
+            | ((mbs as u32 & 0x3ff) << 14);
+        packed.extend(&header.to_le_bytes()[..3]);
         packed.extend(&cbuf[..mbs]);
 
         let data = &cbuf[..mbs];
@@ -527,9 +531,12 @@ fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reord
 
         let mut p = &packed[..];
         for _ in 0..meshlets.len() {
-            let size = u16::from_le_bytes([p[2], p[3]]) as usize;
-            let _ = decode_meshlet_raw(&mut rv[..p[0] as usize], &mut rt[..p[1] as usize], &p[4..4 + size]);
-            p = &p[4 + size..];
+            let header = u32::from_le_bytes([p[0], p[1], p[2], 0]);
+            let vertex_count = (header & 0x7f) as usize + 1;
+            let triangle_count = ((header >> 7) & 0x7f) as usize + 1;
+            let size = ((header >> 14) & 0x3ff) as usize;
+            let _ = decode_meshlet_raw(&mut rv[..vertex_count], &mut rt[..triangle_count], &p[3..3 + size]);
+            p = &p[3 + size..];
         }
 
         mbtime = mbtime.min(start.elapsed().as_secs_f64());
