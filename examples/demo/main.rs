@@ -940,6 +940,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
         &mut partition,
         &cluster_indices,
         &cluster_sizes,
+        Some(&mesh.vertices),
         mesh.vertices.len(),
         TARGET_GROUP_SIZE,
     );
@@ -1760,17 +1761,9 @@ fn process(mesh: &Mesh) {
     coverage(mesh);
 }
 
-fn process_dev(mesh: &Mesh) {
-    meshlets(
-        mesh, /* scan= */ false, /* uniform= */ false, /* flex= */ false, false,
-    );
-    meshlets(
-        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ false, false,
-    );
+fn process_dev(#[allow(unused)] mesh: &Mesh) {
     #[cfg(feature = "experimental")]
-    meshlets(
-        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ false, /* split= */ true,
-    );
+    simplify_mesh_clusters(mesh, 0.2);
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {

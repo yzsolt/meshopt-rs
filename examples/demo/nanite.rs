@@ -40,6 +40,7 @@ const GROUP_SIZE: usize = 8;
 const USE_LOCKS: bool = true;
 const USE_NORMALS: bool = true;
 const USE_RETRY: bool = true;
+const USE_SPLIT: bool = false;
 const SIMPLIFY_THRESHOLD: f32 = 0.85;
 
 fn bounds(vertices: &[impl Vertex], indices: &[u32], error: f32) -> LodBounds {
@@ -97,6 +98,7 @@ fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
     const MAX_TRIANGLES: usize = CLUSTER_SIZE;
     const MIN_TRIANGLES: usize = (CLUSTER_SIZE / 3) & !3;
     const SPLIT_FACTOR: f32 = 2.0;
+    const FILL_WEIGHT: f32 = 0.75;
 
     let max_meshlets = build_meshlets_bound(indices.len(), MAX_VERTICES, MIN_TRIANGLES);
 
@@ -104,18 +106,32 @@ fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
     let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
     let mut meshlet_triangles = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
 
-    let count = build_meshlets_flex(
-        &mut meshlets,
-        &mut meshlet_vertices,
-        &mut meshlet_triangles,
-        indices,
-        vertices,
-        MAX_VERTICES,
-        MIN_TRIANGLES,
-        MAX_TRIANGLES,
-        0.0,
-        SPLIT_FACTOR,
-    );
+    let count = if USE_SPLIT {
+        build_meshlets_split(
+            &mut meshlets,
+            &mut meshlet_vertices,
+            &mut meshlet_triangles,
+            indices,
+            vertices,
+            MAX_VERTICES,
+            MIN_TRIANGLES,
+            MAX_TRIANGLES,
+            FILL_WEIGHT,
+        )
+    } else {
+        build_meshlets_flex(
+            &mut meshlets,
+            &mut meshlet_vertices,
+            &mut meshlet_triangles,
+            indices,
+            vertices,
+            MAX_VERTICES,
+            MIN_TRIANGLES,
+            MAX_TRIANGLES,
+            0.0,
+            SPLIT_FACTOR,
+        )
+    };
     meshlets.truncate(count);
 
     let mut clusters = vec![Cluster::default(); meshlets.len()];
@@ -141,7 +157,7 @@ fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
     clusters
 }
 
-fn partition(clusters: &[Cluster], pending: &[i32], remap: &[u32]) -> Vec<Vec<i32>> {
+fn partition(clusters: &[Cluster], pending: &[i32], remap: &[u32], vertices: &[impl Vertex]) -> Vec<Vec<i32>> {
     let mut cluster_counts = vec![0u32; pending.len()];
 
     let mut total_index_count = 0;
@@ -166,6 +182,7 @@ fn partition(clusters: &[Cluster], pending: &[i32], remap: &[u32]) -> Vec<Vec<i3
         &mut cluster_part,
         &cluster_indices,
         &cluster_counts,
+        Some(vertices),
         remap.len(),
         GROUP_SIZE,
     );
@@ -298,7 +315,7 @@ where
 
     // merge and simplify clusters until we can't merge anymore
     while pending.len() > 1 {
-        let groups = partition(&clusters, &pending, &remap);
+        let groups = partition(&clusters, &pending, &remap, vertices);
 
         if USE_LOCKS {
             lock_boundary(&mut locks, &groups, &clusters, &remap);
@@ -485,6 +502,7 @@ fn dump_metrics(level: i32, queue: &[Cluster], groups: &[Vec<i32>], remap: &[u32
     let mut components = 0;
     let mut xformed = 0;
     let mut boundary = 0;
+    let mut radius = 0f32;
 
     for group in groups {
         for g in group {
@@ -500,6 +518,7 @@ fn dump_metrics(level: i32, queue: &[Cluster], groups: &[Vec<i32>], remap: &[u32
             } else {
                 0
             };
+            radius += cluster.self_.radius;
         }
     }
 
@@ -517,7 +536,7 @@ fn dump_metrics(level: i32, queue: &[Cluster], groups: &[Vec<i32>], remap: &[u32
     let inv_clusters = 1.0 / clusters as f64;
 
     print!(
-        "lod {}: {} clusters ({:.1}% full, {:.1} tri/cl, {:.1} vtx/cl, {:.2} connected, {:.1} boundary, {:.1} partition), {} triangles",
+        "lod {}: {} clusters ({:.1}% full, {:.1} tri/cl, {:.1} vtx/cl, {:.2} connected, {:.1} boundary, {:.1} partition, {:.6} radius), {} triangles",
         level,
         clusters,
         full_clusters as f64 * inv_clusters * 100.0,
@@ -526,6 +545,7 @@ fn dump_metrics(level: i32, queue: &[Cluster], groups: &[Vec<i32>], remap: &[u32
         components as f64 * inv_clusters,
         boundary as f64 * inv_clusters,
         avg_group,
+        radius as f64 * inv_clusters,
         triangles
     );
     if stuck_clusters > 0 {
