@@ -1,5 +1,8 @@
 //! **Experimental** cluster partitioning
 
+// This work is based on:
+// Takio Kurita. An efficient agglomerative clustering algorithm using a heap. 1991
+
 use crate::vertex::Vertex;
 
 #[derive(Default)]

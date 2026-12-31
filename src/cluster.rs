@@ -1,5 +1,12 @@
 //! Meshlet building and cluster bounds generation
 
+// This work is based on:
+// Graham Wihlidal. Optimizing the Graphics Pipeline with Compute. 2016
+// Matthaeus Chajdas. GeometryFX 1.2 - Cluster Culling. 2016
+// Jack Ritter. An Efficient Bounding Sphere. 1990
+// Thomas Larsson. Fast and Tight Fitting Bounding Spheres. 2008
+// Ingo Wald, Vlastimil Havran. On building fast kd-Trees for Ray Tracing, and on doing that in O(N log N). 2006
+
 use crate::quantize::quantize_snorm;
 use crate::util::zero_inverse;
 use crate::vertex::{TriangleAdjacency, Vertex, build_triangle_adjacency};
@@ -848,7 +855,7 @@ fn bvh_pack_tail(
 #[cfg(feature = "experimental")]
 fn bvh_divisible(count: usize, min: usize, max: usize) -> bool {
     // count is representable as a sum of values in [min..max] if if it in range of [k*min..k*min+k*(max-min)]
-    // equivalent to ceil(count / max) <= floor(count / min), but the form below allows using idiv
+    // equivalent to ceil(count / max) <= floor(count / min), but the form below allows using idiv (see nv_cluster_builder)
     // we avoid expensive integer divisions in the common case where min is <= max/2
     if min * 2 <= max {
         count >= min
