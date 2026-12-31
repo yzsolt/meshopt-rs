@@ -551,8 +551,8 @@ impl CollapseUnion {
         Self { data: bidi }
     }
 
-    pub fn bidi(&self) -> u32 {
-        self.data
+    pub fn bidi(&self) -> bool {
+        self.data != 0
     }
 
     pub fn error(&self) -> f32 {
@@ -840,7 +840,6 @@ impl AddAssign for QuadricGrad {
     }
 }
 
-#[cfg(feature = "experimental")]
 #[derive(Default, Debug, Clone, Copy)]
 struct Reservoir {
     x: f32,
@@ -1138,6 +1137,7 @@ fn pick_edge_collapses(
     collapse_count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rank_edge_collapses<const ATTR_COUNT: usize>(
     collapses: &mut [Collapse],
     vertex_positions: &[Vector3],
@@ -1146,6 +1146,10 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
     attribute_quadrics: &[Quadric],
     attribute_gradients: &[[QuadricGrad; ATTR_COUNT]],
     remap: &[u32],
+    wedge: &[u32],
+    vertex_kind: &[VertexKind],
+    loop_: &[u32],
+    loopback: &[u32],
 ) {
     for c in collapses {
         let i0 = c.v0;
@@ -1153,8 +1157,8 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
 
         // most edges are bidirectional which means we need to evaluate errors for two collapses
         // to keep this code branchless we just use the same edge for unidirectional edges
-        let j0 = if c.u.bidi() != 0 { i1 } else { i0 };
-        let j1 = if c.u.bidi() != 0 { i0 } else { i1 };
+        let j0 = if c.u.bidi() { i1 } else { i0 };
+        let j1 = if c.u.bidi() { i0 } else { i1 };
 
         let ri0 = remap[i0 as usize] as usize;
         let rj0 = remap[j0 as usize] as usize;
@@ -1163,7 +1167,11 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
         let qj = vertex_quadrics[rj0];
 
         let mut ei = qi.error(&vertex_positions[i1 as usize]);
-        let mut ej = qj.error(&vertex_positions[j1 as usize]);
+        let mut ej = if c.u.bidi() {
+            qj.error(&vertex_positions[j1 as usize])
+        } else {
+            f32::MAX
+        };
 
         if ATTR_COUNT > 0 {
             let agi = attribute_quadrics[i0 as usize];
@@ -1175,11 +1183,49 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                 &vertex_positions[i1 as usize],
                 &vertex_attributes[i1 as usize],
             );
-            ej += agj.error_grad(
-                &attribute_gradients[j0 as usize],
-                &vertex_positions[j1 as usize],
-                &vertex_attributes[j1 as usize],
-            );
+            ej += if c.u.bidi() {
+                agj.error_grad(
+                    &attribute_gradients[j0 as usize],
+                    &vertex_positions[j1 as usize],
+                    &vertex_attributes[j1 as usize],
+                )
+            } else {
+                0.0
+            };
+
+            // note: seam edges need to aggregate attribute errors between primary and secondary edges, as attribute quadrics are separate
+            if vertex_kind[i0 as usize] == VertexKind::Seam {
+                // for seam collapses we need to find the seam pair; this is a bit tricky since we need to rely on edge loops as target vertex may be locked (and thus have more than two wedges)
+                let s0 = wedge[i0 as usize];
+                let mut s1 = if loop_[i0 as usize] == i1 {
+                    loopback[s0 as usize]
+                } else {
+                    loop_[s0 as usize]
+                };
+
+                assert!(s0 != i0 && wedge[s0 as usize] == i0);
+                assert!(s1 != INVALID_INDEX && remap[s1 as usize] == remap[i1 as usize]);
+
+                // note: this should never happen due to the assertion above, but when disabled if we ever hit this case we'll get a memory safety issue; for now play it safe
+                if s1 == INVALID_INDEX {
+                    s1 = wedge[i1 as usize];
+                }
+
+                ei += attribute_quadrics[s0 as usize].error_grad(
+                    &attribute_gradients[s0 as usize],
+                    &vertex_positions[s1 as usize],
+                    &vertex_attributes[s1 as usize],
+                );
+                ej += if c.u.bidi() {
+                    attribute_quadrics[s1 as usize].error_grad(
+                        &attribute_gradients[s1 as usize],
+                        &vertex_positions[s0 as usize],
+                        &vertex_attributes[s0 as usize],
+                    )
+                } else {
+                    0.0
+                };
+            }
         }
 
         // pick edge direction with minimal error
@@ -1322,7 +1368,7 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
                 }
             }
             VertexKind::Seam => {
-                // for seam collapses we need to move the seam pair together; this is a bit tricky to compute since we need to rely on edge loops as target vertex may be locked (and thus have more than two wedges)
+                // for seam collapses we need to move the seam pair together; this is a bit tricky since we need to rely on edge loops as target vertex may be locked (and thus have more than two wedges)
                 let s0 = wedge[i0] as usize;
                 let mut s1 = if loop_[i0] as usize == i1 {
                     loopback[s0]
@@ -1616,270 +1662,268 @@ fn prune_components(
     write
 }
 
+#[derive(PartialEq, Eq, Clone, Copy, Default)]
+struct VertexId(u32);
+
+impl std::hash::Hash for VertexId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let mut h = self.0;
+
+        // MurmurHash2 finalizer
+        h ^= h >> 13;
+        h = h.wrapping_mul(0x5bd1e995);
+        h ^= h >> 15;
+
+        state.write_u32(h);
+    }
+}
+
+fn compute_vertex_ids(vertex_ids: &mut [VertexId], vertex_positions: &[Vector3], grid_size: i32) {
+    assert!((1..=1024).contains(&grid_size));
+    let cell_scale = (grid_size - 1) as f32;
+
+    for (pos, id) in vertex_positions.iter().zip(vertex_ids.iter_mut()) {
+        let xi = (pos.x * cell_scale + 0.5) as i32;
+        let yi = (pos.y * cell_scale + 0.5) as i32;
+        let zi = (pos.z * cell_scale + 0.5) as i32;
+
+        *id = VertexId(((xi << 20) | (yi << 10) | zi) as u32);
+    }
+}
+
 #[cfg(feature = "experimental")]
-mod experimental {
-    use super::*;
-    use std::hash::{Hash, Hasher};
+fn count_triangles(vertex_ids: &[VertexId], indices: &[u32]) -> usize {
+    let mut result = 0;
 
-    #[derive(PartialEq, Eq, Clone, Copy, Default)]
-    pub struct VertexId(pub u32);
+    for abc in indices.chunks_exact(3) {
+        let id0 = vertex_ids[abc[0] as usize];
+        let id1 = vertex_ids[abc[1] as usize];
+        let id2 = vertex_ids[abc[2] as usize];
 
-    impl Hash for VertexId {
-        fn hash<H: Hasher>(&self, state: &mut H) {
-            let mut h = self.0;
-
-            // MurmurHash2 finalizer
-            h ^= h >> 13;
-            h = h.wrapping_mul(0x5bd1e995);
-            h ^= h >> 15;
-
-            state.write_u32(h);
-        }
+        result += ((id0 != id1) && (id0 != id2) && (id1 != id2)) as usize;
     }
 
-    pub fn compute_vertex_ids(vertex_ids: &mut [VertexId], vertex_positions: &[Vector3], grid_size: i32) {
-        assert!((1..=1024).contains(&grid_size));
-        let cell_scale = (grid_size - 1) as f32;
+    result
+}
 
-        for (pos, id) in vertex_positions.iter().zip(vertex_ids.iter_mut()) {
-            let xi = (pos.x * cell_scale + 0.5) as i32;
-            let yi = (pos.y * cell_scale + 0.5) as i32;
-            let zi = (pos.z * cell_scale + 0.5) as i32;
+fn fill_vertex_cells(
+    table: &mut HashMap<VertexId, u32, BuildNoopHasher>,
+    vertex_cells: &mut [u32],
+    vertex_ids: &[VertexId],
+) -> usize {
+    let mut result: usize = 0;
 
-            *id = VertexId(((xi << 20) | (yi << 10) | zi) as u32);
-        }
+    for i in 0..vertex_ids.len() {
+        vertex_cells[i] = match table.entry(vertex_ids[i]) {
+            Entry::Occupied(entry) => vertex_cells[*entry.get() as usize],
+            Entry::Vacant(entry) => {
+                entry.insert(i as u32);
+                result += 1;
+                result as u32 - 1
+            }
+        };
     }
 
-    pub fn count_triangles(vertex_ids: &[VertexId], indices: &[u32]) -> usize {
-        let mut result = 0;
+    result
+}
 
-        for abc in indices.chunks_exact(3) {
-            let id0 = vertex_ids[abc[0] as usize];
-            let id1 = vertex_ids[abc[1] as usize];
-            let id2 = vertex_ids[abc[2] as usize];
+fn count_vertex_cells(table: &mut HashMap<VertexId, u32, BuildNoopHasher>, vertex_ids: &[VertexId]) -> usize {
+    table.clear();
 
-            result += ((id0 != id1) && (id0 != id2) && (id1 != id2)) as usize;
-        }
+    let mut result = 0;
 
-        result
+    for id in vertex_ids {
+        result += match table.entry(*id) {
+            Entry::Occupied(mut entry) => {
+                *entry.get_mut() = id.0;
+                0
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(id.0);
+                1
+            }
+        };
     }
 
-    pub fn fill_vertex_cells(
-        table: &mut HashMap<VertexId, u32, BuildNoopHasher>,
-        vertex_cells: &mut [u32],
-        vertex_ids: &[VertexId],
-    ) -> usize {
-        let mut result: usize = 0;
+    result
+}
 
-        for i in 0..vertex_ids.len() {
-            vertex_cells[i] = match table.entry(vertex_ids[i]) {
-                Entry::Occupied(entry) => vertex_cells[*entry.get() as usize],
+#[cfg(feature = "experimental")]
+fn fill_cell_quadrics(
+    cell_quadrics: &mut [Quadric],
+    indices: &[u32],
+    vertex_positions: &[Vector3],
+    vertex_cells: &[u32],
+) {
+    for abc in indices.chunks_exact(3) {
+        let i0 = abc[0] as usize;
+        let i1 = abc[1] as usize;
+        let i2 = abc[2] as usize;
+
+        let c0 = vertex_cells[i0] as usize;
+        let c1 = vertex_cells[i1] as usize;
+        let c2 = vertex_cells[i2] as usize;
+
+        let single_cell = (c0 == c1) & (c0 == c2);
+
+        let q = Quadric::from_triangle(
+            &vertex_positions[i0],
+            &vertex_positions[i1],
+            &vertex_positions[i2],
+            if single_cell { 3.0 } else { 1.0 },
+        );
+
+        if single_cell {
+            cell_quadrics[c0] += q;
+        } else {
+            cell_quadrics[c0] += q;
+            cell_quadrics[c1] += q;
+            cell_quadrics[c2] += q;
+        }
+    }
+}
+
+fn fill_cell_reservoirs<V>(
+    cell_reservoirs: &mut [Reservoir],
+    vertex_positions: &[Vector3],
+    vertices: &[V],
+    vertex_cells: &[u32],
+) where
+    V: Vertex,
+{
+    for (cell, (vp, v)) in vertex_cells.iter().zip(vertex_positions.iter().zip(vertices.iter())) {
+        let r = &mut cell_reservoirs[*cell as usize];
+
+        let color = if V::HAS_COLORS { v.colors() } else { [0f32; 3] };
+
+        r.x += vp.x;
+        r.y += vp.y;
+        r.z += vp.z;
+        r.r += color[0];
+        r.g += color[1];
+        r.b += color[2];
+        r.w += 1.0;
+    }
+
+    for r in cell_reservoirs {
+        let iw = zero_inverse(r.w);
+
+        r.x *= iw;
+        r.y *= iw;
+        r.z *= iw;
+        r.r *= iw;
+        r.g *= iw;
+        r.b *= iw;
+    }
+}
+
+#[cfg(feature = "experimental")]
+fn fill_cell_remap(
+    cell_remap: &mut [u32],
+    cell_errors: &mut [f32],
+    vertex_cells: &[u32],
+    cell_quadrics: &[Quadric],
+    vertex_positions: &[Vector3],
+) {
+    for ((i, c), v) in vertex_cells.iter().enumerate().zip(vertex_positions.iter()) {
+        let cell = *c as usize;
+        let error = cell_quadrics[cell].error(v);
+
+        if cell_remap[cell] == INVALID_INDEX || cell_errors[cell] > error {
+            cell_remap[cell] = i as u32;
+            cell_errors[cell] = error;
+        }
+    }
+}
+
+fn fill_cell_remap2<V>(
+    cell_remap: &mut [u32],
+    cell_errors: &mut [f32],
+    vertex_cells: &[u32],
+    cell_reservoirs: &[Reservoir],
+    vertex_positions: &[Vector3],
+    vertices: &[V],
+    color_weight: f32,
+) where
+    V: Vertex,
+{
+    for ((i, c), (vp, v)) in vertex_cells
+        .iter()
+        .enumerate()
+        .zip(vertex_positions.iter().zip(vertices.iter()))
+    {
+        let cell = *c as usize;
+        let r = &cell_reservoirs[cell];
+
+        let color = if V::HAS_COLORS { v.colors() } else { [0f32; 3] };
+
+        let pos_error = (vp.x - r.x) * (vp.x - r.x) + (vp.y - r.y) * (vp.y - r.y) + (vp.z - r.z) * (vp.z - r.z);
+        let col_error = (color[0] - r.r) * (color[0] - r.r)
+            + (color[1] - r.g) * (color[1] - r.g)
+            + (color[2] - r.b) * (color[2] - r.b);
+        let error = pos_error + color_weight * col_error;
+
+        if cell_remap[cell] == INVALID_INDEX || cell_errors[cell] > error {
+            cell_remap[cell] = i as u32;
+            cell_errors[cell] = error;
+        }
+    }
+}
+
+#[cfg(feature = "experimental")]
+fn filter_triangles(
+    destination: &mut [u32],
+    tritable: &mut HashMap<hash::VertexPosition, u32, BuildNoopHasher>,
+    indices: &[u32],
+    vertex_cells: &[u32],
+    cell_remap: &[u32],
+) -> usize {
+    let mut result = 0;
+
+    for idx in indices.chunks_exact(3) {
+        let c0 = vertex_cells[idx[0] as usize] as usize;
+        let c1 = vertex_cells[idx[1] as usize] as usize;
+        let c2 = vertex_cells[idx[2] as usize] as usize;
+
+        if c0 != c1 && c0 != c2 && c1 != c2 {
+            let a = cell_remap[c0];
+            let b = cell_remap[c1];
+            let c = cell_remap[c2];
+
+            let mut abc = [a, b, c];
+
+            if b < a && b < c {
+                abc.rotate_left(1);
+            } else if c < a && c < b {
+                abc.rotate_right(1);
+            };
+
+            destination[result * 3..result * 3 + 3].copy_from_slice(&abc);
+
+            let p = hash::VertexPosition([
+                f32::from_bits(abc[0]),
+                f32::from_bits(abc[1]),
+                f32::from_bits(abc[2]),
+            ]);
+
+            match tritable.entry(p) {
+                Entry::Occupied(_entry) => {}
                 Entry::Vacant(entry) => {
-                    entry.insert(i as u32);
+                    entry.insert(result as u32);
                     result += 1;
-                    result as u32 - 1
-                }
-            };
-        }
-
-        result
-    }
-
-    pub fn count_vertex_cells(table: &mut HashMap<VertexId, u32, BuildNoopHasher>, vertex_ids: &[VertexId]) -> usize {
-        table.clear();
-
-        let mut result = 0;
-
-        for id in vertex_ids {
-            result += match table.entry(*id) {
-                Entry::Occupied(mut entry) => {
-                    *entry.get_mut() = id.0;
-                    0
-                }
-                Entry::Vacant(entry) => {
-                    entry.insert(id.0);
-                    1
-                }
-            };
-        }
-
-        result
-    }
-
-    pub fn fill_cell_quadrics(
-        cell_quadrics: &mut [Quadric],
-        indices: &[u32],
-        vertex_positions: &[Vector3],
-        vertex_cells: &[u32],
-    ) {
-        for abc in indices.chunks_exact(3) {
-            let i0 = abc[0] as usize;
-            let i1 = abc[1] as usize;
-            let i2 = abc[2] as usize;
-
-            let c0 = vertex_cells[i0] as usize;
-            let c1 = vertex_cells[i1] as usize;
-            let c2 = vertex_cells[i2] as usize;
-
-            let single_cell = (c0 == c1) & (c0 == c2);
-
-            let q = Quadric::from_triangle(
-                &vertex_positions[i0],
-                &vertex_positions[i1],
-                &vertex_positions[i2],
-                if single_cell { 3.0 } else { 1.0 },
-            );
-
-            if single_cell {
-                cell_quadrics[c0] += q;
-            } else {
-                cell_quadrics[c0] += q;
-                cell_quadrics[c1] += q;
-                cell_quadrics[c2] += q;
-            }
-        }
-    }
-
-    pub fn fill_cell_reservoirs<V>(
-        cell_reservoirs: &mut [Reservoir],
-        vertex_positions: &[Vector3],
-        vertices: &[V],
-        vertex_cells: &[u32],
-    ) where
-        V: Vertex,
-    {
-        for (cell, (vp, v)) in vertex_cells.iter().zip(vertex_positions.iter().zip(vertices.iter())) {
-            let r = &mut cell_reservoirs[*cell as usize];
-
-            let color = if V::HAS_COLORS { v.colors() } else { [0f32; 3] };
-
-            r.x += vp.x;
-            r.y += vp.y;
-            r.z += vp.z;
-            r.r += color[0];
-            r.g += color[1];
-            r.b += color[2];
-            r.w += 1.0;
-        }
-
-        for r in cell_reservoirs {
-            let iw = zero_inverse(r.w);
-
-            r.x *= iw;
-            r.y *= iw;
-            r.z *= iw;
-            r.r *= iw;
-            r.g *= iw;
-            r.b *= iw;
-        }
-    }
-
-    pub fn fill_cell_remap(
-        cell_remap: &mut [u32],
-        cell_errors: &mut [f32],
-        vertex_cells: &[u32],
-        cell_quadrics: &[Quadric],
-        vertex_positions: &[Vector3],
-    ) {
-        for ((i, c), v) in vertex_cells.iter().enumerate().zip(vertex_positions.iter()) {
-            let cell = *c as usize;
-            let error = cell_quadrics[cell].error(v);
-
-            if cell_remap[cell] == INVALID_INDEX || cell_errors[cell] > error {
-                cell_remap[cell] = i as u32;
-                cell_errors[cell] = error;
-            }
-        }
-    }
-
-    pub fn fill_cell_remap2<V>(
-        cell_remap: &mut [u32],
-        cell_errors: &mut [f32],
-        vertex_cells: &[u32],
-        cell_reservoirs: &[Reservoir],
-        vertex_positions: &[Vector3],
-        vertices: &[V],
-        color_weight: f32,
-    ) where
-        V: Vertex,
-    {
-        for ((i, c), (vp, v)) in vertex_cells
-            .iter()
-            .enumerate()
-            .zip(vertex_positions.iter().zip(vertices.iter()))
-        {
-            let cell = *c as usize;
-            let r = &cell_reservoirs[cell];
-
-            let color = if V::HAS_COLORS { v.colors() } else { [0f32; 3] };
-
-            let pos_error = (vp.x - r.x) * (vp.x - r.x) + (vp.y - r.y) * (vp.y - r.y) + (vp.z - r.z) * (vp.z - r.z);
-            let col_error = (color[0] - r.r) * (color[0] - r.r)
-                + (color[1] - r.g) * (color[1] - r.g)
-                + (color[2] - r.b) * (color[2] - r.b);
-            let error = pos_error + color_weight * col_error;
-
-            if cell_remap[cell] == INVALID_INDEX || cell_errors[cell] > error {
-                cell_remap[cell] = i as u32;
-                cell_errors[cell] = error;
-            }
-        }
-    }
-
-    pub fn filter_triangles(
-        destination: &mut [u32],
-        tritable: &mut HashMap<hash::VertexPosition, u32, BuildNoopHasher>,
-        indices: &[u32],
-        vertex_cells: &[u32],
-        cell_remap: &[u32],
-    ) -> usize {
-        let mut result = 0;
-
-        for idx in indices.chunks_exact(3) {
-            let c0 = vertex_cells[idx[0] as usize] as usize;
-            let c1 = vertex_cells[idx[1] as usize] as usize;
-            let c2 = vertex_cells[idx[2] as usize] as usize;
-
-            if c0 != c1 && c0 != c2 && c1 != c2 {
-                let a = cell_remap[c0];
-                let b = cell_remap[c1];
-                let c = cell_remap[c2];
-
-                let mut abc = [a, b, c];
-
-                if b < a && b < c {
-                    abc.rotate_left(1);
-                } else if c < a && c < b {
-                    abc.rotate_right(1);
-                };
-
-                destination[result * 3..result * 3 + 3].copy_from_slice(&abc);
-
-                let p = hash::VertexPosition([
-                    f32::from_bits(abc[0]),
-                    f32::from_bits(abc[1]),
-                    f32::from_bits(abc[2]),
-                ]);
-
-                match tritable.entry(p) {
-                    Entry::Occupied(_entry) => {}
-                    Entry::Vacant(entry) => {
-                        entry.insert(result as u32);
-                        result += 1;
-                    }
                 }
             }
         }
-
-        result * 3
     }
 
-    pub fn interpolate(y: f32, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
-        // three point interpolation from "revenge of interpolation search" paper
-        let num = (y1 - y) * (x1 - x2) * (x1 - x0) * (y2 - y0);
-        let den = (y2 - y) * (x1 - x2) * (y0 - y1) + (y0 - y) * (x1 - x0) * (y1 - y2);
-        x1 + num / den
-    }
+    result * 3
+}
+
+fn interpolate(y: f32, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    // three point interpolation from "revenge of interpolation search" paper
+    let num = (y1 - y) * (x1 - x2) * (x1 - x0) * (y2 - y0);
+    let den = (y2 - y) * (x1 - x2) * (y0 - y1) + (y0 - y) * (x1 - x0) * (y1 - y2);
+    x1 + num / den
 }
 
 bitflags! {
@@ -1949,7 +1993,6 @@ where
 /// * `vertex_attributes`: should have attribute_count floats for each vertex
 /// * `attribute_weights`: should have attribute_count floats in total; the weights determine relative priority of attributes between each other and wrt position
 /// * `vertex_lock`: when `Some`, it defines for each vertex if they can't be moved (`true`) or free to be simplified (`false`).
-#[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
 pub fn simplify_with_attributes<V, const ATTR_COUNT: usize>(
     destination: &mut [u32],
@@ -2182,6 +2225,10 @@ where
             &attribute_quadrics,
             &attribute_gradients,
             &remap,
+            &wedge,
+            &vertex_kind,
+            &loop_,
+            &loopback,
         );
 
         sort_edge_collapses(&mut collapse_order, &edge_collapses[0..edge_collapse_count]);
@@ -2330,8 +2377,6 @@ pub fn simplify_sloppy<V>(
 where
     V: Vertex,
 {
-    use experimental::*;
-
     assert!(indices.len().is_multiple_of(3));
     assert!(target_index_count <= indices.len());
 
@@ -2468,7 +2513,6 @@ where
     let mut tritable = HashMap::with_capacity_and_hasher(min_triangles, BuildNoopHasher::default());
 
     let write = filter_triangles(destination, &mut tritable, indices, &vertex_cells, &cell_remap);
-    assert!(write <= target_index_count);
 
     #[cfg(feature = "trace")]
     println!(
@@ -2493,7 +2537,6 @@ where
 ///
 /// * `destination`: must contain enough space for the target index buffer (`target_vertex_count` elements)
 /// * `color_weight`: determines relative priority of color wrt position; 1.0 is a safe default
-#[cfg(feature = "experimental")]
 pub fn simplify_points<V>(
     destination: &mut [u32],
     vertices: &[V],
@@ -2503,8 +2546,6 @@ pub fn simplify_points<V>(
 where
     V: Vertex,
 {
-    use experimental::*;
-
     assert!(target_vertex_count <= vertices.len());
 
     let target_cell_count = target_vertex_count;
@@ -2690,35 +2731,30 @@ mod test {
             .collect()
     }
 
-    #[cfg(feature = "experimental")]
-    mod experimental {
-        use super::*;
+    #[derive(Default, Clone, Copy)]
+    struct TestVertexWith1Attribute(([f32; 3], f32));
 
-        #[derive(Default, Clone, Copy)]
-        pub struct TestVertexWith1Attribute(([f32; 3], f32));
-
-        impl Vertex<1> for TestVertexWith1Attribute {
-            fn pos(&self) -> [f32; 3] {
-                self.0.0
-            }
-
-            fn attrs(&self) -> [f32; 1] {
-                [self.0.1]
-            }
+    impl Vertex<1> for TestVertexWith1Attribute {
+        fn pos(&self) -> [f32; 3] {
+            self.0.0
         }
 
-        impl Vertex for TestVertexWith1Attribute {
-            fn pos(&self) -> [f32; 3] {
-                self.0.0
-            }
+        fn attrs(&self) -> [f32; 1] {
+            [self.0.1]
         }
+    }
 
-        pub fn vba_from_slice(slice: &[f32]) -> Vec<TestVertexWith1Attribute> {
-            slice
-                .chunks_exact(4)
-                .map(|v| TestVertexWith1Attribute(([v[0], v[1], v[2]], v[3])))
-                .collect()
+    impl Vertex for TestVertexWith1Attribute {
+        fn pos(&self) -> [f32; 3] {
+            self.0.0
         }
+    }
+
+    fn vba_from_slice(slice: &[f32]) -> Vec<TestVertexWith1Attribute> {
+        slice
+            .chunks_exact(4)
+            .map(|v| TestVertexWith1Attribute(([v[0], v[1], v[2]], v[3])))
+            .collect()
     }
 
     #[test]
@@ -2830,7 +2866,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_points_stuck() {
         let mut dst = vec![0; 16];
 
@@ -3002,7 +3037,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_attr() {
         #[derive(Default, Clone, Copy)]
         struct TestVertexWithAttributes([[f32; 3]; 2]);
@@ -3087,7 +3121,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_lock_flags() {
         #[rustfmt::skip]
         let vb = vb_from_slice(&[
@@ -3155,7 +3188,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_lock_flags_seam() {
         #[rustfmt::skip]
         let vb = vb_from_slice(&[
@@ -3300,10 +3332,7 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_sparse() {
-        use experimental::*;
-
         #[rustfmt::skip]
         let vb = vba_from_slice(&[
             0.0, 0.0, 100.0, 100.0,
@@ -3386,7 +3415,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_error_absolute() {
         #[rustfmt::skip]
         let vb = vb_from_slice(&[
@@ -3436,10 +3464,7 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_seam() {
-        use experimental::*;
-
         #[rustfmt::skip]
         let vb = vba_from_slice(&[
             0.0, 0.0, 0.0, 0.0,
@@ -3533,10 +3558,7 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_seam_fake() {
-        use experimental::*;
-
         #[rustfmt::skip]
         let vb = vba_from_slice(&[
             0.0, 0.0, 0.0, 0.0,
@@ -3557,6 +3579,77 @@ mod test {
             simplify(&mut dest, &ib, &vb, 0, 1.0, SimplificationOptions::empty(), None),
             6
         );
+    }
+
+    #[test]
+    fn test_simplify_seam_attr() {
+        // xyz+attr
+        #[rustfmt::skip]
+        let vb = vba_from_slice(&[
+            0.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 2.0, 0.0, 0.0,
+            1.0, 0.0, 0.0, 1.0,
+            1.0, 1.0, 0.0, 1.0,
+            1.0, 1.0, 0.0, 1.0,
+            1.0, 2.0, 0.0, 1.0,
+            4.0, 0.0, 0.0, 2.0,
+            4.0, 1.0, 0.0, 2.0,
+            4.0, 1.0, 0.0, 2.0,
+            4.0, 2.0, 0.0, 2.0,
+        ]);
+
+        // 0   1-2   3
+        // 4   5-6   7
+        // 8   9-10 11
+
+        #[rustfmt::skip]
+        let ib = [
+            0, 1, 4,
+            4, 1, 5,
+            2, 3, 6,
+            6, 3, 7,
+            4, 5, 8,
+            8, 5, 9,
+            6, 7, 10,
+            10, 7, 11,
+        ];
+
+        // note: vertices 1-2 and 9-10 are classified as locked, because they are on a seam & a border
+        // 0   1-2   3
+        // 4         7
+        // 8   9-10 11
+        #[rustfmt::skip]
+        let expected = [
+            0, 1, 4,
+            2, 3, 7,
+            4, 1, 8,
+            8, 1, 9,
+            2, 7, 10,
+            10, 7, 11,
+        ];
+
+        let mut actual = ib;
+        let mut error = 0.0;
+
+        let aw = [1.0];
+        assert_eq!(
+            simplify_with_attributes::<_, _>(
+                &mut actual,
+                &ib,
+                &vb,
+                &aw,
+                None,
+                12,
+                2.0,
+                SimplificationOptions::SimplifyLockBorder,
+                Some(&mut error)
+            ),
+            expected.len()
+        );
+        assert_eq!(actual[0..expected.len()], expected);
+        assert!((error - 0.35).abs() < 0.01);
     }
 
     #[test]

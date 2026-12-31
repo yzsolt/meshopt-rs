@@ -1,0 +1,74 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Overview
+
+`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v0.23 is covered except SIMD and WASM support, and later versions are ported in incremental steps.
+
+**Follow the original implementation as closely as possible**: similar naming, code structure, comments and doc comments, so that upstream changes stay easy to port. Don't restructure an algorithm just to make it more idiomatic. The port proceeds manually, commit by commit in upstream order (a merged upstream PR can be one step), preserving the original logic and naming. Porting commits use the same `area: Message` subject style (`vertexcodec:`, `simplifier:`, `demo:`).
+
+## Commands
+
+```sh
+cargo test --all-features                          # what CI runs
+cargo test --all-features --lib vertex::buffer     # tests of one module
+cargo test --all-features --lib test_decode_vertex_v0   # single test (name substring)
+
+# CI prechecks; clippy runs both with and without `experimental`
+cargo fmt --all -- --check
+cargo clippy --features "" --examples --tests
+cargo clippy --features "experimental" --examples --tests
+
+# CI also tests on WASM (needs the target and wasmtime; runner is set in .cargo/config.toml)
+cargo test --all-features --target wasm32-wasip1
+
+cargo run --release --all-features --example demo -- mesh.obj      # full pipeline with statistics
+cargo run --release --all-features --example demo -- -d mesh.obj   # `process_dev`: upstream changes it to exercise the feature being worked on
+cargo run --release --all-features --example demo -- -n mesh.obj   # Nanite-style cluster LOD (examples/demo/nanite.rs)
+cargo run --release --features experimental --bin codec_bench      # codec throughput, -v for verbose
+tools/compare_demo.sh ../meshoptimizer <commit>                     # demo output vs. the C++ demo, see below
+cargo bench                                                        # criterion, see input note below
+```
+
+No meshes are checked in. The demo takes OBJ paths as arguments; `cargo bench` panics until `input_name` in `with_input()` (`benches/with_input.rs`), empty by default, is set to an OBJ path.
+
+## Validating a port
+
+After porting an upstream commit, compare the demo output with the C++ one built from the same commit: `tools/compare_demo.sh <meshoptimizer repo> <commit> [mesh.obj...]`. It runs all three demo modes (default mesh: upstream's `demo/pirate.obj`), masks timings and post-deflate sizes, and diffs the rest: counts, sizes, ACMR, deviations etc. should match exactly.
+
+- Port upstream's demo changes too, including `processDev`, otherwise the new feature isn't covered or the outputs can't match.
+- Codec sizes matching doesn't prove that the encoded bytes match. For codec changes also compare the encoded bytes with the C++ encoder's, including incompressible data.
+
+## Cargo features
+
+- `experimental` mirrors upstream's `MESHOPTIMIZER_EXPERIMENTAL`. It gates public APIs (e.g. `partition`, `build_meshlets_flex`, `simplify_sloppy`), enum variants and their tests, so code has to build with and without it.
+- `trace` prints simplifier diagnostics.
+
+## Architecture
+
+Upstream's C++ files map to modules here, with functions losing the `meshopt_` prefix and camelCase:
+
+| Upstream | Here |
+| --- | --- |
+| `indexgenerator`, `indexcodec` | `index::generator`, `index::buffer` + `index::sequence` |
+| `vertexcodec`, `vertexfilter` | `vertex::buffer`, `vertex::filter` |
+| `vcacheoptimizer` + `vcacheanalyzer` | `vertex::cache` |
+| `vfetchoptimizer` + `vfetchanalyzer` | `vertex::fetch` |
+| `overdrawoptimizer` + `overdrawanalyzer` | `overdraw` |
+| `clusterizer`, `partition`, `simplifier`, `spatialorder`, `stripifier`, `quantization` | `cluster`, `partition`, `simplify`, `spatial_order`, `stripify`, `quantize` |
+
+Upstream's raw pointer + stride parameters are replaced by two abstractions:
+
+- `Vertex<const ATTR_COUNT: usize = 0>` (`src/vertex/mod.rs`): implemented by user vertex types; provides `pos()`, and optionally `attrs()` / `colors()`. Used by algorithms that need to interpret vertices (simplification, clusters, overdraw, spatial order). The attribute count is a compile-time constant.
+- `Stream` (`src/lib.rs`): untyped bytes with a stride and a per-element byte subset. Used by the `index::generator` functions that compare vertices bitwise; the `_multi` variants take several streams.
+
+Conventions shared by the public API:
+
+- Callers allocate outputs. Functions write into a `destination` slice and return the used length; worst case sizes come from the matching `*_bound` function.
+- Encoders return `Option` (buffer too small). Decoders return `Result<_, DecodeError>` and must be safe on untrusted input; `index` and `vertex` have separate `DecodeError` types.
+- API misuse is caught with `assert!`, as upstream does.
+
+The codec binary formats must stay compatible with upstream. The tests check encoders and decoders against fixed byte arrays, so a mismatch there means the port is wrong, not the test data. The version is stored in the low nibble of the header byte; `VertexEncodingVersion::V0` is the default as in upstream, `V1` needs v0.23+ to decode; the demo uses `V1`.
+
+Upstream hash tables are replaced by `HashMap`s using `BuildNoopHasher` (`src/hash.rs`), which passes a `u32` through unchanged: key types do the actual hashing in their `Hash` impl and must call `write_u32`.

@@ -8,8 +8,12 @@ use std::f32::consts::PI;
 
 use meshopt_rs::{
     Stream,
-    cluster::{Meshlet, build_meshlets, build_meshlets_bound, compute_cluster_bounds, optimize_meshlet},
+    cluster::{
+        Meshlet, build_meshlets_bound, build_meshlets_flex, compute_cluster_bounds, compute_sphere_bounds,
+        optimize_meshlet,
+    },
     index::generator::generate_vertex_remap_multi,
+    partition::partition_clusters,
     simplify::{SimplificationOptions, simplify, simplify_with_attributes},
     vertex::Vertex,
 };
@@ -33,6 +37,8 @@ const CLUSTER_SIZE: usize = 128;
 const GROUP_SIZE: usize = 8;
 const USE_LOCKS: bool = true;
 const USE_NORMALS: bool = true;
+const USE_RETRY: bool = true;
+const SIMPLIFY_THRESHOLD: f32 = 0.85;
 
 fn bounds(vertices: &[impl Vertex], indices: &[u32], error: f32) -> LodBounds {
     let bounds = compute_cluster_bounds(indices, vertices);
@@ -45,37 +51,18 @@ fn bounds(vertices: &[impl Vertex], indices: &[u32], error: f32) -> LodBounds {
 }
 
 fn bounds_merge(clusters: &[Cluster], group: &[i32]) -> LodBounds {
-    let mut result = LodBounds::default();
+    let centers: Vec<_> = group.iter().map(|g| clusters[*g as usize].self_.center).collect();
+    let radii: Vec<_> = group.iter().map(|g| clusters[*g as usize].self_.radius).collect();
 
-    // we approximate merged bounds center as weighted average of cluster centers
-    // (could also use bounds() center, but we can't use bounds() radius so might as well just merge manually)
-    let mut weight = 0.0;
-    for g in group.iter().map(|g| *g as usize) {
-        result.center[0] += clusters[g].self_.center[0] * clusters[g].self_.radius;
-        result.center[1] += clusters[g].self_.center[1] * clusters[g].self_.radius;
-        result.center[2] += clusters[g].self_.center[2] * clusters[g].self_.radius;
-        weight += clusters[g].self_.radius;
-    }
+    let merged = compute_sphere_bounds(&centers, Some(&radii));
 
-    if weight > 0.0 {
-        result.center[0] /= weight;
-        result.center[1] /= weight;
-        result.center[2] /= weight;
-    }
-
-    // merged bounds must strictly contain all cluster bounds
-    result.radius = 0.0;
-    for g in group.iter().map(|g| *g as usize) {
-        let dx = clusters[g].self_.center[0] - result.center[0];
-        let dy = clusters[g].self_.center[1] - result.center[1];
-        let dz = clusters[g].self_.center[2] - result.center[2];
-        result.radius = result
-            .radius
-            .max(clusters[g].self_.radius + (dx * dx + dy * dy + dz * dz).sqrt());
-    }
+    let mut result = LodBounds {
+        center: merged.center,
+        radius: merged.radius,
+        error: 0.0,
+    };
 
     // merged bounds error must be conservative wrt cluster errors
-    result.error = 0.0;
     for g in group.iter().map(|g| *g as usize) {
         result.error = result.error.max(clusters[g].self_.error);
     }
@@ -106,22 +93,26 @@ fn bounds_error(
 fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
     const MAX_VERTICES: usize = 192; // TODO: depends on CLUSTER_SIZE, also may want to dial down for mesh shaders
     const MAX_TRIANGLES: usize = CLUSTER_SIZE;
+    const MIN_TRIANGLES: usize = (CLUSTER_SIZE / 3) & !3;
+    const SPLIT_FACTOR: f32 = 2.0;
 
-    let max_meshlets = build_meshlets_bound(indices.len(), MAX_VERTICES, MAX_TRIANGLES);
+    let max_meshlets = build_meshlets_bound(indices.len(), MAX_VERTICES, MIN_TRIANGLES);
 
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
     let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
     let mut meshlet_triangles = vec![0u8; max_meshlets * MAX_TRIANGLES * 3];
 
-    let count = build_meshlets(
+    let count = build_meshlets_flex(
         &mut meshlets,
         &mut meshlet_vertices,
         &mut meshlet_triangles,
         indices,
         vertices,
         MAX_VERTICES,
+        MIN_TRIANGLES,
         MAX_TRIANGLES,
         0.0,
+        SPLIT_FACTOR,
     );
     meshlets.truncate(count);
 
@@ -148,26 +139,46 @@ fn clusterize(vertices: &[impl Vertex], indices: &[u32]) -> Vec<Cluster> {
     clusters
 }
 
-fn partition(clusters: &[Cluster], pending: &[i32], _remap: &[u32]) -> Vec<Vec<i32>> {
-    let mut result = Vec::new();
+fn partition(clusters: &[Cluster], pending: &[i32], remap: &[u32]) -> Vec<Vec<i32>> {
+    let mut cluster_counts = vec![0u32; pending.len()];
 
-    let mut last_indices = 0;
-
-    // rough merge; while clusters are approximately spatially ordered, this should use a proper partitioning algorithm
+    let mut total_index_count = 0;
     for p in pending {
-        if result.is_empty() || last_indices + clusters[*p as usize].indices.len() > CLUSTER_SIZE * GROUP_SIZE * 3 {
-            result.push(Vec::new());
-            last_indices = 0;
-        }
-
-        result.last_mut().unwrap().push(*p);
-        last_indices += clusters[*p as usize].indices.len();
+        total_index_count += clusters[*p as usize].indices.len();
     }
 
-    result
+    let mut cluster_indices = Vec::with_capacity(total_index_count);
+
+    for (p, cluster_count) in pending.iter().zip(cluster_counts.iter_mut()) {
+        let cluster = &clusters[*p as usize];
+
+        *cluster_count = cluster.indices.len() as u32;
+
+        for index in &cluster.indices {
+            cluster_indices.push(remap[*index as usize]);
+        }
+    }
+
+    let mut cluster_part = vec![0u32; pending.len()];
+    let partition_count = partition_clusters(
+        &mut cluster_part,
+        &cluster_indices,
+        &cluster_counts,
+        remap.len(),
+        GROUP_SIZE,
+    );
+
+    let mut partitions = vec![Vec::with_capacity(GROUP_SIZE + 4); partition_count];
+
+    for (p, part) in pending.iter().zip(&cluster_part) {
+        partitions[*part as usize].push(*p);
+    }
+
+    partitions
 }
 
 fn lock_boundary(locks: &mut [bool], groups: &[Vec<i32>], clusters: &[Cluster], remap: &[u32]) {
+    // for each remapped vertex, keep track of index of the group it's in (or -2 if it's in multiple groups)
     let mut groupmap = vec![-1i32; locks.len()];
 
     for i in 0..groups.len() {
@@ -257,41 +268,42 @@ pub fn nanite<V>(vertices: &[V], indices: &[u32])
 where
     V: Vertex<0> + Vertex<3>,
 {
-    // initial clusterization splits the original mesh
-    let mut clusters = clusterize(vertices, indices);
-    for cluster in &mut clusters {
-        cluster.self_ = bounds(vertices, &cluster.indices, 0.0);
-    }
-
-    println!("lod 0: {} clusters, {} triangles", clusters.len(), indices.len() / 3);
-
-    let mut pending: Vec<_> = (0..clusters.len() as i32).collect();
-
     let mut depth = 0;
     let mut locks = vec![false; vertices.len()];
 
     // for cluster connectivity, we need a position-only remap that maps vertices with the same position to the same index
     // it's more efficient to build it once; unfortunately, meshopt_generateVertexRemap doesn't support stride so we need to use *Multi version
     let mut remap = vec![0u32; vertices.len()];
-    let position = Stream::from_slice(vertices);
+    let position = Stream::from_slice_with_subset(vertices, 0..std::mem::size_of::<f32>() * 3);
     generate_vertex_remap_multi(&mut remap, Some(indices), &[position]);
+
+    // initial clusterization splits the original mesh
+    let mut clusters = clusterize(vertices, indices);
+    for cluster in &mut clusters {
+        cluster.self_ = bounds(vertices, &cluster.indices, 0.0);
+    }
+
+    println!(
+        "ideal lod chain: {:.1} levels",
+        ((indices.len() / 3) as f64 / CLUSTER_SIZE as f64).log2()
+    );
+
+    let mut pending: Vec<_> = (0..clusters.len() as i32).collect();
 
     // merge and simplify clusters until we can't merge anymore
     while pending.len() > 1 {
         let groups = partition(&clusters, &pending, &remap);
+
+        if USE_LOCKS {
+            lock_boundary(&mut locks, &groups, &clusters, &remap);
+        }
+
         pending.clear();
 
         let mut retry = Vec::new();
 
         let mut triangles = 0;
         let mut stuck_triangles = 0;
-        let mut single_clusters = 0;
-        let mut stuck_clusters = 0;
-        let mut full_clusters = 0;
-
-        if USE_LOCKS {
-            lock_boundary(&mut locks, &groups, &clusters, &remap);
-        }
 
         // every group needs to be simplified now
         for i in 0..groups.len() {
@@ -299,26 +311,14 @@ where
                 continue; // metis shortcut
             }
 
-            if groups[i].len() == 1 {
-                #[cfg(feature = "trace")]
-                println!(
-                    "stuck cluster: singleton with {} triangles",
-                    clusters[groups[i][0] as usize].indices.len() / 3
-                );
-
-                single_clusters += 1;
-                stuck_clusters += 1;
-                stuck_triangles += clusters[groups[i][0] as usize].indices.len() / 3;
-                retry.push(groups[i][0]);
-                continue;
-            }
-
             let mut merged = Vec::new();
             for j in 0..groups[i].len() {
                 merged.extend_from_slice(clusters[groups[i][j] as usize].indices.as_slice());
             }
 
-            let target_size = groups[i].len().div_ceil(2);
+            // aim to reduce group size in half
+            let target_size = (merged.len() / 3) / 2 * 3;
+
             let mut error = 0.0;
             let simplified = simplify2(
                 vertices,
@@ -327,17 +327,7 @@ where
                 target_size,
                 Some(&mut error),
             );
-            if simplified.len() as f64 > merged.len() as f64 * 0.85
-                || simplified.len() / (CLUSTER_SIZE * 3) >= merged.len() / (CLUSTER_SIZE * 3)
-            {
-                #[cfg(feature = "trace")]
-                println!(
-                    "stuck cluster: simplified {} => {} over threshold",
-                    merged.len() / 3,
-                    simplified.len() / 3
-                );
-
-                stuck_clusters += 1;
+            if simplified.len() as f32 > merged.len() as f32 * SIMPLIFY_THRESHOLD {
                 stuck_triangles += merged.len() / 3;
                 for g in &groups[i] {
                     retry.push(*g);
@@ -366,44 +356,28 @@ where
                 pending.push(clusters.len() as i32 - 1);
 
                 triangles += s.indices.len() / 3;
-                full_clusters += (s.indices.len() == CLUSTER_SIZE * 3) as usize;
             }
         }
 
+        dump_metrics(depth, &clusters, &groups, &remap, &locks, &retry);
         depth += 1;
-        println!(
-            "lod {}: simplified {} clusters ({} full, {:.1} tri/cl), {} triangles; stuck {} clusters ({} single), {} triangles",
-            depth,
-            pending.len(),
-            full_clusters,
-            if pending.is_empty() {
-                0.0
-            } else {
-                triangles as f64 / pending.len() as f64
-            },
-            triangles,
-            stuck_clusters,
-            single_clusters,
-            stuck_triangles
-        );
 
-        if triangles < stuck_triangles / 3 {
-            break;
+        if USE_RETRY {
+            if triangles < stuck_triangles / 3 {
+                break;
+            }
+
+            pending.extend_from_slice(&retry);
         }
-
-        pending.extend_from_slice(&retry);
     }
 
-    let mut total_triangles = 0;
     let mut lowest_triangles = 0;
     for c in &clusters {
-        total_triangles += c.indices.len() / 3;
         if c.parent.error == f32::MAX {
             lowest_triangles += c.indices.len() / 3;
         }
     }
 
-    println!("total: {total_triangles} triangles in {} clusters", clusters.len());
     println!("lowest lod: {} triangles", lowest_triangles);
 
     // for testing purposes, we can compute a DAG cut from a given viewpoint and dump it as an OBJ
@@ -432,4 +406,124 @@ where
     }
 
     println!("cut ({:.3}): {} triangles", threshold, cut.len() / 3);
+}
+
+// What follows is code that is helpful for collecting metrics, visualizing cuts, etc.
+// This code is not used in the actual clustering implementation and can be ignored.
+
+fn follow(parents: &mut [i32], mut index: i32) -> i32 {
+    while index != parents[index as usize] {
+        let parent = parents[index as usize];
+        parents[index as usize] = parents[parent as usize];
+        index = parent;
+    }
+
+    index
+}
+
+fn measure_components(parents: &mut [i32], indices: &[u32], remap: &[u32]) -> usize {
+    assert_eq!(parents.len(), remap.len());
+
+    for index in indices {
+        let v = remap[*index as usize];
+        parents[v as usize] = v as i32;
+    }
+
+    for i in 0..indices.len() {
+        let v0 = remap[indices[i] as usize] as i32;
+        let v1 = remap[indices[if i % 3 == 2 { i - 2 } else { i + 1 }] as usize] as i32;
+
+        let v0 = follow(parents, v0);
+        let v1 = follow(parents, v1);
+
+        parents[v0 as usize] = v1;
+    }
+
+    for index in indices {
+        let v = remap[*index as usize];
+        parents[v as usize] = follow(parents, v as i32);
+    }
+
+    let mut roots = 0;
+    for index in indices {
+        let v = remap[*index as usize];
+        roots += (parents[v as usize] == v as i32) as usize;
+        parents[v as usize] = -1; // make sure we only count each root once
+    }
+
+    roots
+}
+
+fn measure_unique(used: &mut [i32], indices: &[u32], locks: Option<&[bool]>) -> usize {
+    for index in indices {
+        used[*index as usize] = 1;
+    }
+
+    let mut vertices = 0;
+
+    for index in indices {
+        let v = *index as usize;
+        vertices += (used[v] != 0 && locks.is_none_or(|locks| locks[v])) as usize;
+        used[v] = 0;
+    }
+
+    vertices
+}
+
+fn dump_metrics(level: i32, queue: &[Cluster], groups: &[Vec<i32>], remap: &[u32], locks: &[bool], retry: &[i32]) {
+    let mut parents = vec![0i32; remap.len()];
+
+    let mut clusters = 0;
+    let mut triangles = 0;
+    let mut full_clusters = 0;
+    let mut components = 0;
+    let mut xformed = 0;
+    let mut boundary = 0;
+
+    for group in groups {
+        for g in group {
+            let cluster = &queue[*g as usize];
+
+            clusters += 1;
+            triangles += cluster.indices.len() / 3;
+            full_clusters += (cluster.indices.len() == CLUSTER_SIZE * 3) as usize;
+            components += measure_components(&mut parents, &cluster.indices, remap);
+            xformed += measure_unique(&mut parents, &cluster.indices, None);
+            boundary += if USE_LOCKS {
+                measure_unique(&mut parents, &cluster.indices, Some(locks))
+            } else {
+                0
+            };
+        }
+    }
+
+    let mut stuck_clusters = 0;
+    let mut stuck_triangles = 0;
+
+    for r in retry {
+        let cluster = &queue[*r as usize];
+
+        stuck_clusters += 1;
+        stuck_triangles += cluster.indices.len() / 3;
+    }
+
+    let avg_group = clusters as f64 / groups.len() as f64;
+    let inv_clusters = 1.0 / clusters as f64;
+
+    print!(
+        "lod {}: {} clusters ({:.1}% full, {:.1} tri/cl, {:.1} vtx/cl, {:.2} connected, {:.1} boundary, {:.1} partition), {} triangles",
+        level,
+        clusters,
+        full_clusters as f64 * inv_clusters * 100.0,
+        triangles as f64 * inv_clusters,
+        xformed as f64 * inv_clusters,
+        components as f64 * inv_clusters,
+        boundary as f64 * inv_clusters,
+        avg_group,
+        triangles
+    );
+    if stuck_clusters > 0 {
+        print!("; stuck {stuck_clusters} clusters ({stuck_triangles} triangles)");
+    }
+    println!();
 }

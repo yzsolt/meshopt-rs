@@ -214,7 +214,11 @@ pub fn encode_filter_quat<'a>(
 fn optlog2(v: f32) -> i32 {
     let u = v.to_bits();
     // +1 accounts for implicit 1. in mantissa; denormalized numbers will end up clamped to min_exp by calling code
-    if u == 0 { 0 } else { ((u >> 23) & 0xff) as i32 - 127 + 1 }
+    if v == 0.0 {
+        0
+    } else {
+        ((u >> 23) & 0xff) as i32 - 127 + 1
+    }
 }
 
 // optimized variant of ldexp
@@ -231,6 +235,8 @@ pub enum EncodeExpMode {
     SharedVector,
     /// When encoding exponents, use shared value for each component of all vectors (best compression)
     SharedComponent,
+    /// When encoding exponents, use separate values for each component, but clamp to 0 (good quality if very small values are not important)
+    Clamped,
 }
 
 /// Encodes arbitrary (finite) floating-point data with 8-bit exponent and K-bit integer mantissa (1 <= K <= 24).
@@ -275,7 +281,14 @@ pub fn encode_filter_exp<'a, const N: usize>(
                     *ce = MIN_EXP.max(e);
                 }
             }
-            _ => {}
+            EncodeExpMode::Clamped => {
+                for (c, ce) in v.iter().zip(component_exp.iter_mut()) {
+                    let e = optlog2(*c);
+                    *ce = 0.max(e);
+                }
+            }
+            // the code below assumes component_exp is initialized outside of the loop
+            EncodeExpMode::SharedComponent => {}
         }
 
         for ((vc, dc), ce) in v.iter().zip(d.iter_mut()).zip(component_exp) {
@@ -544,20 +557,37 @@ mod test {
 
     #[test]
     fn test_encode_filter_exp_zero() {
-        const DATA: [[f32; 1]; 1] = [[0.0]];
-        const EXPECTED: [[u32; 1]; 1] = [[0xf2000000]];
+        const DATA: [[f32; 4]; 1] = [[0.0, -0.0, 1.1754944e-38, -1.1754944e-38]];
+        const EXPECTED: [[u32; 4]; 1] = [[0xf2000000, 0xf2000000, 0x8e000000, 0x8e000000]];
 
-        let mut encoded = [[0u32; 1]; 1];
-        encode_filter_exp::<1>(encoded.iter_mut(), 15, DATA.iter(), EncodeExpMode::Separate);
+        let mut encoded = [[0u32; 4]; 1];
+        encode_filter_exp::<4>(encoded.iter_mut(), 15, DATA.iter(), EncodeExpMode::Separate);
 
         assert_eq!(encoded, EXPECTED);
 
         let mut decoded = encoded;
         decode_filter_exp(decoded.iter_mut().flatten());
 
-        assert_eq!(
-            decoded.iter().flatten().map(|d| f32::from_bits(*d)).collect::<Vec<_>>(),
-            DATA.iter().flatten().copied().collect::<Vec<_>>(),
-        );
+        assert!(decoded.iter().flatten().all(|d| f32::from_bits(*d) == 0.0));
+    }
+
+    #[test]
+    fn test_encode_filter_exp_clamp() {
+        const DATA: [[f32; 2]; 2] = [[1.0, -23.4], [-0.1, 11.0]];
+
+        // separate exponents: each component gets its own value
+        // note: third value is exponent clamped
+        const EXPECTED: [[u32; 2]; 2] = [[0xf3002000, 0xf7ffd133], [0xf2fff99a, 0xf6002c00]];
+
+        let mut encoded = [[0u32; 2]; 2];
+        encode_filter_exp::<2>(encoded.iter_mut(), 15, DATA.iter(), EncodeExpMode::Clamped);
+        assert_eq!(encoded, EXPECTED);
+
+        let mut decoded = encoded;
+        decode_filter_exp(decoded.iter_mut().flatten());
+
+        for (decoded, data) in decoded.iter().flatten().zip(DATA.iter().flatten()) {
+            assert!((f32::from_bits(*decoded) - *data).abs() < 1e-3);
+        }
     }
 }

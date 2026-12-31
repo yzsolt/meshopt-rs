@@ -11,6 +11,8 @@ pub mod cluster;
 mod hash;
 pub mod index;
 pub mod overdraw;
+#[cfg(feature = "experimental")]
+pub mod partition;
 pub mod quantize;
 pub mod simplify;
 pub mod spatial_order;

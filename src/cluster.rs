@@ -4,13 +4,17 @@ use crate::quantize::quantize_snorm;
 use crate::util::zero_inverse;
 use crate::vertex::{TriangleAdjacency, Vertex, build_triangle_adjacency};
 
-const UNUSED: u8 = 0xff;
+const UNUSED: i16 = -1;
 
-/// This must be <= 255 since index 0xff is used internally to indice a vertex that doesn't belong to a meshlet
-const MESHLET_MAX_VERTICES: usize = 255;
+/// This must be <= 256 since meshlet indices are stored as bytes
+const MESHLET_MAX_VERTICES: usize = 256;
 
 /// A reasonable limit is around 2 * `MESHLET_MAX_VERTICES` or less
 const MESHLET_MAX_TRIANGLES: usize = 512;
+
+/// We keep a limited number of seed triangles and add a few triangles per finished meshlet
+const MESHLET_MAX_SEEDS: usize = 256;
+const MESHLET_ADD_SEEDS: usize = 4;
 
 /// Bounds returned by `compute_cluster/meshlet_bounds`.
 ///
@@ -84,68 +88,151 @@ impl Meshlet {
     }
 }
 
-fn compute_bounding_sphere(points: &[[f32; 3]]) -> [f32; 4] {
+fn build_triangle_adjacency_sparse(adjacency: &mut TriangleAdjacency, indices: &[u32], vertex_count: usize) {
+    let face_count = indices.len() / 3;
+
+    // sparse mode can build adjacency more quickly by ignoring unused vertices, using a bit to mark visited vertices
+    const SPARSE_SEEN: u32 = 1 << 31;
+    assert!(indices.len() < SPARSE_SEEN as usize);
+
+    // allocate arrays
+    // note: zeroed memory is typically provided lazily by the OS, so counts of unused vertices don't have to be touched
+    adjacency.counts = vec![0; vertex_count];
+    adjacency.offsets = vec![0; vertex_count];
+    adjacency.data = vec![0; indices.len()];
+
+    // fill triangle counts
+    for index in indices {
+        adjacency.counts[*index as usize] += 1;
+    }
+
+    // fill offset table; uses `SPARSE_SEEN` bit to tag visited vertices
+    let mut offset = 0;
+
+    for index in indices {
+        let v = *index as usize;
+
+        if (adjacency.counts[v] & SPARSE_SEEN) == 0 {
+            adjacency.offsets[v] = offset;
+            offset += adjacency.counts[v];
+            adjacency.counts[v] |= SPARSE_SEEN;
+        }
+    }
+
+    assert!(offset as usize == indices.len());
+
+    // fill triangle data
+    for i in 0..face_count {
+        for j in 0..3 {
+            let a = indices[i * 3 + j] as usize;
+            let o = &mut adjacency.offsets[a];
+            adjacency.data[*o as usize] = i as u32;
+            *o += 1;
+        }
+    }
+
+    // fix offsets that have been disturbed by the previous pass
+    // also fix counts (that were marked with `SPARSE_SEEN` by the first pass)
+    for index in indices {
+        let v = *index as usize;
+
+        if (adjacency.counts[v] & SPARSE_SEEN) != 0 {
+            adjacency.counts[v] &= !SPARSE_SEEN;
+
+            assert!(adjacency.offsets[v] >= adjacency.counts[v]);
+            adjacency.offsets[v] -= adjacency.counts[v];
+        }
+    }
+}
+
+fn compute_bounding_sphere<Point>(points: &[Point], radii: Option<&[f32]>) -> [f32; 4]
+where
+    Point: Vertex,
+{
     assert!(!points.is_empty());
 
-    // find extremum points along all 3 axes; for each axis we get a pair of points with min/max coordinates
-    let mut pmin = [[f32::MAX; 3]; 3];
-    let mut pmax = [[f32::MIN; 3]; 3];
+    let radius_at = |i: usize| radii.map_or(0.0, |radii| radii[i]);
 
-    for p in points {
+    // find extremum points along all 3 axes; for each axis we get a pair of points with min/max coordinates
+    let mut pmin = [0usize; 3];
+    let mut pmax = [0usize; 3];
+
+    for (i, p) in points.iter().enumerate() {
+        let p = p.pos();
+        let r = radius_at(i);
+
         for axis in 0..3 {
-            if p[axis] < pmin[axis][axis] {
-                pmin[axis] = *p;
+            let bmin = points[pmin[axis]].pos()[axis] - radius_at(pmin[axis]);
+            let bmax = points[pmax[axis]].pos()[axis] + radius_at(pmax[axis]);
+
+            if p[axis] - r < bmin {
+                pmin[axis] = i;
             }
-            if p[axis] > pmax[axis][axis] {
-                pmax[axis] = *p;
+            if p[axis] + r > bmax {
+                pmax[axis] = i;
             }
         }
     }
 
     // find the pair of points with largest distance
-    let mut paxisd2 = 0.0;
     let mut paxis = 0;
+    let mut paxisdr = 0.0;
 
     for axis in 0..3 {
-        let p1 = pmin[axis];
-        let p2 = pmax[axis];
+        let p1 = points[pmin[axis]].pos();
+        let p2 = points[pmax[axis]].pos();
+        let r1 = radius_at(pmin[axis]);
+        let r2 = radius_at(pmax[axis]);
 
         let d2 =
             (p2[0] - p1[0]) * (p2[0] - p1[0]) + (p2[1] - p1[1]) * (p2[1] - p1[1]) + (p2[2] - p1[2]) * (p2[2] - p1[2]);
+        let dr = d2.sqrt() + r1 + r2;
 
-        if d2 > paxisd2 {
-            paxisd2 = d2;
+        if dr > paxisdr {
+            paxisdr = dr;
             paxis = axis;
         }
     }
 
     // use the longest segment as the initial sphere diameter
-    let p1 = pmin[paxis];
-    let p2 = pmax[paxis];
+    let p1 = points[pmin[paxis]].pos();
+    let p2 = points[pmax[paxis]].pos();
+    let r1 = radius_at(pmin[paxis]);
+    let r2 = radius_at(pmax[paxis]);
+
+    let paxisd =
+        ((p2[0] - p1[0]) * (p2[0] - p1[0]) + (p2[1] - p1[1]) * (p2[1] - p1[1]) + (p2[2] - p1[2]) * (p2[2] - p1[2]))
+            .sqrt();
+    let paxisk = if paxisd > 0.0 {
+        (paxisd + r2 - r1) / (2.0 * paxisd)
+    } else {
+        0.0
+    };
 
     let mut center: [f32; 3] = [
-        (p1[0] + p2[0]) / 2.0,
-        (p1[1] + p2[1]) / 2.0,
-        (p1[2] + p2[2]) / 2.0,
+        p1[0] + (p2[0] - p1[0]) * paxisk,
+        p1[1] + (p2[1] - p1[1]) * paxisk,
+        p1[2] + (p2[2] - p1[2]) * paxisk,
     ];
-    let mut radius = paxisd2.sqrt() / 2.0;
+    let mut radius = paxisdr / 2.0;
 
     // iteratively adjust the sphere up until all points fit
-    for p in points {
+    for (i, p) in points.iter().enumerate() {
+        let p = p.pos();
+        let r = radius_at(i);
+
         let d2 = (p[0] - center[0]) * (p[0] - center[0])
             + (p[1] - center[1]) * (p[1] - center[1])
             + (p[2] - center[2]) * (p[2] - center[2]);
+        let d = d2.sqrt();
 
-        if d2 > radius * radius {
-            let d = d2.sqrt();
-            assert!(d > 0.0);
+        if d + r > radius {
+            let k = if d > 0.0 { (d + r - radius) / (2.0 * d) } else { 0.0 };
 
-            let k = 0.5 + (radius / d) / 2.0;
-
-            center[0] = center[0] * k + p[0] * (1.0 - k);
-            center[1] = center[1] * k + p[1] * (1.0 - k);
-            center[2] = center[2] * k + p[2] * (1.0 - k);
-            radius = (radius + d) / 2.0;
+            center[0] += k * (p[0] - center[0]);
+            center[1] += k * (p[1] - center[1]);
+            center[2] += k * (p[2] - center[2]);
+            radius = (radius + d + r) / 2.0;
         }
     }
 
@@ -168,11 +255,27 @@ impl Vertex for Cone {
     }
 }
 
-fn get_meshlet_score(distance2: f32, spread: f32, cone_weight: f32, expected_radius: f32) -> f32 {
+fn get_distance(dx: f32, dy: f32, dz: f32, aa: bool) -> f32 {
+    if !aa {
+        return (dx * dx + dy * dy + dz * dz).sqrt();
+    }
+
+    let rx = dx.abs();
+    let ry = dy.abs();
+    let rz = dz.abs();
+    let rxy = if rx > ry { rx } else { ry };
+    if rxy > rz { rxy } else { rz }
+}
+
+fn get_meshlet_score(distance: f32, spread: f32, cone_weight: f32, expected_radius: f32) -> f32 {
+    if cone_weight < 0.0 {
+        return 1.0 + distance / expected_radius;
+    }
+
     let cone = 1.0 - spread * cone_weight;
     let cone_clamped = cone.max(1e-3);
 
-    (1.0 + distance2.sqrt() / expected_radius * (1.0 - cone_weight)) * cone_clamped
+    (1.0 + distance / expected_radius * (1.0 - cone_weight)) * cone_clamped
 }
 
 fn get_meshlet_cone(acc: &Cone, triangle_count: u32) -> Cone {
@@ -253,13 +356,14 @@ fn finish_meshlet(meshlet: &Meshlet, meshlet_triangles: &mut [u8]) {
 fn append_meshlet(
     meshlet: &mut Meshlet,
     abc: [u32; 3],
-    used: &mut [u8],
+    used: &mut [i16],
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
     meshlet_triangles: &mut [u8],
     meshlet_offset: usize,
     max_vertices: usize,
     max_triangles: usize,
+    split: bool,
 ) -> bool {
     let [a, b, c] = abc;
 
@@ -271,7 +375,10 @@ fn append_meshlet(
 
     let mut result = false;
 
-    if meshlet.vertex_count as usize + used_extra > max_vertices || meshlet.triangle_count as usize >= max_triangles {
+    if meshlet.vertex_count as usize + used_extra > max_vertices
+        || meshlet.triangle_count as usize >= max_triangles
+        || split
+    {
         meshlets[meshlet_offset] = meshlet.clone();
 
         for j in 0..meshlet.vertex_count {
@@ -288,33 +395,31 @@ fn append_meshlet(
         result = true;
     }
 
-    let mut av = used[a as usize];
-    let mut bv = used[b as usize];
-    let mut cv = used[c as usize];
-
-    if av == UNUSED {
-        av = meshlet.vertex_count as u8;
-        used[a as usize] = av;
+    // note: `used` has to be re-read for each vertex, as degenerate triangles can refer to the same vertex multiple times
+    if used[a as usize] == UNUSED {
+        used[a as usize] = meshlet.vertex_count as i16;
         meshlet_vertices[(meshlet.vertex_offset + meshlet.vertex_count) as usize] = a;
         meshlet.vertex_count += 1;
     }
 
-    if bv == UNUSED {
-        bv = meshlet.vertex_count as u8;
-        used[b as usize] = bv;
+    if used[b as usize] == UNUSED {
+        used[b as usize] = meshlet.vertex_count as i16;
         meshlet_vertices[(meshlet.vertex_offset + meshlet.vertex_count) as usize] = b;
         meshlet.vertex_count += 1;
     }
 
-    if cv == UNUSED {
-        cv = meshlet.vertex_count as u8;
-        used[c as usize] = cv;
+    if used[c as usize] == UNUSED {
+        used[c as usize] = meshlet.vertex_count as i16;
         meshlet_vertices[(meshlet.vertex_offset + meshlet.vertex_count) as usize] = c;
         meshlet.vertex_count += 1;
     }
 
     let offset = (meshlet.triangle_offset + meshlet.triangle_count * 3) as usize;
-    meshlet_triangles[offset..offset + 3].copy_from_slice(&[av, bv, cv]);
+    meshlet_triangles[offset..offset + 3].copy_from_slice(&[
+        used[a as usize] as u8,
+        used[b as usize] as u8,
+        used[c as usize] as u8,
+    ]);
     meshlet.triangle_count += 1;
 
     result
@@ -451,12 +556,14 @@ where
     kd_tree_build(next_offset, nodes, points, &mut indices[middle..], leaf_size)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn kd_tree_nearest<Point>(
     nodes: &[KdNode],
     root: u32,
     points: &[Point],
     emitted_flags: &[bool],
     position: &[f32; 3],
+    aa: bool,
     result: &mut u32,
     limit: &mut f32,
 ) where
@@ -475,10 +582,10 @@ fn kd_tree_nearest<Point>(
 
                         let point: [f32; 3] = points[index as usize].pos();
 
-                        let distance2 = (point[0] - position[0]) * (point[0] - position[0])
-                            + (point[1] - position[1]) * (point[1] - position[1])
-                            + (point[2] - position[2]) * (point[2] - position[2]);
-                        let distance = distance2.sqrt();
+                        let dx = point[0] - position[0];
+                        let dy = point[1] - position[1];
+                        let dz = point[2] - position[2];
+                        let distance = get_distance(dx, dy, dz, aa);
 
                         if distance < *limit {
                             *result = index;
@@ -495,11 +602,29 @@ fn kd_tree_nearest<Point>(
             let first = if delta <= 0.0 { 0 } else { node.children };
             let second = first ^ node.children;
 
-            kd_tree_nearest(nodes, root + 1 + first, points, emitted_flags, position, result, limit);
+            kd_tree_nearest(
+                nodes,
+                root + 1 + first,
+                points,
+                emitted_flags,
+                position,
+                aa,
+                result,
+                limit,
+            );
 
             // only process the other node if it can have a match based on closest distance so far
             if delta.abs() <= *limit {
-                kd_tree_nearest(nodes, root + 1 + second, points, emitted_flags, position, result, limit);
+                kd_tree_nearest(
+                    nodes,
+                    root + 1 + second,
+                    points,
+                    emitted_flags,
+                    position,
+                    aa,
+                    result,
+                    limit,
+                );
             }
         }
     }
@@ -537,7 +662,7 @@ pub fn build_meshlets_bound(index_count: usize, max_vertices: usize, max_triangl
 /// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound]
 /// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
-/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 255 - not 256!, `max_triangles` <= 512)
+/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512)
 pub fn build_meshlets_scan(
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
@@ -570,6 +695,7 @@ pub fn build_meshlets_scan(
             meshlet_offset,
             max_vertices,
             max_triangles,
+            false,
         ) as usize;
     }
 
@@ -588,16 +714,18 @@ pub fn build_meshlets_scan(
 #[allow(clippy::too_many_arguments)]
 fn get_neighbor_triangle(
     meshlet: &Meshlet,
-    meshlet_cone: Option<&Cone>,
-    meshlet_vertices: &mut [u32],
+    meshlet_cone: &Cone,
+    meshlet_vertices: &[u32],
     indices: &[u32],
     adjacency: &TriangleAdjacency,
     triangles: &[Cone],
-    live_triangles: &[u32],
-    used: &[u8],
+    used: &[i16],
     meshlet_expected_radius: f32,
     cone_weight: f32,
 ) -> Option<usize> {
+    // live triangle counts; note, we alias `adjacency.counts` as we remove triangles after emitting them so the counts always match
+    let live_triangles = &adjacency.counts;
+
     let mut best_triangle = None;
     let mut best_priority = 5;
     let mut best_score = f32::MAX;
@@ -644,22 +772,15 @@ fn get_neighbor_triangle(
                 continue;
             }
 
-            // caller selects one of two scoring functions: geometrical (based on meshlet cone) or topological (based on remaining triangles)
-            let score = if let Some(meshlet_cone) = meshlet_cone {
-                let tri_cone = &triangles[triangle];
+            let tri_cone = &triangles[triangle];
 
-                let distance2 = (tri_cone.px - meshlet_cone.px) * (tri_cone.px - meshlet_cone.px)
-                    + (tri_cone.py - meshlet_cone.py) * (tri_cone.py - meshlet_cone.py)
-                    + (tri_cone.pz - meshlet_cone.pz) * (tri_cone.pz - meshlet_cone.pz);
+            let dx = tri_cone.px - meshlet_cone.px;
+            let dy = tri_cone.py - meshlet_cone.py;
+            let dz = tri_cone.pz - meshlet_cone.pz;
+            let distance = get_distance(dx, dy, dz, cone_weight < 0.0);
+            let spread = tri_cone.nx * meshlet_cone.nx + tri_cone.ny * meshlet_cone.ny + tri_cone.nz * meshlet_cone.nz;
 
-                let spread =
-                    tri_cone.nx * meshlet_cone.nx + tri_cone.ny * meshlet_cone.ny + tri_cone.nz * meshlet_cone.nz;
-
-                get_meshlet_score(distance2, spread, cone_weight, meshlet_expected_radius)
-            } else {
-                // each live_triangles entry is >= 1 since it includes the current triangle we're processing
-                (live_triangles[a] + live_triangles[b] + live_triangles[c] - 3) as f32
-            };
+            let score = get_meshlet_score(distance, spread, cone_weight, meshlet_expected_radius);
 
             // note that topology-based priority is always more important than the score
             // this helps maintain reasonable effectiveness of meshlet data and reduces scoring cost
@@ -674,29 +795,181 @@ fn get_neighbor_triangle(
     best_triangle
 }
 
-/// Splits the mesh into a set of meshlets where each meshlet has a micro index buffer indexing into meshlet vertices that refer to the original vertex buffer.
+fn append_seed_triangles(
+    seeds: &mut [u32],
+    meshlet: &Meshlet,
+    meshlet_vertices: &[u32],
+    indices: &[u32],
+    adjacency: &TriangleAdjacency,
+    triangles: &[Cone],
+    corner: &[f32; 3],
+) -> usize {
+    let live_triangles = &adjacency.counts;
+
+    let mut best_seeds = [!0u32; MESHLET_ADD_SEEDS];
+    let mut best_live = [!0u32; MESHLET_ADD_SEEDS];
+    let mut best_score = [f32::MAX; MESHLET_ADD_SEEDS];
+
+    for i in 0..meshlet.vertex_count {
+        let index = meshlet_vertices[(meshlet.vertex_offset + i) as usize] as usize;
+
+        let mut best_neighbor = !0u32;
+        let mut best_neighbor_live = !0u32;
+
+        // find the neighbor with the smallest live metric
+        let neighbors_offset = adjacency.offsets[index] as usize;
+        let neighbors_size = adjacency.counts[index] as usize;
+        let neighbors = &adjacency.data[neighbors_offset..neighbors_offset + neighbors_size];
+
+        for triangle in neighbors {
+            let t = *triangle as usize;
+            let a = indices[t * 3 + 0] as usize;
+            let b = indices[t * 3 + 1] as usize;
+            let c = indices[t * 3 + 2] as usize;
+
+            let live = live_triangles[a] + live_triangles[b] + live_triangles[c];
+
+            if live < best_neighbor_live {
+                best_neighbor = *triangle;
+                best_neighbor_live = live;
+            }
+        }
+
+        // add the neighbor to the list of seeds; the list is unsorted and the replacement criteria is approximate
+        if best_neighbor == !0u32 {
+            continue;
+        }
+
+        let tri = &triangles[best_neighbor as usize];
+        let best_neighbor_score = get_distance(tri.px - corner[0], tri.py - corner[1], tri.pz - corner[2], false);
+
+        for j in 0..MESHLET_ADD_SEEDS {
+            // non-strict comparison reduces the number of duplicate seeds (triangles adjacent to multiple vertices)
+            if best_neighbor_live < best_live[j]
+                || (best_neighbor_live == best_live[j] && best_neighbor_score <= best_score[j])
+            {
+                best_seeds[j] = best_neighbor;
+                best_live[j] = best_neighbor_live;
+                best_score[j] = best_neighbor_score;
+                break;
+            }
+        }
+    }
+
+    // add surviving seeds to the meshlet
+    let mut seed_count = 0;
+
+    for best_seed in best_seeds {
+        if best_seed != !0u32 {
+            seeds[seed_count] = best_seed;
+            seed_count += 1;
+        }
+    }
+
+    seed_count
+}
+
+fn prune_seed_triangles(seeds: &mut [u32], seed_count: usize, emitted_flags: &[bool]) -> usize {
+    let mut result = 0;
+
+    for i in 0..seed_count {
+        let index = seeds[i];
+
+        seeds[result] = index;
+        result += !emitted_flags[index as usize] as usize;
+    }
+
+    result
+}
+
+fn select_seed_triangle(
+    seeds: &[u32],
+    indices: &[u32],
+    triangles: &[Cone],
+    live_triangles: &[u32],
+    corner: &[f32; 3],
+) -> Option<usize> {
+    let mut best_seed = None;
+    let mut best_live = !0u32;
+    let mut best_score = f32::MAX;
+
+    for index in seeds {
+        let index = *index as usize;
+        let a = indices[index * 3 + 0] as usize;
+        let b = indices[index * 3 + 1] as usize;
+        let c = indices[index * 3 + 2] as usize;
+
+        let live = live_triangles[a] + live_triangles[b] + live_triangles[c];
+
+        let tri = &triangles[index];
+        let score = get_distance(tri.px - corner[0], tri.py - corner[1], tri.pz - corner[2], false);
+
+        if live < best_live || (live == best_live && score < best_score) {
+            best_seed = Some(index);
+            best_live = live;
+            best_score = score;
+        }
+    }
+
+    best_seed
+}
+
+/// Splits the mesh into a set of meshlets, similarly to [build_meshlets], but allows to specify minimum and maximum number of triangles per meshlet.
 ///
-/// The resulting data can be used to render meshes using NVidia programmable mesh shading pipeline, or in other cluster-based renderers.
-/// For maximum efficiency the index buffer being converted has to be optimized for vertex cache first.
-/// When targeting mesh shading hardware, for maximum efficiency meshlets should be further optimized using [optimize_meshlet].
+/// Clusters between min and max triangle counts are split when the cluster size would have exceeded the expected cluster size by more than `split_factor`.
+/// Additionally, allows to switch to axis aligned clusters by setting `cone_weight` to a negative value.
 ///
 /// # Arguments
 ///
-/// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound]
+/// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound] using `min_triangles` (not max!)
 /// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
-/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 255 - not 256!, `max_triangles` <= 512; `max_triangles` must be divisible by 4)
-/// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency
+/// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`; both `min_triangles` and `max_triangles` must be divisible by 4)
+/// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency; additionally, it can be set to a negative value to prioritize axis aligned clusters (for raytracing) instead
+/// * `split_factor`: should be set to a non-negative value; when greater than 0, clusters that have large bounds may be split unless they are under the `min_triangles` threshold
+#[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
-pub fn build_meshlets<V>(
+pub fn build_meshlets_flex<V>(
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
     meshlet_triangles: &mut [u8],
     indices: &[u32],
     vertices: &[V],
     max_vertices: usize,
+    min_triangles: usize,
     max_triangles: usize,
     cone_weight: f32,
+    split_factor: f32,
+) -> usize
+where
+    V: Vertex,
+{
+    build_meshlets_inner(
+        meshlets,
+        meshlet_vertices,
+        meshlet_triangles,
+        indices,
+        vertices,
+        max_vertices,
+        min_triangles,
+        max_triangles,
+        cone_weight,
+        split_factor,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_meshlets_inner<V>(
+    meshlets: &mut [Meshlet],
+    meshlet_vertices: &mut [u32],
+    meshlet_triangles: &mut [u8],
+    indices: &[u32],
+    vertices: &[V],
+    max_vertices: usize,
+    min_triangles: usize,
+    max_triangles: usize,
+    cone_weight: f32,
+    split_factor: f32,
 ) -> usize
 where
     V: Vertex,
@@ -704,15 +977,22 @@ where
     assert!(indices.len().is_multiple_of(3));
 
     assert!((3..=MESHLET_MAX_VERTICES).contains(&max_vertices));
-    assert!((1..=MESHLET_MAX_TRIANGLES).contains(&max_triangles));
-    assert!(max_triangles.is_multiple_of(4)); // ensures the caller will compute output space properly as index data is 4b aligned
+    assert!(min_triangles >= 1 && min_triangles <= max_triangles && max_triangles <= MESHLET_MAX_TRIANGLES);
+    assert!(min_triangles.is_multiple_of(4) && max_triangles.is_multiple_of(4)); // ensures the caller will compute output space properly as index data is 4b aligned
 
-    assert!((0.0..=1.0).contains(&cone_weight));
+    assert!(cone_weight <= 1.0); // negative cone weight switches metric to optimize for axis-aligned meshlets
+    assert!(split_factor >= 0.0);
+
+    if indices.is_empty() {
+        return 0;
+    }
 
     let mut adjacency = TriangleAdjacency::default();
-    build_triangle_adjacency(&mut adjacency, indices, vertices.len());
-
-    let mut live_triangles = adjacency.counts.clone();
+    if vertices.len() > indices.len() && indices.len() < (1 << 31) {
+        build_triangle_adjacency_sparse(&mut adjacency, indices, vertices.len());
+    } else {
+        build_triangle_adjacency(&mut adjacency, indices, vertices.len());
+    }
 
     let face_count = indices.len() / 3;
 
@@ -736,8 +1016,34 @@ where
     let mut nodes = vec![KdNode::default(); face_count * 2];
     kd_tree_build(0, &mut nodes, &triangles, &mut kdindices, /* leaf_size= */ 8);
 
+    // find a specific corner of the mesh to use as a starting point for meshlet flow
+    let mut corner = [f32::MAX; 3];
+
+    for tri in &triangles {
+        corner[0] = if corner[0] > tri.px { tri.px } else { corner[0] };
+        corner[1] = if corner[1] > tri.py { tri.py } else { corner[1] };
+        corner[2] = if corner[2] > tri.pz { tri.pz } else { corner[2] };
+    }
+
     // index of the vertex in the meshlet, `UNUSED` if the vertex isn't used
     let mut used = vec![UNUSED; vertices.len()];
+
+    // initial seed triangle is the one closest to the corner
+    let mut initial_seed = None;
+    let mut initial_score = f32::MAX;
+
+    for (i, tri) in triangles.iter().enumerate() {
+        let score = get_distance(tri.px - corner[0], tri.py - corner[1], tri.pz - corner[2], false);
+
+        if initial_seed.is_none() || score < initial_score {
+            initial_seed = Some(i);
+            initial_score = score;
+        }
+    }
+
+    // seed triangles to continue meshlet flow
+    let mut seeds = [0u32; MESHLET_MAX_SEEDS];
+    let mut seed_count = 0;
 
     let mut meshlet = Meshlet::default();
     let mut meshlet_offset = 0;
@@ -747,61 +1053,82 @@ where
     loop {
         let meshlet_cone = get_meshlet_cone(&meshlet_cone_acc, meshlet.triangle_count);
 
-        let mut best_triangle = get_neighbor_triangle(
-            &meshlet,
-            Some(&meshlet_cone),
-            meshlet_vertices,
-            indices,
-            &adjacency,
-            &triangles,
-            &live_triangles,
-            &used,
-            meshlet_expected_radius,
-            cone_weight,
-        );
-        let best_extra = if let Some(best_triangle) = best_triangle {
-            indices[best_triangle * 3..best_triangle * 3 + 3]
-                .iter()
-                .map(|i| used[*i as usize])
-                .filter(|u| *u == 0xff)
-                .count() as isize
+        // for the first triangle, we don't have a meshlet cone yet, so we use the initial seed
+        // to continue the meshlet, we select an adjacent triangle based on connectivity and spatial scoring
+        let mut best_triangle = if meshlet_offset == 0 && meshlet.triangle_count == 0 {
+            initial_seed
         } else {
-            -1
-        };
-
-        // if the best triangle doesn't fit into current meshlet, the spatial scoring we've used is not very meaningful, so we re-select using topological scoring
-        if best_triangle.is_some()
-            && ((meshlet.vertex_count as isize + best_extra) as usize > max_vertices
-                || meshlet.triangle_count as usize >= max_triangles)
-        {
-            best_triangle = get_neighbor_triangle(
+            get_neighbor_triangle(
                 &meshlet,
-                None,
+                &meshlet_cone,
                 meshlet_vertices,
                 indices,
                 &adjacency,
                 &triangles,
-                &live_triangles,
                 &used,
                 meshlet_expected_radius,
-                0.0,
-            );
-        }
+                cone_weight,
+            )
+        };
 
-        // when we run out of neighboring triangles we need to switch to spatial search; we currently just pick the closest triangle irrespective of connectivity
+        let mut split = false;
+
+        // when we run out of adjacent triangles we need to switch to spatial search; we currently just pick the closest triangle irrespective of connectivity
         if best_triangle.is_none() {
             let position = [meshlet_cone.px, meshlet_cone.py, meshlet_cone.pz];
             let mut index = !0u32;
-            let mut limit = f32::MAX;
+            let mut distance = f32::MAX;
 
-            kd_tree_nearest(&nodes, 0, &triangles, &emitted_flags, &position, &mut index, &mut limit);
+            kd_tree_nearest(
+                &nodes,
+                0,
+                &triangles,
+                &emitted_flags,
+                &position,
+                cone_weight < 0.0,
+                &mut index,
+                &mut distance,
+            );
 
             if index != !0u32 {
                 best_triangle = Some(index as usize);
             }
+
+            split = meshlet.triangle_count as usize >= min_triangles
+                && split_factor > 0.0
+                && distance > meshlet_expected_radius * split_factor;
         }
 
-        if let Some(best_triangle) = best_triangle {
+        if let Some(mut best_triangle) = best_triangle {
+            let best_extra = indices[best_triangle * 3..best_triangle * 3 + 3]
+                .iter()
+                .filter(|i| used[**i as usize] == UNUSED)
+                .count();
+
+            // if the best triangle doesn't fit into current meshlet, we re-select using seeds to maintain global flow
+            if split
+                || (meshlet.vertex_count as usize + best_extra > max_vertices
+                    || meshlet.triangle_count as usize >= max_triangles)
+            {
+                seed_count = prune_seed_triangles(&mut seeds, seed_count, &emitted_flags);
+                seed_count = seed_count.min(MESHLET_MAX_SEEDS - MESHLET_ADD_SEEDS);
+                seed_count += append_seed_triangles(
+                    &mut seeds[seed_count..],
+                    &meshlet,
+                    meshlet_vertices,
+                    indices,
+                    &adjacency,
+                    &triangles,
+                    &corner,
+                );
+
+                let best_seed =
+                    select_seed_triangle(&seeds[..seed_count], indices, &triangles, &adjacency.counts, &corner);
+
+                // we may not find a valid seed triangle if the mesh is disconnected as seeds are based on adjacency
+                best_triangle = best_seed.unwrap_or(best_triangle);
+            }
+
             let abc: [u32; 3] = indices[best_triangle * 3..best_triangle * 3 + 3].try_into().unwrap();
 
             // add meshlet to the output; when the current meshlet is full we reset the accumulated bounds
@@ -815,19 +1142,15 @@ where
                 meshlet_offset,
                 max_vertices,
                 max_triangles,
+                split,
             ) {
                 meshlet_offset += 1;
                 meshlet_cone_acc = Cone::default();
             }
 
-            let [a, b, c] = abc;
-
-            live_triangles[a as usize] -= 1;
-            live_triangles[b as usize] -= 1;
-            live_triangles[c as usize] -= 1;
-
             // remove emitted triangle from adjacency data
             // this makes sure that we spend less time traversing these lists on subsequent iterations
+            // live triangle counts are updated as a byproduct of these adjustments
             for index in abc {
                 let index = index as usize;
 
@@ -854,6 +1177,7 @@ where
             meshlet_cone_acc.ny += triangles[best_triangle].ny;
             meshlet_cone_acc.nz += triangles[best_triangle].nz;
 
+            assert!(!emitted_flags[best_triangle]);
             emitted_flags[best_triangle] = true;
         } else {
             break;
@@ -867,9 +1191,52 @@ where
         meshlet_offset += 1;
     }
 
-    assert!(meshlet_offset <= build_meshlets_bound(indices.len(), max_vertices, max_triangles));
+    assert!(meshlet_offset <= build_meshlets_bound(indices.len(), max_vertices, min_triangles));
 
     meshlet_offset
+}
+
+/// Splits the mesh into a set of meshlets where each meshlet has a micro index buffer indexing into meshlet vertices that refer to the original vertex buffer.
+///
+/// The resulting data can be used to render meshes using NVidia programmable mesh shading pipeline, or in other cluster-based renderers.
+/// For maximum efficiency the index buffer being converted has to be optimized for vertex cache first.
+/// When targeting mesh shading hardware, for maximum efficiency meshlets should be further optimized using [optimize_meshlet].
+///
+/// # Arguments
+///
+/// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound]
+/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_vertices`
+/// * `meshlet_triangles`: must contain enough space for all meshlets, worst case size is equal to `max_meshlets` * `max_triangles * 3`
+/// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `max_triangles` must be divisible by 4)
+/// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency
+#[allow(clippy::too_many_arguments)]
+pub fn build_meshlets<V>(
+    meshlets: &mut [Meshlet],
+    meshlet_vertices: &mut [u32],
+    meshlet_triangles: &mut [u8],
+    indices: &[u32],
+    vertices: &[V],
+    max_vertices: usize,
+    max_triangles: usize,
+    cone_weight: f32,
+) -> usize
+where
+    V: Vertex,
+{
+    assert!(cone_weight >= 0.0); // to use negative cone weight, use build_meshlets_flex
+
+    build_meshlets_inner(
+        meshlets,
+        meshlet_vertices,
+        meshlet_triangles,
+        indices,
+        vertices,
+        max_vertices,
+        max_triangles,
+        max_triangles,
+        cone_weight,
+        0.0,
+    )
 }
 
 /// Creates bounding volumes that can be used for frustum, backface and occlusion culling.
@@ -958,15 +1325,12 @@ where
     }
 
     // compute cluster bounding sphere; we'll use the center to determine normal cone apex as well
-    let psphere = compute_bounding_sphere(unsafe {
-        let x: &[[f32; 3]] = std::mem::transmute(&corners[0..triangles]);
-        std::slice::from_raw_parts(x.as_ptr(), triangles * 3)
-    });
+    let psphere = compute_bounding_sphere(corners[0..triangles].as_flattened(), None);
 
     let center = [psphere[0], psphere[1], psphere[2]];
 
     // treating triangle normals as points, find the bounding sphere - the sphere center determines the optimal cone axis
-    let nsphere = compute_bounding_sphere(&normals[0..triangles]);
+    let nsphere = compute_bounding_sphere(&normals[0..triangles], None);
 
     let mut axis = [nsphere[0], nsphere[1], nsphere[2]];
     let axislength = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
@@ -1081,13 +1445,39 @@ where
     compute_cluster_bounds(&indices[0..meshlet_triangles.len()], vertices)
 }
 
+/// Creates bounding sphere around a set of points or a set of spheres; returns the center and radius of the sphere, with other fields of the result set to 0.
+///
+/// # Arguments
+///
+/// * `positions`: sphere centers (or points, if `radii` is `None`)
+/// * `radii`: when it's not `None`, it should have a non-negative radius for each element of `positions`
+#[cfg(feature = "experimental")]
+pub fn compute_sphere_bounds<V>(positions: &[V], radii: Option<&[f32]>) -> Bounds
+where
+    V: Vertex,
+{
+    assert!(radii.is_none_or(|radii| radii.len() == positions.len()));
+
+    let mut bounds = Bounds::default();
+
+    if positions.is_empty() {
+        return bounds;
+    }
+
+    let psphere = compute_bounding_sphere(positions, radii);
+
+    bounds.center = [psphere[0], psphere[1], psphere[2]];
+    bounds.radius = psphere[3];
+
+    bounds
+}
+
 /// Reorders meshlet vertices and triangles to maximize locality to improve rasterizer throughput
 ///
 /// # Arguments
 ///
 /// * `meshlet_vertices` and `meshlet_triangles`: must refer to meshlet triangle and vertex index data; when [`build_meshlets`] is used, these
 ///   need to be computed from [Meshlet::vertex_offset] and [Meshlet::triangle_offset]
-#[cfg(feature = "experimental")]
 pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u8]) {
     let triangle_count = meshlet_triangles.len() / 3;
     let vertex_count = meshlet_vertices.len();
@@ -1116,7 +1506,7 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
             // note: the distance is computed using unsigned 8-bit values, so cache timestamp overflow is handled gracefully
             let sum = abc
                 .iter()
-                .map(|i| ((cache_last - cache[*i as usize]) < CACHE_CUTOFF) as i32)
+                .map(|i| (cache_last.wrapping_sub(cache[*i as usize]) < CACHE_CUTOFF) as i32)
                 .sum();
 
             if sum > next_match {
@@ -1146,7 +1536,7 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
         indices[i * 3 + 2] = c;
 
         // cache timestamp is the same between all vertices of each triangle to reduce overflow
-        cache_last += 1;
+        cache_last = cache_last.wrapping_add(1);
         cache[a as usize] = cache_last;
         cache[b as usize] = cache_last;
         cache[c as usize] = cache_last;
@@ -1163,16 +1553,16 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
         let r = &mut remap[indices[i] as usize];
 
         if *r == UNUSED {
-            *r = vertex_offset as u8;
+            *r = vertex_offset as i16;
             order[vertex_offset] = vertices[indices[i] as usize];
             vertex_offset += 1;
         }
 
-        indices[i] = *r;
+        indices[i] = *r as u8;
     }
 
     assert!(vertex_offset <= vertex_count);
-    vertices.copy_from_slice(&order[0..vertex_offset]);
+    vertices[0..vertex_offset].copy_from_slice(&order[0..vertex_offset]);
 }
 
 #[cfg(test)]
@@ -1233,5 +1623,229 @@ mod test {
         assert!(bounds2.center[0] - bounds2.radius <= 0.0 && bounds2.center[0] + bounds2.radius >= 1.0);
         assert!(bounds2.center[1] - bounds2.radius <= 0.0 && bounds2.center[1] + bounds2.radius >= 1.0);
         assert!(bounds2.center[2] - bounds2.radius <= 0.0 && bounds2.center[2] + bounds2.radius >= 1.0);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_sphere_bounds() {
+        let vb = [
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+        ];
+        let vbr = [0.0, 1.0, 2.0, 3.0];
+
+        // without the radius, the center is somewhere inside the tetrahedron
+        // note that we currently compute a somewhat suboptimal sphere here due to the tetrahedron being perfecly axis aligned
+        let bounds = compute_sphere_bounds(&vb, None);
+        assert!(bounds.radius < 0.97);
+
+        // forcing a better initial guess for the center by using different radii produces a close to optimal sphere
+        let eps = [1e-3, 2e-3, 3e-3, 4e-3];
+        let bounds = compute_sphere_bounds(&vb, Some(&eps));
+        assert!((bounds.center[0] - 0.5).abs() < 1e-2);
+        assert!((bounds.center[1] - 0.5).abs() < 1e-2);
+        assert!((bounds.center[2] - 0.5).abs() < 1e-2);
+        assert!(bounds.radius < 0.87);
+
+        // when using the radius, the last sphere envelops the entire set
+        let bounds = compute_sphere_bounds(&vb, Some(&vbr));
+        assert!((bounds.center[0] - 1.0).abs() < 1e-2);
+        assert!((bounds.center[1] - 0.0).abs() < 1e-2);
+        assert!((bounds.center[2] - 1.0).abs() < 1e-2);
+        assert!((bounds.radius - 3.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_meshlets_empty() {
+        let vbd = vb_from_slice(&[0.0; 4 * 3]);
+
+        let mut ml = [Meshlet::default()];
+        let mut mv = [0u32; 4];
+        let mut mt = [0u8; 8];
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &[], &vbd, 64, 64, 0.0);
+        assert_eq!(mc, 0);
+    }
+
+    #[test]
+    fn test_meshlets_dense() {
+        let vbd = vb_from_slice(&[0.0; 4 * 3]);
+        let ibd = [0, 2, 1, 1, 2, 3];
+
+        let mut ml = [Meshlet::default()];
+        let mut mv = [0u32; 4];
+        let mut mt = [0u8; 8];
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, &vbd, 64, 64, 0.0);
+
+        assert_eq!(mc, 1);
+        assert_eq!(ml[0].triangle_count, 2);
+        assert_eq!(ml[0].vertex_count, 4);
+
+        let tri0 = [mv[mt[0] as usize], mv[mt[1] as usize], mv[mt[2] as usize]];
+        let tri1 = [mv[mt[3] as usize], mv[mt[4] as usize], mv[mt[5] as usize]];
+
+        // technically triangles could also be flipped in the meshlet but for now just assume they aren't
+        assert_eq!(tri0, ibd[0..3]);
+        assert_eq!(tri1, ibd[3..6]);
+    }
+
+    #[test]
+    fn test_meshlets_sparse() {
+        let vbd = vb_from_slice(&[0.0; 16 * 3]);
+        let ibd = [0, 7, 15, 15, 7, 3];
+
+        let mut ml = [Meshlet::default()];
+        let mut mv = [0u32; 4];
+        let mut mt = [0u8; 8];
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, &vbd, 64, 64, 0.0);
+
+        assert_eq!(mc, 1);
+        assert_eq!(ml[0].triangle_count, 2);
+        assert_eq!(ml[0].vertex_count, 4);
+
+        let tri0 = [mv[mt[0] as usize], mv[mt[1] as usize], mv[mt[2] as usize]];
+        let tri1 = [mv[mt[3] as usize], mv[mt[4] as usize], mv[mt[5] as usize]];
+
+        // technically triangles could also be flipped in the meshlet but for now just assume they aren't
+        assert_eq!(tri0, ibd[0..3]);
+        assert_eq!(tri1, ibd[3..6]);
+    }
+
+    #[test]
+    fn test_meshlets_degenerate() {
+        let vbd = vb_from_slice(&[0.0; 4 * 3]);
+        let ibd = [0, 0, 1];
+
+        let mut ml = [Meshlet::default()];
+        let mut mv = [0u32; 4];
+        let mut mt = [0u8; 4];
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, &vbd, 64, 64, 0.0);
+
+        // repeated vertices should only be added to the meshlet once
+        assert_eq!(mc, 1);
+        assert_eq!(ml[0].triangle_count, 1);
+        assert_eq!(ml[0].vertex_count, 2);
+        assert_eq!(mv[..2], [0, 1]);
+        assert_eq!(mt, [0, 0, 1, 0]);
+    }
+
+    #[test]
+    #[cfg(feature = "experimental")]
+    fn test_meshlets_flex() {
+        // two tetrahedrons far apart
+        #[rustfmt::skip]
+        let vb = vb_from_slice(&[
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+            10.0, 0.0, 0.0, 11.0, 0.0, 0.0, 10.0, 1.0, 0.0, 10.0, 0.0, 1.0,
+        ]);
+
+        #[rustfmt::skip]
+        let ib = [
+            0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2,
+            4, 5, 6, 4, 6, 7, 4, 7, 5, 5, 7, 6,
+        ];
+
+        // up to 2 meshlets with min_triangles=4
+        assert_eq!(build_meshlets_bound(2 * 4 * 3, 16, 4), 2);
+
+        let mut ml = [Meshlet::default(), Meshlet::default()];
+        let mut mv = [0u32; 2 * 16];
+        let mut mt = [0u8; 2 * 8 * 3]; // 2 meshlets with up to 8 triangles
+
+        // with regular function, we should get one meshlet (maxt=8) or two (maxt=4)
+        assert_eq!(build_meshlets(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 8, 0.0), 1);
+        assert_eq!(ml[0].triangle_count, 8);
+        assert_eq!(ml[0].vertex_count, 8);
+
+        assert_eq!(build_meshlets(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 0.0), 2);
+        assert_eq!(ml[0].triangle_count, 4);
+        assert_eq!(ml[0].vertex_count, 4);
+        assert_eq!(ml[1].triangle_count, 4);
+        assert_eq!(ml[1].vertex_count, 4);
+
+        // with flex function and mint=4 maxt=8 we should get one meshlet if split_factor is zero, or large enough to accomodate both
+        // however, with a smaller split factor we should get two meshlets
+        // this should hold when using axis-aligned metric as well (negative cone weight)
+        for (cone_weight, split_factor, count) in [
+            (0.0, 0.0, 1),
+            (0.0, 10.0, 1),
+            (0.0, 1.0, 2),
+            (-1.0, 10.0, 1),
+            (-1.0, 1.0, 2),
+        ] {
+            assert_eq!(
+                build_meshlets_flex(&mut ml, &mut mv, &mut mt, &ib, &vb, 16, 4, 8, cone_weight, split_factor),
+                count
+            );
+
+            for m in &ml[0..count] {
+                assert_eq!(m.triangle_count as usize, 8 / count);
+                assert_eq!(m.vertex_count as usize, 8 / count);
+            }
+        }
+    }
+
+    #[test]
+    fn test_meshlets_max() {
+        // 16x16 grid of vertices, 15x15 grid of triangles
+        let vb: Vec<_> = (0..16 * 16).map(|i| [(i % 16) as f32, (i / 16) as f32, 0.0]).collect();
+        let mut ib = Vec::new();
+
+        for y in 0..15 {
+            for x in 0..15 {
+                ib.extend_from_slice(&[
+                    (y + 0) * 16 + (x + 0),
+                    (y + 0) * 16 + (x + 1),
+                    (y + 1) * 16 + (x + 0),
+                    (y + 1) * 16 + (x + 0),
+                    (y + 0) * 16 + (x + 1),
+                    (y + 1) * 16 + (x + 1),
+                ]);
+            }
+        }
+
+        let mut ml = [Meshlet::default()];
+        let mut mv = [0u32; 16 * 16];
+        let mut mt = [0u8; 15 * 15 * 2 * 3 + 3];
+
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ib, &vb, 256, 512, 0.0);
+        assert_eq!(mc, 1);
+        assert_eq!(ml[0].triangle_count, 450);
+        assert_eq!(ml[0].vertex_count, 256);
+
+        optimize_meshlet(ml[0].vertices_mut(&mut mv), ml[0].triangles_mut(&mut mt));
+
+        // check sequential ordering of remapped indices
+        let mut vmax = -1;
+
+        for i in &mt[0..450 * 3] {
+            assert!(*i as i32 <= vmax + 1);
+            vmax = vmax.max(*i as i32);
+        }
+    }
+
+    #[test]
+    fn test_optimize_meshlet_large() {
+        // triangle strip that's long enough for the internal 8-bit timestamps to overflow
+        let mut mv: Vec<u32> = (0..202).collect();
+        let mut mt: Vec<u8> = (0..200).flat_map(|i| [i, i + 1, i + 2]).collect();
+
+        optimize_meshlet(&mut mv, &mut mt);
+
+        // the strip is already in optimal order
+        assert!(mv.iter().copied().eq(0..202));
+        assert!(mt.iter().copied().eq((0..200).flat_map(|i| [i, i + 1, i + 2])));
+    }
+
+    #[test]
+    fn test_optimize_meshlet_unused_vertices() {
+        let mut mv = [10, 11, 12, 13];
+        let mut mt = [3, 1, 2];
+
+        optimize_meshlet(&mut mv, &mut mt);
+
+        assert_eq!(mv[..3], [13, 11, 12]);
+        assert_eq!(mt, [0, 1, 2]);
     }
 }

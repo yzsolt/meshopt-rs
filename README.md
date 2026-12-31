@@ -4,15 +4,16 @@
 [![Docs.rs](https://docs.rs/meshopt-rs/badge.svg)](https://docs.rs/meshopt-rs)
 [![Build Status](https://github.com/yzsolt/meshopt-rs/workflows/continuous-integration/badge.svg)](https://github.com/yzsolt/meshopt-rs/actions)
 
-Pure Rust implementation of the awesome [meshoptimizer](https://github.com/zeux/meshoptimizer) library.
+Pure Rust implementation of the [meshoptimizer](https://github.com/zeux/meshoptimizer) library.
 
 If you want to use the original C++ implementation from Rust, check out the [meshopt](https://crates.io/crates/meshopt) crate.
 
 ## Features
 
-Most `meshoptimizer` v0.22 features are supported, expect:
+All core `meshoptimizer` v0.23 features are supported, except:
 - [SIMD support](https://github.com/yzsolt/meshopt-rs/issues/1)
 - [WASM support](https://github.com/yzsolt/meshopt-rs/issues/2)
+- `gltfpack`: support is not planned currently
 
 Porting all v1.0 features is still in progress, done in incremental steps.
 
@@ -20,7 +21,7 @@ Experimental features (hidden behind `MESHOPTIMIZER_EXPERIMENTAL` in the origina
 
 ```toml
 [dependencies]
-meshopt-rs = { version = "0.1", features = ["experimental"] }
+meshopt-rs = { version = "0.2", features = ["experimental"] }
 ```
 
 ## Performance

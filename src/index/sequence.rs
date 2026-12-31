@@ -4,7 +4,7 @@ use std::io::Write;
 
 use super::{DecodeError, IndexEncodingVersion, decode_v_byte, encode_v_byte, read_byte, write_byte};
 
-const SEQUENCE_HEADER: u8 = 0xd0;
+pub(super) const SEQUENCE_HEADER: u8 = 0xd0;
 
 /// Encodes index sequence into an array of bytes that is generally smaller and compresses better compared to original.
 ///
@@ -108,12 +108,9 @@ where
         return Err(DecodeError::InvalidHeader);
     }
 
-    let version = first & 0x0f;
-    if version > 1 {
-        return Err(DecodeError::UnsupportedVersion);
-    }
+    IndexEncodingVersion::try_from(first & 0x0f)?;
 
-    let mut last: [u32; 2] = Default::default();
+    let mut last = [0u32; 2];
 
     for i in destination {
         let mut v = decode_v_byte(&mut data);

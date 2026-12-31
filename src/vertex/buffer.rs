@@ -2,7 +2,7 @@
 
 use crate::util::{as_bytes, as_mut_bytes, read_byte, write_byte, write_exact};
 
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 
 use super::{DecodeError, VertexEncodingVersion};
 
@@ -12,36 +12,55 @@ const VERTEX_BLOCK_SIZE_BYTES: usize = 8192;
 const VERTEX_BLOCK_MAX_SIZE: usize = 256;
 const BYTE_GROUP_SIZE: usize = 16;
 const BYTE_GROUP_DECODE_LIMIT: usize = 24;
-const TAIL_MAX_SIZE: usize = 32;
+const TAIL_MIN_SIZE_V0: usize = 32;
+const TAIL_MIN_SIZE_V1: usize = 24;
+
+const BITS_V0: [u32; 4] = [0, 2, 4, 8];
+const BITS_V1: [u32; 5] = [0, 1, 2, 4, 8];
+
+const ENCODE_DEFAULT_LEVEL: u32 = 2;
 
 fn get_vertex_block_size(vertex_size: usize) -> usize {
-    // make sure the entire block fits into the scratch buffer
-    let mut result = VERTEX_BLOCK_SIZE_BYTES / vertex_size;
-
-    // align to byte group size; we encode each byte as a byte group
-    // if vertex block is misaligned, it results in wasted bytes, so just truncate the block size
-    result &= !(BYTE_GROUP_SIZE - 1);
+    // make sure the entire block fits into the scratch buffer and is aligned to byte group size
+    // note: the block size is implicitly part of the format, so we can't change it without breaking compatibility
+    let result = (VERTEX_BLOCK_SIZE_BYTES / vertex_size) & !(BYTE_GROUP_SIZE - 1);
 
     result.min(VERTEX_BLOCK_MAX_SIZE)
 }
 
-fn zigzag8(v: u8) -> u8 {
-    ((v as i8) >> 7) as u8 ^ (v << 1)
+fn rotate(v: u32, r: u32) -> u32 {
+    v.rotate_left(r)
 }
 
-fn unzigzag8(v: u8) -> u8 {
-    (v & 1).wrapping_neg() ^ (v >> 1)
+macro_rules! zigzag {
+    ($type:ty, $val:expr) => {
+        ($val >> (<$type>::BITS - 1)).wrapping_neg() ^ ($val << 1)
+    };
+}
+
+macro_rules! unzigzag {
+    ($type:ty, $val:expr) => {
+        ($val & 1).wrapping_neg() as $type ^ ($val >> 1)
+    };
 }
 
 fn encode_bytes_group_zero(buffer: &[u8]) -> bool {
-    !buffer[0..BYTE_GROUP_SIZE].iter().any(|b| *b > 0)
+    const SIZE: usize = std::mem::size_of::<u64>();
+    const { assert!(BYTE_GROUP_SIZE == SIZE * 2) };
+
+    let v = [
+        u64::from_ne_bytes(buffer[0..SIZE].try_into().unwrap()),
+        u64::from_ne_bytes(buffer[SIZE..SIZE * 2].try_into().unwrap()),
+    ];
+
+    (v[0] | v[1]) == 0
 }
 
-fn encode_bytes_group_measure(buffer: &[u8], bits: usize) -> usize {
-    assert!((1..=8).contains(&bits));
+fn encode_bytes_group_measure(buffer: &[u8], bits: u32) -> usize {
+    assert!(bits <= 8);
 
     match bits {
-        1 => {
+        0 => {
             if encode_bytes_group_zero(buffer) {
                 0
             } else {
@@ -50,7 +69,7 @@ fn encode_bytes_group_measure(buffer: &[u8], bits: usize) -> usize {
         }
         8 => BYTE_GROUP_SIZE,
         _ => {
-            let mut result = BYTE_GROUP_SIZE * bits / 8;
+            let mut result = BYTE_GROUP_SIZE * bits as usize / 8;
 
             let sentinel = (1 << bits) - 1;
 
@@ -64,14 +83,18 @@ fn encode_bytes_group_measure(buffer: &[u8], bits: usize) -> usize {
     }
 }
 
-fn encode_bytes_group<W: Write>(data: &mut W, buffer: &[u8], bits: usize) -> Option<usize> {
-    assert!((1..=8).contains(&bits));
+fn encode_bytes_group(data: &mut [u8], buffer: &[u8], bits: u32) -> usize {
+    assert!(bits <= 8);
+    assert!(BYTE_GROUP_SIZE.is_multiple_of(8));
 
     match bits {
-        1 => Some(0),
-        8 => write_exact(data, &buffer[0..BYTE_GROUP_SIZE]),
+        0 => 0,
+        8 => {
+            data[0..BYTE_GROUP_SIZE].copy_from_slice(&buffer[0..BYTE_GROUP_SIZE]);
+            BYTE_GROUP_SIZE
+        }
         _ => {
-            let byte_size = 8 / bits;
+            let byte_size = 8 / bits as usize;
             assert!(BYTE_GROUP_SIZE.is_multiple_of(byte_size));
 
             // fixed portion: bits bits for each value
@@ -94,21 +117,29 @@ fn encode_bytes_group<W: Write>(data: &mut W, buffer: &[u8], bits: usize) -> Opt
                     byte |= enc;
                 }
 
-                written += write_byte(data, byte);
-            }
-
-            for b in buffer.iter().take(BYTE_GROUP_SIZE) {
-                if *b >= sentinel {
-                    written += write_byte(data, *b);
+                // encode 1-bit groups in reverse bit order
+                // this makes them faster to decode alongside other groups
+                if bits == 1 {
+                    byte = ((((byte as u64).wrapping_mul(0x80200802)) & 0x0884422110).wrapping_mul(0x0101010101) >> 32)
+                        as u8;
                 }
+
+                data[written] = byte;
+                written += 1;
             }
 
-            Some(written)
+            for v in buffer.iter().copied().take(BYTE_GROUP_SIZE) {
+                // branchless append of out-of-range values
+                data[written] = v;
+                written += (v >= sentinel) as usize;
+            }
+
+            written
         }
     }
 }
 
-fn encode_bytes(data: &mut [u8], buffer: &[u8]) -> Option<usize> {
+fn encode_bytes(data: &mut [u8], buffer: &[u8], bits: &[u32; 4]) -> Option<usize> {
     assert!(buffer.len().is_multiple_of(BYTE_GROUP_SIZE));
 
     // round number of groups to 4 to get number of header bytes
@@ -119,84 +150,365 @@ fn encode_bytes(data: &mut [u8], buffer: &[u8]) -> Option<usize> {
     }
 
     let (header, mut data) = data.split_at_mut(header_size);
-
     header.fill(0);
 
     let mut written = header_size;
+
+    let mut last_bits = u32::MAX;
 
     for i in (0..buffer.len()).step_by(BYTE_GROUP_SIZE) {
         if data.len() < BYTE_GROUP_DECODE_LIMIT {
             return None;
         }
 
-        let mut best_bits = 8;
-        let mut best_size = encode_bytes_group_measure(&buffer[i..], 8);
+        let mut best_bitk = 3;
+        let mut best_size = encode_bytes_group_measure(&buffer[i..], bits[best_bitk as usize]);
 
-        for bits in [1, 2, 4, 8].iter() {
-            let size = encode_bytes_group_measure(&buffer[i..], *bits);
+        for bitk in [0, 1, 2].into_iter() {
+            let size = encode_bytes_group_measure(&buffer[i..], bits[bitk as usize]);
 
-            if size < best_size {
-                best_bits = *bits;
+            // favor consistent bit selection across groups, but never replace literals
+            if size < best_size
+                || (size == best_size && bits[bitk as usize] == last_bits && bits[best_bitk as usize] != 8)
+            {
+                best_bitk = bitk;
                 best_size = size;
             }
         }
 
-        let bitslog2 = match best_bits {
-            1 => 0,
-            2 => 1,
-            4 => 2,
-            8 => 3,
-            _ => unreachable!(),
-        };
-        assert!((1 << bitslog2) == best_bits);
-
         let header_offset = i / BYTE_GROUP_SIZE;
+        header[header_offset / 4] |= best_bitk << ((header_offset % 4) * 2);
 
-        header[header_offset / 4] |= bitslog2 << ((header_offset % 4) * 2);
+        let best_bits = bits[best_bitk as usize];
+        let group_written = encode_bytes_group(data, &buffer[i..], best_bits);
 
-        let group_written = encode_bytes_group(&mut data, &buffer[i..], best_bits)?;
-
-        assert!(group_written == best_size);
-
+        assert_eq!(group_written, best_size);
+        data = &mut data[group_written..];
         written += group_written;
+
+        last_bits = best_bits;
     }
 
     Some(written)
 }
 
+macro_rules! impl_encode_deltas1 {
+    ($name:ident, $type:ty) => {
+        #[allow(clippy::reversed_empty_ranges)] // `1..SIZE` is intentionally empty for `u8`
+        fn $name<const XOR: bool>(
+            buffer: &mut [u8],
+            vertex_data: &[u8],
+            vertex_count: usize,
+            vertex_size: usize,
+            last_vertex: &[u8; 256],
+            k: usize,
+            rot: u32,
+        ) {
+            const SIZE: usize = std::mem::size_of::<$type>();
+
+            let k0 = k & !(SIZE - 1);
+            let ks = (k & (SIZE - 1)) * 8;
+
+            let mut p = <$type>::from(last_vertex[k0]);
+            for j in 1..SIZE {
+                p |= ((last_vertex[k0 + j] as usize) << (j * 8)) as $type;
+            }
+
+            let vertices = vertex_data[k0..].chunks(vertex_size);
+
+            for (b, vertex) in buffer[0..vertex_count].iter_mut().zip(vertices) {
+                let mut v = <$type>::from(vertex[0]);
+                for j in 1..SIZE {
+                    v |= ((vertex[j] as usize) << (j * 8)) as $type;
+                }
+
+                let d = if XOR {
+                    rotate((v ^ p) as u32, rot) as $type
+                } else {
+                    zigzag!($type, v.wrapping_sub(p))
+                };
+
+                *b = (d >> ks) as u8;
+                p = v;
+            }
+        }
+    };
+}
+
+impl_encode_deltas1!(encode_deltas1_u8, u8);
+impl_encode_deltas1!(encode_deltas1_u16, u16);
+impl_encode_deltas1!(encode_deltas1_u32, u32);
+
+fn encode_deltas(
+    buffer: &mut [u8],
+    vertex_data: &[u8],
+    vertex_count: usize,
+    vertex_size: usize,
+    last_vertex: &[u8; 256],
+    k: usize,
+    channel: u8,
+) {
+    match channel & 3 {
+        0 => encode_deltas1_u8::<false>(buffer, vertex_data, vertex_count, vertex_size, last_vertex, k, 0),
+        1 => encode_deltas1_u16::<false>(buffer, vertex_data, vertex_count, vertex_size, last_vertex, k, 0),
+        2 => encode_deltas1_u32::<true>(
+            buffer,
+            vertex_data,
+            vertex_count,
+            vertex_size,
+            last_vertex,
+            k,
+            (channel >> 4) as u32,
+        ),
+        _ => unreachable!("unsupported channel encoding"),
+    }
+}
+
+fn estimate_bits(v: u8) -> usize {
+    match v {
+        0 => 0,
+        1..=3 => 2,
+        4..=15 => 4,
+        _ => 8,
+    }
+}
+
+fn estimate_rotate(vertex_data: &[u8], vertex_count: usize, vertex_size: usize, k: usize, group_size: usize) -> u8 {
+    let mut sizes = [0usize; 8];
+
+    let read_vertex = |i: usize| {
+        let offset = i * vertex_size + k;
+        u32::from_le_bytes(vertex_data[offset..offset + 4].try_into().unwrap())
+    };
+
+    let mut last = read_vertex(0);
+
+    for i in (0..vertex_count).step_by(group_size) {
+        let mut bitg = 0u32;
+
+        // calculate bit consistency mask for the group
+        for j in i..(i + group_size).min(vertex_count) {
+            let v = read_vertex(j);
+            let d = v ^ last;
+
+            bitg |= d;
+            last = v;
+        }
+
+        for (j, size) in sizes.iter_mut().enumerate() {
+            let bitr = rotate(bitg, j as u32);
+
+            *size += bitr.to_le_bytes().into_iter().map(estimate_bits).sum::<usize>();
+        }
+    }
+
+    let mut best_rot = 0;
+    for rot in 1..8 {
+        best_rot = if sizes[rot as usize] < sizes[best_rot as usize] {
+            rot
+        } else {
+            best_rot
+        };
+    }
+
+    best_rot
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_channel(
+    vertex_data: &[u8],
+    vertex_count: usize,
+    vertex_size: usize,
+    k: usize,
+    vertex_block_size: usize,
+    block_skip: usize,
+    max_channel: u8,
+    xor_rot: u8,
+) -> u8 {
+    let mut block = [0u8; VERTEX_BLOCK_MAX_SIZE];
+    assert!(vertex_block_size <= VERTEX_BLOCK_MAX_SIZE);
+
+    let mut last_vertex = [0u8; 256];
+
+    let mut sizes = [0usize; 3];
+    assert!(max_channel <= 3);
+
+    for i in (0..vertex_count).step_by(vertex_block_size * block_skip) {
+        let block_size = if i + vertex_block_size < vertex_count {
+            vertex_block_size
+        } else {
+            vertex_count - i
+        };
+        let block_size_aligned = (block_size + BYTE_GROUP_SIZE - 1) & !(BYTE_GROUP_SIZE - 1);
+
+        let last_offset = i.saturating_sub(1) * vertex_size;
+        last_vertex[0..vertex_size].copy_from_slice(&vertex_data[last_offset..last_offset + vertex_size]);
+
+        // we sometimes encode elements we didn't fill when rounding to `BYTE_GROUP_SIZE`
+        block[block_size..block_size_aligned].fill(0);
+
+        for channel in 0..max_channel {
+            for j in 0..4 {
+                encode_deltas(
+                    &mut block,
+                    &vertex_data[i * vertex_size..],
+                    block_size,
+                    vertex_size,
+                    &last_vertex,
+                    k + j,
+                    channel | (xor_rot << 4),
+                );
+
+                for ig in (0..block_size).step_by(BYTE_GROUP_SIZE) {
+                    // to maximize encoding performance we only evaluate 1/2/4/8 bit groups
+                    let size1 = encode_bytes_group_measure(&block[ig..], 1);
+                    let size2 = encode_bytes_group_measure(&block[ig..], 2);
+                    let size4 = encode_bytes_group_measure(&block[ig..], 4);
+                    let size8 = encode_bytes_group_measure(&block[ig..], 8);
+
+                    let best_size = size1.min(size2).min(size4).min(size8);
+
+                    sizes[channel as usize] += best_size;
+                }
+            }
+        }
+    }
+
+    let mut best_channel = 0;
+    for channel in 1..max_channel {
+        best_channel = if sizes[channel as usize] < sizes[best_channel as usize] {
+            channel
+        } else {
+            best_channel
+        };
+    }
+
+    if best_channel == 2 {
+        best_channel | (xor_rot << 4)
+    } else {
+        best_channel
+    }
+}
+
+fn estimate_control_zero(buffer: &[u8], vertex_count_aligned: usize) -> bool {
+    for i in (0..vertex_count_aligned).step_by(BYTE_GROUP_SIZE) {
+        if !encode_bytes_group_zero(&buffer[i..]) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn estimate_control(buffer: &[u8], vertex_count: usize, vertex_count_aligned: usize, level: u32) -> usize {
+    if estimate_control_zero(buffer, vertex_count_aligned) {
+        return 2; // zero encoding
+    }
+
+    if level == 0 {
+        return 1; // 1248 encoding in level 0 for encoding speed
+    }
+
+    // round number of groups to 4 to get number of header bytes
+    let header_size = (vertex_count_aligned / BYTE_GROUP_SIZE).div_ceil(4);
+
+    let mut est_bytes0 = header_size;
+    let mut est_bytes1 = header_size;
+
+    for i in (0..vertex_count_aligned).step_by(BYTE_GROUP_SIZE) {
+        // assumes `BITS_V1` = [0, 1, 2, 4, 8] for performance
+        let size0 = encode_bytes_group_measure(&buffer[i..], 0);
+        let size1 = encode_bytes_group_measure(&buffer[i..], 1);
+        let size2 = encode_bytes_group_measure(&buffer[i..], 2);
+        let size4 = encode_bytes_group_measure(&buffer[i..], 4);
+        let size8 = encode_bytes_group_measure(&buffer[i..], 8);
+
+        // both control modes have access to 1/2/4 bit encoding
+        let size12 = size1.min(size2);
+        let size124 = size12.min(size4);
+
+        // each control mode has access to 0/8 bit encoding respectively
+        est_bytes0 += size124.min(size0);
+        est_bytes1 += size124.min(size8);
+    }
+
+    // pick shortest control entry but prefer literal encoding
+    if est_bytes0 < vertex_count || est_bytes1 < vertex_count {
+        if est_bytes0 < est_bytes1 { 0 } else { 1 }
+    } else {
+        3 // literal encoding
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_vertex_block(
-    mut data: &mut [u8],
+    data: &mut [u8],
     vertex_data: &[u8],
     vertex_count: usize,
     vertex_size: usize,
     last_vertex: &mut [u8; 256],
+    channels: &[u8],
+    version: u8,
+    level: u32,
 ) -> Option<usize> {
     assert!(vertex_count > 0 && vertex_count <= VERTEX_BLOCK_MAX_SIZE);
+    assert!(vertex_size.is_multiple_of(4));
+
+    let vertex_count_aligned = (vertex_count + BYTE_GROUP_SIZE - 1) & !(BYTE_GROUP_SIZE - 1);
 
     // we sometimes encode elements we didn't fill when rounding to BYTE_GROUP_SIZE
     let mut buffer = [0u8; VERTEX_BLOCK_MAX_SIZE];
     assert!(VERTEX_BLOCK_MAX_SIZE.is_multiple_of(BYTE_GROUP_SIZE));
 
-    let mut written_sum = 0;
+    let control_size = if version == 0 { 0 } else { vertex_size / 4 };
+    if data.len() < control_size {
+        return None;
+    }
 
-    for (k, mut p) in last_vertex.iter().copied().enumerate().take(vertex_size) {
-        let mut vertex_offset = k;
+    let mut written_sum = control_size;
 
-        for b in buffer.iter_mut().take(vertex_count) {
-            *b = zigzag8(vertex_data[vertex_offset].wrapping_sub(p));
+    let (control, mut data) = data.split_at_mut(control_size);
+    control.fill(0);
 
-            p = vertex_data[vertex_offset];
+    for k in 0..vertex_size {
+        encode_deltas(
+            &mut buffer,
+            vertex_data,
+            vertex_count,
+            vertex_size,
+            last_vertex,
+            k,
+            if version == 0 { 0 } else { channels[k / 4] },
+        );
 
-            vertex_offset += vertex_size;
+        let mut ctrl = 0;
+
+        if version != 0 {
+            ctrl = estimate_control(&buffer, vertex_count, vertex_count_aligned, level);
+            assert!(ctrl < 4);
+            control[k / 4] |= (ctrl << ((k % 4) * 2)) as u8;
         }
 
-        let written = encode_bytes(
-            data,
-            &buffer[0..(vertex_count + BYTE_GROUP_SIZE - 1) & !(BYTE_GROUP_SIZE - 1)],
-        )?;
-        data = &mut data[written..];
+        if ctrl == 3 {
+            // literal encoding
+            if data.len() < vertex_count {
+                return None;
+            }
 
-        written_sum += written;
+            // note: writing to a slice also advances it
+            written_sum += write_exact(&mut data, &buffer[0..vertex_count])?;
+        } else if ctrl != 2 {
+            // non-zero encoding
+            let bits = if version == 0 {
+                &BITS_V0
+            } else {
+                BITS_V1[ctrl..ctrl + 4].try_into().unwrap() // SAFETY: `ctrl` is either 0 or 1, `BITS_V1.len()` is 5, so this always yields a 4-length slice
+            };
+
+            let written = encode_bytes(data, &buffer[0..vertex_count_aligned], bits)?;
+            data = &mut data[written..];
+            written_sum += written;
+        }
     }
 
     let offset = vertex_size * (vertex_count - 1);
@@ -205,130 +517,260 @@ fn encode_vertex_block(
     Some(written_sum)
 }
 
-fn decode_bytes_group<W>(data: &mut Cursor<&[u8]>, buffer: &mut W, bitslog2: i32)
+fn decode_bytes_group<W>(data: &mut &[u8], buffer: &mut W, bits: u32)
 where
     W: Write,
 {
     let mut byte = 0;
 
-    let mut data_pos = data.position();
-
-    let read = |data: &mut Cursor<&[u8]>, byte: &mut u8, data_pos: &mut u64| {
-        data.set_position(*data_pos);
+    let read = |data: &mut &[u8], byte: &mut u8| {
         *byte = read_byte(data);
-        *data_pos += 1;
     };
 
-    let mut next = |bits, data: &mut Cursor<&[u8]>, byte: &mut u8, data_var_pos: &mut u64| {
+    let mut next = |bits, data_var: &mut &[u8], byte: &mut u8| {
         let enc = *byte >> (8 - bits);
         *byte <<= bits;
-        data.set_position(*data_var_pos);
-        let encv = read_byte(data);
-        write_byte(buffer, if enc == (1 << bits) as u8 - 1 { encv } else { enc });
-        *data_var_pos += (enc == (1 << bits) as u8 - 1) as u64;
+
+        write_byte(
+            buffer,
+            if enc == (1 << bits) as u8 - 1 {
+                read_byte(data_var)
+            } else {
+                enc
+            },
+        );
     };
 
     let mut buf = [0; BYTE_GROUP_SIZE];
 
-    match bitslog2 {
+    match bits {
         0 => {
             buffer.write_all(&[0; BYTE_GROUP_SIZE]).unwrap();
         }
         1 => {
-            let mut data_var_pos = data_pos + 4;
+            let data_var = &mut &data[2..];
+
+            // 2 groups with 8 1-bit values in each byte (reversed from the order in other groups)
+            for _ in 0..2 {
+                read(data, &mut byte);
+                byte = (((byte as u64).wrapping_mul(0x80200802) & 0x0884422110).wrapping_mul(0x0101010101) >> 32) as u8;
+                next(1, data_var, &mut byte);
+                next(1, data_var, &mut byte);
+                next(1, data_var, &mut byte);
+                next(1, data_var, &mut byte);
+                next(1, data_var, &mut byte);
+                next(1, data_var, &mut byte);
+                next(1, data_var, &mut byte);
+                next(1, data_var, &mut byte);
+            }
+
+            *data = data_var;
+        }
+        2 => {
+            let data_var = &mut &data[4..];
 
             // 4 groups with 4 2-bit values in each byte
             for _ in 0..4 {
-                read(data, &mut byte, &mut data_pos);
-                next(2, data, &mut byte, &mut data_var_pos);
-                next(2, data, &mut byte, &mut data_var_pos);
-                next(2, data, &mut byte, &mut data_var_pos);
-                next(2, data, &mut byte, &mut data_var_pos);
+                read(data, &mut byte);
+                next(2, data_var, &mut byte);
+                next(2, data_var, &mut byte);
+                next(2, data_var, &mut byte);
+                next(2, data_var, &mut byte);
             }
 
-            data.set_position(data_var_pos);
+            *data = data_var;
         }
-        2 => {
-            let mut data_var_pos = data_pos + 8;
+        4 => {
+            let data_var = &mut &data[8..];
 
             // 8 groups with 2 4-bit values in each byte
             for _ in 0..8 {
-                read(data, &mut byte, &mut data_pos);
-                next(4, data, &mut byte, &mut data_var_pos);
-                next(4, data, &mut byte, &mut data_var_pos);
+                read(data, &mut byte);
+                next(4, data_var, &mut byte);
+                next(4, data_var, &mut byte);
             }
 
-            data.set_position(data_var_pos);
+            *data = data_var;
         }
-        3 => {
+        8 => {
             data.read_exact(&mut buf).unwrap();
             buffer.write_all(&buf).unwrap();
         }
-        _ => unreachable!("Unexpected bit length"), // unreachable since bitslog2 is a 2-bit value
+        _ => unreachable!("unexpected bit length"),
     }
 }
 
-fn decode_bytes(data: &mut Cursor<&[u8]>, buffer: &mut [u8]) -> Result<(), DecodeError> {
+fn decode_bytes(data: &mut &[u8], buffer: &mut [u8], bits: &[u32]) -> Result<(), DecodeError> {
     assert!(buffer.len().is_multiple_of(BYTE_GROUP_SIZE));
 
     // round number of groups to 4 to get number of header bytes
     let header_size = (buffer.len() / BYTE_GROUP_SIZE).div_ceil(4);
 
-    let raw_data = &data.get_ref()[data.position() as usize..];
-
-    if raw_data.len() < header_size {
+    if data.len() < header_size {
         return Err(DecodeError::UnexpectedEof);
     }
 
-    let header = &raw_data[0..header_size];
-
-    data.set_position(data.position() + header_size as u64);
+    let (header, after_header) = data.split_at(header_size);
+    *data = after_header;
 
     for i in (0..buffer.len()).step_by(BYTE_GROUP_SIZE) {
-        let raw_data = &data.get_ref()[data.position() as usize..];
-
-        if raw_data.len() < BYTE_GROUP_DECODE_LIMIT {
+        if data.len() < BYTE_GROUP_DECODE_LIMIT {
             return Err(DecodeError::UnexpectedEof);
         }
 
         let header_offset = i / BYTE_GROUP_SIZE;
-
-        let bitslog2 = (header[header_offset / 4] >> ((header_offset % 4) * 2)) & 3;
+        let bitsk = (header[header_offset / 4] >> ((header_offset % 4) * 2)) & 3;
 
         let mut b = &mut buffer[i..];
-
-        decode_bytes_group(data, &mut b, bitslog2 as i32);
+        decode_bytes_group(data, &mut b, bits[bitsk as usize]);
     }
 
     Ok(())
 }
 
+macro_rules! impl_decode_deltas1 {
+    ($name:ident, $type:ty) => {
+        #[allow(clippy::reversed_empty_ranges)] // `1..SIZE` is intentionally empty for `u8`
+        fn $name<const XOR: bool>(
+            mut buffer: &[u8],
+            transposed: &mut [u8],
+            vertex_count: usize,
+            vertex_size: usize,
+            mut last_vertex: &[u8],
+            rot: u32,
+        ) {
+            const SIZE: usize = std::mem::size_of::<$type>();
+
+            let buffer = &mut buffer;
+            let last_vertex = &mut last_vertex;
+
+            for k in (0..4).step_by(SIZE) {
+                let mut vertex_offset = k;
+
+                let mut p = <$type>::from(last_vertex[0]);
+                for j in 1..SIZE {
+                    p |= ((last_vertex[j] as usize) << (8 * j)) as $type;
+                }
+
+                for i in 0..vertex_count {
+                    let mut v = <$type>::from(buffer[i]);
+                    for j in 1..SIZE {
+                        v |= ((buffer[i + vertex_count * j] as usize) << (8 * j)) as $type;
+                    }
+
+                    v = if XOR {
+                        rotate(v as u32, rot) as $type ^ p
+                    } else {
+                        unzigzag!($type, v).wrapping_add(p)
+                    };
+
+                    for j in 0..SIZE {
+                        transposed[vertex_offset + j] = (v >> (j * 8)) as u8;
+                    }
+
+                    p = v;
+
+                    vertex_offset += vertex_size;
+                }
+
+                *buffer = &buffer[vertex_count * SIZE..];
+                *last_vertex = &last_vertex[SIZE..];
+            }
+        }
+    };
+}
+
+impl_decode_deltas1!(decode_deltas1_u8, u8);
+impl_decode_deltas1!(decode_deltas1_u16, u16);
+impl_decode_deltas1!(decode_deltas1_u32, u32);
+
 fn decode_vertex_block(
-    data: &mut Cursor<&[u8]>,
+    data: &mut &[u8],
     vertex_data: &mut [u8],
     vertex_count: usize,
     vertex_size: usize,
     last_vertex: &mut [u8; 256],
+    channels: &[u8],
+    version: u8,
 ) -> Result<(), DecodeError> {
-    assert!(vertex_count > 0 && vertex_count <= VERTEX_BLOCK_MAX_SIZE);
+    assert!((1..=VERTEX_BLOCK_MAX_SIZE).contains(&vertex_count));
 
-    let mut buffer = [0; VERTEX_BLOCK_MAX_SIZE];
+    let mut buffer = [0; VERTEX_BLOCK_MAX_SIZE * 4];
     let mut transposed = [0; VERTEX_BLOCK_SIZE_BYTES];
 
     let vertex_count_aligned = (vertex_count + BYTE_GROUP_SIZE - 1) & !(BYTE_GROUP_SIZE - 1);
 
-    for (k, mut p) in last_vertex.iter().copied().enumerate().take(vertex_size) {
-        decode_bytes(data, &mut buffer[0..vertex_count_aligned])?;
+    let control_size = if version == 0 { 0 } else { vertex_size / 4 };
+    if data.len() < control_size {
+        return Err(DecodeError::UnexpectedEof);
+    }
 
-        let mut vertex_offset = k;
+    let (control, after_control) = data.split_at(control_size);
+    *data = after_control;
 
-        for b in buffer.iter().take(vertex_count) {
-            let v = unzigzag8(*b).wrapping_add(p);
+    for k in (0..vertex_size).step_by(4) {
+        let ctrl_byte = if version == 0 { 0 } else { control[k / 4] };
 
-            transposed[vertex_offset] = v;
-            p = v;
+        for j in 0..4 {
+            let ctrl = ((ctrl_byte >> (j * 2)) & 3) as usize;
+            let buf_start = j * vertex_count;
 
-            vertex_offset += vertex_size;
+            match ctrl {
+                3 => {
+                    // literal encoding
+                    if data.len() < vertex_count {
+                        return Err(DecodeError::UnexpectedEof);
+                    }
+
+                    data.read_exact(&mut buffer[buf_start..buf_start + vertex_count])
+                        .unwrap();
+                }
+                2 => {
+                    // zero encoding
+                    buffer[buf_start..buf_start + vertex_count].fill(0);
+                }
+                _ => {
+                    decode_bytes(
+                        data,
+                        &mut buffer[buf_start..buf_start + vertex_count_aligned],
+                        if version == 0 {
+                            &BITS_V0
+                        } else {
+                            &BITS_V1[ctrl..ctrl + 4]
+                        },
+                    )?;
+                }
+            }
+        }
+
+        let channel = if version == 0 { 0 } else { channels[k / 4] };
+
+        match channel & 3 {
+            0 => decode_deltas1_u8::<false>(
+                &buffer,
+                &mut transposed[k..],
+                vertex_count,
+                vertex_size,
+                &last_vertex[k..],
+                0,
+            ),
+            1 => decode_deltas1_u16::<false>(
+                &buffer,
+                &mut transposed[k..],
+                vertex_count,
+                vertex_size,
+                &last_vertex[k..],
+                0,
+            ),
+            2 => decode_deltas1_u32::<true>(
+                &buffer,
+                &mut transposed[k..],
+                vertex_count,
+                vertex_size,
+                &last_vertex[k..],
+                (32 - (channel >> 4) as u32) & 31,
+            ),
+            _ => return Err(DecodeError::InvalidChannelType),
         }
     }
 
@@ -356,22 +798,49 @@ pub fn encode_vertex_buffer<Vertex>(
     vertices: &[Vertex],
     version: VertexEncodingVersion,
 ) -> Option<usize> {
+    encode_vertex_buffer_inner(buffer, vertices, version, ENCODE_DEFAULT_LEVEL)
+}
+
+/// Experimental: Encodes vertex data just like [encode_vertex_buffer], but allows to override compression level.
+///
+/// For compression level to take effect, the vertex encoding version must be set to [V1](VertexEncodingVersion::V1).
+/// The default compression level implied by [encode_vertex_buffer] is 2.
+///
+/// # Arguments
+///
+/// * `level`: should be in the range [0, 3] with 0 being the fastest and 3 being the slowest and producing the best compression ratio
+#[cfg(feature = "experimental")]
+pub fn encode_vertex_buffer_level<Vertex>(
+    buffer: &mut [u8],
+    vertices: &[Vertex],
+    version: VertexEncodingVersion,
+    level: u32,
+) -> Option<usize> {
+    encode_vertex_buffer_inner(buffer, vertices, version, level)
+}
+
+fn encode_vertex_buffer_inner<Vertex>(
+    buffer: &mut [u8],
+    vertices: &[Vertex],
+    version: VertexEncodingVersion,
+    level: u32,
+) -> Option<usize> {
     let vertex_size = std::mem::size_of::<Vertex>();
 
     assert!(vertex_size > 0 && vertex_size <= 256);
     assert!(vertex_size.is_multiple_of(4));
+    assert!(level <= 9); // only a subset of this range is used right now
 
     let vertex_data = as_bytes(vertices);
 
     let buffer_size = buffer.len();
-    let mut data = buffer;
-
-    if data.len() < 1 + vertex_size {
+    if buffer_size < 1 {
         return None;
     }
 
     let version: u8 = version.into();
 
+    let mut data = buffer;
     let mut written_sum = write_byte(&mut data, VERTEX_HEADER | version);
 
     let mut first_vertex = [0; 256];
@@ -383,6 +852,30 @@ pub fn encode_vertex_buffer<Vertex>(
     last_vertex[0..vertex_size].copy_from_slice(&first_vertex[0..vertex_size]);
 
     let vertex_block_size = get_vertex_block_size(vertex_size);
+
+    let mut channels = [0u8; 64];
+    if version != 0 && level > 1 && vertices.len() > 1 {
+        for k in (0..vertex_size).step_by(4) {
+            let rot = if level >= 3 {
+                estimate_rotate(vertex_data, vertices.len(), vertex_size, k, 16)
+            } else {
+                0
+            };
+            let channel = estimate_channel(
+                vertex_data,
+                vertices.len(),
+                vertex_size,
+                k,
+                vertex_block_size,
+                3,
+                if level >= 3 { 3 } else { 2 },
+                rot,
+            );
+
+            assert!(channel < 2 || ((channel & 3) == 2 && (channel >> 4) < 8));
+            channels[k / 4] = channel;
+        }
+    }
 
     let mut vertex_offset = 0;
 
@@ -399,29 +892,42 @@ pub fn encode_vertex_buffer<Vertex>(
             block_size,
             vertex_size,
             &mut last_vertex,
+            &channels,
+            version,
+            level,
         )?;
-        data = &mut data[written..];
 
+        data = &mut data[written..];
         written_sum += written;
 
         vertex_offset += block_size;
     }
 
-    let tail_size = vertex_size.max(TAIL_MAX_SIZE);
+    let tail_size = vertex_size + if version == 0 { 0 } else { vertex_size / 4 };
+    let tail_size_min = if version == 0 {
+        TAIL_MIN_SIZE_V0
+    } else {
+        TAIL_MIN_SIZE_V1
+    };
+    let tail_size_pad = tail_size.max(tail_size_min);
 
-    if data.len() < tail_size {
+    if data.len() < tail_size_pad {
         return None;
     }
 
-    // write first vertex to the end of the stream and pad it to 32 bytes; this is important to simplify bounds checks in decoder
-    if vertex_size < TAIL_MAX_SIZE {
-        let written = TAIL_MAX_SIZE - vertex_size;
+    if tail_size < tail_size_pad {
+        let written = tail_size_pad - tail_size;
         data[0..written].fill(0);
+
         data = &mut data[written..];
         written_sum += written;
     }
 
     written_sum += write_exact(&mut data, &first_vertex[0..vertex_size])?;
+
+    if version != 0 {
+        written_sum += write_exact(&mut data, &channels[0..vertex_size / 4])?;
+    }
 
     assert!(written_sum >= tail_size);
     assert!(written_sum <= buffer_size);
@@ -437,12 +943,36 @@ pub fn encode_vertex_buffer_bound(vertex_count: usize, vertex_size: usize) -> us
     let vertex_block_size = get_vertex_block_size(vertex_size);
     let vertex_block_count = vertex_count.div_ceil(vertex_block_size);
 
+    let vertex_block_control_size = vertex_size / 4;
     let vertex_block_header_size = (vertex_block_size / BYTE_GROUP_SIZE).div_ceil(4);
     let vertex_block_data_size = vertex_block_size;
 
-    let tail_size = vertex_size.max(TAIL_MAX_SIZE);
+    let tail_size = vertex_size + (vertex_size / 4);
+    let tail_size_min = TAIL_MIN_SIZE_V0.max(TAIL_MIN_SIZE_V1);
+    let tail_size_pad = tail_size.max(tail_size_min);
+    assert!(tail_size_pad >= BYTE_GROUP_DECODE_LIMIT);
 
-    1 + vertex_block_count * vertex_size * (vertex_block_header_size + vertex_block_data_size) + tail_size
+    1 + vertex_block_count
+        * vertex_size
+        * (vertex_block_control_size + vertex_block_header_size + vertex_block_data_size)
+        + tail_size_pad
+}
+
+/// Returns format version of the encoded vertex buffer, or an error if the buffer header is invalid.
+///
+/// Note that a successful result doesn't guarantee that the buffer will be decoded correctly if the input is malformed.
+pub fn decode_vertex_version(buffer: &[u8]) -> Result<VertexEncodingVersion, DecodeError> {
+    if buffer.is_empty() {
+        return Err(DecodeError::UnexpectedEof);
+    }
+
+    let header = buffer[0];
+
+    if (header & 0xf0) != VERTEX_HEADER {
+        return Err(DecodeError::InvalidHeader);
+    }
+
+    VertexEncodingVersion::try_from(header & 0x0f)
 }
 
 /// Decodes vertex data from an array of bytes generated by [encode_vertex_buffer].
@@ -454,20 +984,20 @@ pub fn encode_vertex_buffer_bound(vertex_count: usize, vertex_size: usize) -> us
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the resulting vertex buffer (vertex_count * vertex_size bytes)
-pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], buffer: &[u8]) -> Result<(), DecodeError> {
+pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], mut buffer: &[u8]) -> Result<(), DecodeError> {
     let vertex_size = std::mem::size_of::<Vertex>();
     let vertex_count = destination.len();
 
-    assert!(vertex_size > 0 && vertex_size <= 256);
+    assert!((1..=256).contains(&vertex_size));
     assert!(vertex_size.is_multiple_of(4));
 
     let vertex_data = as_mut_bytes(destination);
 
-    if buffer.len() < 1 + vertex_size {
+    if buffer.len() < 1 {
         return Err(DecodeError::UnexpectedEof);
     }
 
-    let mut data = Cursor::new(buffer);
+    let mut data = &mut buffer;
 
     let data_header = read_byte(&mut data);
 
@@ -475,13 +1005,26 @@ pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], buffer: &[u8]) -
         return Err(DecodeError::InvalidHeader);
     }
 
-    let version = data_header & 0x0f;
-    if version > 0 {
-        return Err(DecodeError::UnsupportedVersion);
+    let version: u8 = VertexEncodingVersion::try_from(data_header & 0x0f)?.into();
+
+    let tail_size = vertex_size + if version == 0 { 0 } else { vertex_size / 4 };
+    let tail_size_min = if version == 0 {
+        TAIL_MIN_SIZE_V0
+    } else {
+        TAIL_MIN_SIZE_V1
+    };
+    let tail_size_pad = tail_size.max(tail_size_min);
+
+    if data.len() < tail_size_pad {
+        return Err(DecodeError::UnexpectedEof);
     }
 
+    let tail = &data[data.len() - tail_size..];
+
     let mut last_vertex = [0; 256];
-    last_vertex[0..vertex_size].copy_from_slice(&buffer[buffer.len() - vertex_size..]);
+    last_vertex[0..vertex_size].copy_from_slice(&tail[0..vertex_size]);
+
+    let channels = if version == 0 { &[] } else { &tail[vertex_size..] };
 
     let vertex_block_size = get_vertex_block_size(vertex_size);
 
@@ -495,19 +1038,19 @@ pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], buffer: &[u8]) -
         };
 
         decode_vertex_block(
-            &mut data,
+            data,
             &mut vertex_data[vertex_offset * vertex_size..],
             block_size,
             vertex_size,
             &mut last_vertex,
+            channels,
+            version,
         )?;
 
         vertex_offset += block_size;
     }
 
-    let tail_size = vertex_size.max(TAIL_MAX_SIZE);
-
-    if buffer.len() - data.position() as usize != tail_size {
+    if data.len() != tail_size_pad {
         return Err(DecodeError::UnexpectedEof);
     }
 
@@ -516,6 +1059,8 @@ pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], buffer: &[u8]) -
 
 #[cfg(test)]
 mod test {
+    use rstest::rstest;
+
     use super::*;
 
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -557,6 +1102,24 @@ mod test {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
 
+    const VERTEX_DATA_V1: [u8; 44] = [
+        0xa1, 0xee, 0xaa, 0xee, 0x00, 0x4b, 0x4b, 0x4b, 0x00, 0x00, 0x4b, 0x00, 0x00, 0x7d, 0x7d, 0x7d, 0x00, 0x00,
+        0x7d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x62, 0x00, 0x62,
+    ];
+
+    // This binary blob is a valid v1 encoding of vertex buffer but it used a custom version of
+    // the encoder that exercised all features of the format; because of this it is much larger
+    // and will never be produced by the encoder itself.
+    const VERTEX_DATA_V1_CUSTOM: [u8; 103] = [
+        0xa1, 0xd4, 0x94, 0xd4, 0x01, 0x0e, 0x00, 0x58, 0x57, 0x58, 0x02, 0x02, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x03, 0x00, 0x00, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x7d, 0x7d, 0x7d, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x7d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x62,
+    ];
+
     #[test]
     fn test_decode_vertex_v0() {
         let mut decoded = [PackedVertexOct::default(); VERTEX_BUFFER.len()];
@@ -565,23 +1128,41 @@ mod test {
         assert_eq!(decoded, VERTEX_BUFFER);
     }
 
-    fn encode_test_vertex() -> Vec<u8> {
+    #[test]
+    fn test_decode_vertex_v1() {
+        let mut decoded = [PackedVertexOct::default(); VERTEX_BUFFER.len()];
+
+        assert!(decode_vertex_buffer(&mut decoded, &VERTEX_DATA_V1).is_ok());
+        assert_eq!(decoded, VERTEX_BUFFER);
+    }
+
+    #[test]
+    fn test_decode_vertex_v1_custom() {
+        let mut decoded = [PackedVertexOct::default(); VERTEX_BUFFER.len()];
+
+        assert!(decode_vertex_buffer(&mut decoded, &VERTEX_DATA_V1_CUSTOM).is_ok());
+        assert_eq!(decoded, VERTEX_BUFFER);
+    }
+
+    fn encode_test_vertex(version: VertexEncodingVersion) -> Vec<u8> {
         let mut buffer =
             vec![0; encode_vertex_buffer_bound(VERTEX_BUFFER.len(), std::mem::size_of::<PackedVertexOct>())];
 
-        let written = encode_vertex_buffer(&mut buffer, &VERTEX_BUFFER, VertexEncodingVersion::default()).unwrap();
-        buffer.resize(written, 0);
+        let written = encode_vertex_buffer(&mut buffer, &VERTEX_BUFFER, version).unwrap();
+        buffer.truncate(written);
 
         buffer
     }
 
-    #[test]
-    fn test_encode_vertex_memory_safe() {
-        let mut buffer = encode_test_vertex();
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_encode_vertex_memory_safe(#[case] version: VertexEncodingVersion) {
+        let mut buffer = encode_test_vertex(version);
 
         // check that encode is memory-safe
-        for i in buffer.len()..=buffer.len() {
-            let result = encode_vertex_buffer(&mut buffer[0..i], &VERTEX_BUFFER, VertexEncodingVersion::default());
+        for i in 0..=buffer.len() {
+            let result = encode_vertex_buffer(&mut buffer[0..i], &VERTEX_BUFFER, version);
 
             if i == buffer.len() {
                 assert_eq!(result, Some(buffer.len()));
@@ -591,14 +1172,16 @@ mod test {
         }
     }
 
-    #[test]
-    fn test_decode_vertex_memory_safe() {
-        let buffer = encode_test_vertex();
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_memory_safe(#[case] version: VertexEncodingVersion) {
+        let buffer = encode_test_vertex(version);
 
         // check that decode is memory-safe
         let mut decoded = vec![PackedVertexOct::default(); VERTEX_BUFFER.len()];
 
-        for i in buffer.len()..=buffer.len() {
+        for i in 0..=buffer.len() {
             let result = decode_vertex_buffer(&mut decoded, &buffer[0..i]);
 
             if i == buffer.len() {
@@ -609,9 +1192,11 @@ mod test {
         }
     }
 
-    #[test]
-    fn test_decode_vertex_reject_extra_bytes() {
-        let mut buffer = encode_test_vertex();
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_reject_extra_bytes(#[case] version: VertexEncodingVersion) {
+        let mut buffer = encode_test_vertex(version);
 
         // check that decoder doesn't accept extra bytes after a valid stream
         buffer.push(0);
@@ -620,9 +1205,11 @@ mod test {
         assert!(decode_vertex_buffer(&mut decoded, &buffer).is_err());
     }
 
-    #[test]
-    fn test_decode_vertex_reject_malformed_headers() {
-        let mut buffer = encode_test_vertex();
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_reject_malformed_headers(#[case] version: VertexEncodingVersion) {
+        let mut buffer = encode_test_vertex(version);
 
         // check that decoder doesn't accept malformed headers
         buffer[0] = 0;
@@ -635,8 +1222,10 @@ mod test {
     #[repr(C)]
     struct Vertex([u8; 4]);
 
-    #[test]
-    fn test_decode_vertex_bit_groups() {
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_bit_groups(#[case] version: VertexEncodingVersion) {
         let mut data = [Vertex::default(); 16];
 
         // this tests 0/2/4/8 bit groups in one stream
@@ -647,16 +1236,18 @@ mod test {
 
         let mut buffer = vec![0; encode_vertex_buffer_bound(data.len(), std::mem::size_of::<Vertex>())];
 
-        let written = encode_vertex_buffer(&mut buffer, &data, VertexEncodingVersion::default()).unwrap();
-        buffer.resize(written, 0);
+        let written = encode_vertex_buffer(&mut buffer, &data, version).unwrap();
+        buffer.truncate(written);
 
         let mut decoded = [Vertex::default(); 16];
         assert!(decode_vertex_buffer(&mut decoded, &buffer).is_ok());
         assert_eq!(decoded, data);
     }
 
-    #[test]
-    fn test_decode_vertex_bit_group_sentinels() {
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_bit_group_sentinels(#[case] version: VertexEncodingVersion) {
         let mut data = [Vertex::default(); 16];
 
         // this tests 0/2/4/8 bit groups and sentinels in one stream
@@ -672,16 +1263,64 @@ mod test {
 
         let mut buffer = vec![0; encode_vertex_buffer_bound(data.len(), std::mem::size_of::<Vertex>())];
 
-        let written = encode_vertex_buffer(&mut buffer, &data, VertexEncodingVersion::default()).unwrap();
-        buffer.resize(written, 0);
+        let written = encode_vertex_buffer(&mut buffer, &data, version).unwrap();
+        buffer.truncate(written);
 
         let mut decoded = [Vertex::default(); 16];
         assert!(decode_vertex_buffer(&mut decoded, &buffer).is_ok());
         assert_eq!(decoded, data);
     }
 
-    #[test]
-    fn test_decode_vertex_large() {
+    #[cfg(feature = "experimental")]
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_deltas(#[case] version: VertexEncodingVersion) {
+        let mut data = [[0u16; 4]; 16];
+
+        // this forces wider deltas by using values that cross byte boundary
+        for (i, v) in data.iter_mut().enumerate() {
+            let i = i as u16;
+            *v = [0xf8 + i * 1, 0xf8 + i * 2, 0xf0 + i * 3, 0xf0 + i * 4];
+        }
+
+        let mut buffer = vec![0; encode_vertex_buffer_bound(data.len(), std::mem::size_of::<[u16; 4]>())];
+
+        let written = encode_vertex_buffer_level(&mut buffer, &data, version, 2).unwrap();
+        buffer.truncate(written);
+
+        let mut decoded = [[0u16; 4]; 16];
+        assert!(decode_vertex_buffer(&mut decoded, &buffer).is_ok());
+        assert_eq!(decoded, data);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_bit_xor(#[case] version: VertexEncodingVersion) {
+        let mut data = [[0u32; 4]; 16];
+
+        // this forces xors by using bit values at an offset
+        for (i, v) in data.iter_mut().enumerate() {
+            let i = i as u32;
+            *v = [i << 0, i << 2, i << 15, i << 28];
+        }
+
+        let mut buffer = vec![0; encode_vertex_buffer_bound(data.len(), std::mem::size_of::<[u32; 4]>())];
+
+        let written = encode_vertex_buffer_level(&mut buffer, &data, version, 3).unwrap();
+        buffer.truncate(written);
+
+        let mut decoded = [[0u32; 4]; 16];
+        assert!(decode_vertex_buffer(&mut decoded, &buffer).is_ok());
+        assert_eq!(decoded, data);
+    }
+
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_large(#[case] version: VertexEncodingVersion) {
         let mut data = [Vertex::default(); 128];
 
         // this tests 0/2/4/8 bit groups in one stream
@@ -692,20 +1331,86 @@ mod test {
 
         let mut buffer = vec![0; encode_vertex_buffer_bound(data.len(), std::mem::size_of::<Vertex>())];
 
-        let written = encode_vertex_buffer(&mut buffer, &data, VertexEncodingVersion::default()).unwrap();
-        buffer.resize(written, 0);
+        let written = encode_vertex_buffer(&mut buffer, &data, version).unwrap();
+        buffer.truncate(written);
 
         let mut decoded = [Vertex::default(); 128];
         assert!(decode_vertex_buffer(&mut decoded, &buffer).is_ok());
         assert_eq!(decoded, data);
     }
 
-    #[test]
-    fn test_encode_vertex_empty() {
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_small(#[case] version: VertexEncodingVersion) {
+        let mut data = [Vertex::default(); 13];
+
+        // this tests 0/2/4/8 bit groups in one stream
+        for (i, v) in data.iter_mut().enumerate() {
+            let i = i as u8;
+            v.0 = [i * 0, i * 1, i * 2, i * 8];
+        }
+
+        let mut buffer = vec![0; encode_vertex_buffer_bound(13, 4)];
+        let size = encode_vertex_buffer::<Vertex>(&mut buffer, &data, version).unwrap();
+        buffer.truncate(size);
+
+        let mut decoded = [Vertex::default(); 13];
+        assert!(decode_vertex_buffer::<Vertex>(&mut decoded, &buffer).is_ok());
+        assert_eq!(decoded, data);
+    }
+
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_literals(#[case] version: VertexEncodingVersion) {
+        let mut data = [Vertex::default(); 32];
+
+        // incompressible data, this tests consecutive literal encoded byte streams in `V1`
+        let mut state = 1u32;
+
+        for v in data.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            v.0 = state.to_le_bytes();
+        }
+
+        let mut buffer = vec![0; encode_vertex_buffer_bound(data.len(), std::mem::size_of::<Vertex>())];
+
+        let written = encode_vertex_buffer(&mut buffer, &data, version).unwrap();
+        buffer.truncate(written);
+
+        let mut decoded = [Vertex::default(); 32];
+        assert!(decode_vertex_buffer(&mut decoded, &buffer).is_ok());
+        assert_eq!(decoded, data);
+    }
+
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_encode_vertex_empty(#[case] version: VertexEncodingVersion) {
         let mut buffer = vec![0; encode_vertex_buffer_bound(0, 16)];
-        let size = encode_vertex_buffer::<PackedVertexOct>(&mut buffer, &[], VertexEncodingVersion::default()).unwrap();
-        buffer.resize(size, 0);
+        let size = encode_vertex_buffer::<PackedVertexOct>(&mut buffer, &[], version).unwrap();
+        buffer.truncate(size);
 
         assert!(decode_vertex_buffer::<PackedVertexOct>(&mut [], &buffer).is_ok());
+    }
+
+    #[test]
+    fn test_decode_vertex_version() {
+        assert_eq!(decode_vertex_version(b"\xa0").unwrap(), VertexEncodingVersion::V0);
+        assert_eq!(decode_vertex_version(b"\xa1").unwrap(), VertexEncodingVersion::V1);
+        assert_eq!(decode_vertex_version(b"\xa1hello").unwrap(), VertexEncodingVersion::V1);
+
+        assert!(matches!(decode_vertex_version(b""), Err(DecodeError::UnexpectedEof)));
+        assert!(matches!(
+            decode_vertex_version(b"\xa7"),
+            Err(DecodeError::UnsupportedVersion)
+        ));
+        assert!(matches!(
+            decode_vertex_version(b"\xb1"),
+            Err(DecodeError::InvalidHeader)
+        ));
     }
 }

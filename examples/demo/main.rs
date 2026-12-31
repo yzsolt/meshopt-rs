@@ -9,6 +9,8 @@ use meshopt_rs::index::generator::*;
 use meshopt_rs::index::sequence::*;
 use meshopt_rs::index::*;
 use meshopt_rs::overdraw::*;
+#[cfg(feature = "experimental")]
+use meshopt_rs::partition::*;
 use meshopt_rs::quantize::*;
 use meshopt_rs::simplify::*;
 use meshopt_rs::spatial_order::*;
@@ -470,11 +472,12 @@ fn encode_index(mesh: &Mesh, desc: char) {
     }
 
     println!(
-        "IdxCodec{}: {:.1} bits/triangle (post-deflate {:.1} bits/triangle); encode {:.2} msec, decode {:.2} msec ({:.2} GB/s)",
+        "IdxCodec{}: {:.1} bits/triangle (post-deflate {:.1} bits/triangle); encode {:.2} msec ({:.3} GB/s), decode {:.2} msec ({:.2} GB/s)",
         desc,
         (buffer.len() * 8) as f64 / (mesh.indices.len() / 3) as f64,
         (csize * 8) as f64 / (mesh.indices.len() / 3) as f64,
         encode.as_micros() as f64 / 1000.0,
+        ((result.len() * 4) as f64 / (1 << 30) as f64) / encode.as_secs_f64(),
         decode.as_micros() as f64 / 1000.0,
         ((result.len() * 4) as f64 / (1 << 30) as f64) / decode.as_secs_f64(),
     );
@@ -503,11 +506,12 @@ fn encode_index_sequence1(data: &[u32], vertex_count: usize, desc: char) {
     assert_eq!(data, result);
 
     println!(
-        "IdxCodec{}: {:.1} bits/index (post-deflate {:.1} bits/index); encode {:.2} msec, decode {:.2} msec ({:.2} GB/s)",
+        "IdxCodec{}: {:.1} bits/index (post-deflate {:.1} bits/index); encode {:.2} msec ({:.3} GB/s), decode {:.2} msec ({:.2} GB/s)",
         desc,
         (buffer.len() * 8) as f64 / data.len() as f64,
         (csize * 8) as f64 / data.len() as f64,
         encode.as_micros() as f64 / 1000.0,
+        ((result.len() * 4) as f64 / (1 << 30) as f64) / encode.as_secs_f64(),
         decode.as_micros() as f64 / 1000.0,
         ((result.len() * 4) as f64 / (1 << 30) as f64) / decode.as_secs_f64(),
     );
@@ -526,21 +530,21 @@ fn pack_vertex(mesh: &Mesh) {
     );
 }
 
-fn encode_vertex(mesh: &Mesh) {
+fn encode_vertex(mesh: &Mesh, version: VertexEncodingVersion, pvn: char, level: u32) {
     let mut pv = vec![PackedVertex::default(); mesh.vertices.len()];
     pack_mesh(&mut pv, &mesh.vertices);
 
-    encode_vertex_internal(&pv, ' ');
+    encode_vertex_internal(&pv, version, pvn, level);
 }
 
-fn encode_vertex_oct(mesh: &Mesh) {
+fn encode_vertex_oct(mesh: &Mesh, version: VertexEncodingVersion, pvn: char, level: u32) {
     let mut pv = vec![PackedVertexOct::default(); mesh.vertices.len()];
     pack_mesh_oct(&mut pv, &mesh.vertices);
 
-    encode_vertex_internal(&pv, 'O');
+    encode_vertex_internal(&pv, version, pvn, level);
 }
 
-fn encode_vertex_internal<PV>(pv: &[PV], pvn: char)
+fn encode_vertex_internal<PV>(pv: &[PV], version: VertexEncodingVersion, pvn: char, level: u32)
 where
     PV: Clone + Debug + Default + PartialEq,
 {
@@ -550,7 +554,13 @@ where
     let start = Instant::now();
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(pv.len(), std::mem::size_of::<PV>())];
-    let vb_size = encode_vertex_buffer(&mut vbuf, pv, VertexEncodingVersion::default()).unwrap();
+    #[cfg(feature = "experimental")]
+    let vb_size = encode_vertex_buffer_level(&mut vbuf, pv, version, level).unwrap();
+    #[cfg(not(feature = "experimental"))]
+    let vb_size = {
+        assert_eq!(level, 2); // only the default level is available
+        encode_vertex_buffer(&mut vbuf, pv, version).unwrap()
+    };
     vbuf.resize(vb_size, 0);
 
     let encode = start.elapsed();
@@ -565,11 +575,12 @@ where
     let csize = compress_data(&vbuf);
 
     println!(
-        "VtxCodec{:1}: {:.1} bits/vertex (post-deflate {:.1} bits/vertex); encode {:2} msec, decode {:2} msec ({:2} GB/s)",
+        "VtxCodec{:1}: {:.1} bits/vertex (post-deflate {:.1} bits/vertex); encode {:.2} msec ({:.3} GB/s), decode {:.2} msec ({:.2} GB/s)",
         pvn,
         (vbuf.len() * 8) as f64 / pv.len() as f64,
         (csize * 8) as f64 / pv.len() as f64,
         encode.as_micros() as f64 / 1000.0,
+        ((result.len() * std::mem::size_of::<PV>()) as f64 / (1 << 30) as f64) / encode.as_secs_f64(),
         decode.as_micros() as f64 / 1000.0,
         ((result.len() * std::mem::size_of::<PV>()) as f64 / (1 << 30) as f64) / decode.as_secs_f64(),
     );
@@ -604,7 +615,7 @@ fn simplify_mesh(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     let duration = start.elapsed();
 
     println!(
-        "{:9}: {} triangles => {} triangles  ({:.2}% deviation) in {:.2} msec",
+        "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec",
         "Simplify",
         mesh.indices.len() / 3,
         lod.indices.len() / 3,
@@ -613,7 +624,6 @@ fn simplify_mesh(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn simplify_attr(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     let mut lod = Mesh::default();
 
@@ -667,7 +677,7 @@ fn simplify_mesh_sloppy(mesh: &Mesh, threshold: f32) {
     let target_error = 1e-1;
     let mut result_error = 0.0;
 
-    lod.indices.resize(target_index_count, Default::default()); // note: simplify needs space for `index_count` elements in the destination array, not `target_index_count`
+    lod.indices.resize(mesh.indices.len(), Default::default()); // note: simplify needs space for `index_count` elements in the destination array, not `target_index_count`
     let size = simplify_sloppy(
         &mut lod.indices,
         &mesh.indices,
@@ -701,7 +711,6 @@ fn simplify_mesh_sloppy(mesh: &Mesh, threshold: f32) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn simplify_mesh_points(mesh: &Mesh, threshold: f32) {
     let start = Instant::now();
 
@@ -725,7 +734,6 @@ fn simplify_mesh_points(mesh: &Mesh, threshold: f32) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn simplify_mesh_complete(mesh: &Mesh) {
     const LOD_COUNT: usize = 5;
 
@@ -855,7 +863,7 @@ fn simplify_mesh_complete(mesh: &Mesh) {
         pack_mesh_oct(&mut pv, &vertices);
 
         let mut vbuf = vec![0; encode_vertex_buffer_bound(vertices.len(), std::mem::size_of::<PackedVertexOct>())];
-        let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::default()).unwrap();
+        let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::V1).unwrap();
         vbuf.resize(vb_size, 0);
 
         let mut ibuf = vec![0; encode_index_buffer_bound(indices.len(), vertices.len())];
@@ -877,12 +885,13 @@ fn simplify_mesh_complete(mesh: &Mesh) {
 
 #[cfg(feature = "experimental")]
 fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
-    // note: we use clusters that are larger than normal to give simplifier room to work; in practice you'd use cluster groups merged from smaller clusters and build a cluster DAG
-    const MAX_VERTICES: usize = 255;
-    const MAX_TRIANGLES: usize = 512;
+    const MAX_VERTICES: usize = 64;
+    const MAX_TRIANGLES: usize = 64;
+    const TARGET_GROUP_SIZE: usize = 8;
 
     let start = Instant::now();
 
+    // build clusters (meshlets) out of the mesh
     let max_meshlets = build_meshlets_bound(mesh.indices.len(), MAX_VERTICES, MAX_TRIANGLES);
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
     let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
@@ -902,61 +911,127 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
 
     let middle = Instant::now();
 
+    // partition clusters in groups; each group will be simplified separately and the boundaries between groups will be preserved
+    let mut cluster_indices = Vec::with_capacity(mesh.indices.len()); // slight underestimate, vector should realloc once
+    let mut cluster_sizes = vec![0u32; meshlets.len()];
+
+    for (m, cluster_size) in meshlets.iter().zip(cluster_sizes.iter_mut()) {
+        for j in 0..m.triangle_count * 3 {
+            cluster_indices.push(
+                meshlet_vertices
+                    [m.vertex_offset as usize + meshlet_triangles[(m.triangle_offset + j) as usize] as usize],
+            );
+        }
+
+        *cluster_size = m.triangle_count * 3;
+    }
+
+    // makes sure clusters are partitioned using position-only adjacency
+    let position_stream = Stream::from_slice_with_subset(&mesh.vertices, 0..std::mem::size_of::<f32>() * 3);
+    let cluster_indices_copy = cluster_indices.clone();
+    generate_shadow_index_buffer(&mut cluster_indices, &cluster_indices_copy, &position_stream);
+
+    let mut partition = vec![0u32; meshlets.len()];
+    let partition_count = partition_clusters(
+        &mut partition,
+        &cluster_indices,
+        &cluster_sizes,
+        mesh.vertices.len(),
+        TARGET_GROUP_SIZE,
+    );
+
+    // convert partitions to linked lists to make it easier to iterate over (vectors of vectors would work too)
+    let mut partnext = vec![-1i32; meshlets.len()];
+    let mut partlast = vec![-1i32; partition_count];
+
+    for i in 0..meshlets.len() {
+        let part = partition[i] as usize;
+
+        if partlast[part] >= 0 {
+            partnext[partlast[part] as usize] = i as i32;
+        }
+
+        partlast[part] = i as i32;
+        partnext[i] = -1;
+    }
+
+    let parttime = Instant::now();
+
     let scale = simplify_scale(&mesh.vertices);
 
     let mut lod = Vec::with_capacity(mesh.indices.len());
 
     let mut error: f32 = 0.0;
 
-    for m in meshlets.iter() {
-        let cluster_offset = lod.len();
-
-        for j in 0..m.triangle_count * 3 {
-            lod.push(
-                meshlet_vertices
-                    [m.vertex_offset as usize + meshlet_triangles[m.triangle_offset as usize + j as usize] as usize],
-            );
+    for i in 0..meshlets.len() {
+        if partlast[partition[i] as usize] < 0 {
+            continue; // part of a group that was already processed
         }
 
+        // mark group as processed
+        partlast[partition[i] as usize] = -1;
+
+        let group_offset = lod.len();
+
+        let mut j = i as i32;
+        while j >= 0 {
+            let m = &meshlets[j as usize];
+
+            for k in 0..m.triangle_count * 3 {
+                lod.push(
+                    meshlet_vertices
+                        [m.vertex_offset as usize + meshlet_triangles[(m.triangle_offset + k) as usize] as usize],
+                );
+            }
+
+            j = partnext[j as usize];
+        }
+
+        let group_triangles = (lod.len() - group_offset) / 3;
+
+        // simplify the group, preserving the border vertices
+        // note: this technically also locks the exterior border; a full mesh analysis (see nanite.rs / lock_boundary) would work better for some meshes
         let options = SimplificationOptions::SimplifyLockBorder
             | SimplificationOptions::SimplifySparse
             | SimplificationOptions::SimplifyErrorAbsolute;
 
-        let index_count = m.triangle_count as usize * 3;
-        let mut dest = vec![0u32; index_count];
+        let mut dest = vec![0u32; group_triangles * 3];
 
-        let cluster_target_error = 1e-2 * scale;
-        let cluster_target = (m.triangle_count as f32 * threshold) as usize * 3;
-        let mut cluster_error = 0.0;
+        let group_target_error = 1e-2 * scale;
+        let group_target = (group_triangles as f32 * threshold) as usize * 3;
+        let mut group_error = 0.0;
 
-        let cluster_size = simplify(
+        let group_size = simplify(
             &mut dest,
-            &lod[cluster_offset..cluster_offset + index_count],
+            &lod[group_offset..],
             &mesh.vertices,
-            cluster_target,
-            cluster_target_error,
+            group_target,
+            group_target_error,
             options,
-            Some(&mut cluster_error),
+            Some(&mut group_error),
         );
 
-        lod[cluster_offset..cluster_offset + cluster_size].copy_from_slice(&dest[0..cluster_size]);
+        lod[group_offset..group_offset + group_size].copy_from_slice(&dest[0..group_size]);
 
-        error = error.max(cluster_error);
+        error = error.max(group_error);
 
-        // simplified cluster is available in lod[cluster_offset..cluster_offset + cluster_size]
-        lod.resize(cluster_offset + cluster_size, 0);
+        // simplified group is available in lod[group_offset..group_offset + group_size]
+        lod.truncate(group_offset + group_size);
     }
 
     let end = Instant::now();
 
     println!(
-        "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec, clusterized in {:.2} msec",
+        "{:9}: {} triangles => {} triangles ({:.2}% deviation) in {:.2} msec, clusterized in {:.2} msec, partitioned in {:.2} msec ({} clusters in {} groups)",
         "SimplifyN", // N for Nanite
         mesh.indices.len() / 3,
         lod.len() / 3,
         error / scale * 100.0,
-        (end - middle).as_micros() as f64 / 1000.0,
-        (middle - start).as_micros() as f64 / 1000.0
+        (end - parttime).as_micros() as f64 / 1000.0,
+        (middle - start).as_micros() as f64 / 1000.0,
+        (parttime - middle).as_micros() as f64 / 1000.0,
+        meshlets.len(),
+        partition_count
     );
 }
 
@@ -1050,19 +1125,22 @@ fn follow(parents: &mut [u32], mut index: u32) -> u32 {
     index
 }
 
-fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
+fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool) {
     // NVidia-recommends 64/126; we round 126 down to a multiple of 4
     // alternatively we also test uniform configuration with 64/64 which is better for AMD
     const MAX_VERTICES: usize = 64;
 
     let max_triangles = if uniform { 64 } else { 124 };
+    let min_triangles = if uniform { 24 } else { 32 }; // only used in flex mode
 
     // note: should be set to 0 unless cone culling is used at runtime!
-    const CONE_WEIGHT: f32 = 0.5;
+    let cone_weight = if flex { -1.0 } else { 0.25 };
+    #[cfg(feature = "experimental")]
+    let split_factor = if flex { 2.0 } else { 0.0 };
 
     // note: input mesh is assumed to be optimized for vertex cache and vertex fetch
     let start = Instant::now();
-    let max_meshlets = build_meshlets_bound(mesh.indices.len(), MAX_VERTICES, max_triangles);
+    let max_meshlets = build_meshlets_bound(mesh.indices.len(), MAX_VERTICES, min_triangles);
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
     let mut meshlet_vertices = vec![0u32; max_meshlets * MAX_VERTICES];
     let mut meshlet_triangles = vec![0u8; max_meshlets * max_triangles * 3];
@@ -1077,7 +1155,24 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
             MAX_VERTICES,
             max_triangles,
         )
+    } else if flex {
+        #[cfg(not(feature = "experimental"))]
+        unreachable!("flexible cluster sizing is experimental");
+        #[cfg(feature = "experimental")]
+        build_meshlets_flex(
+            &mut meshlets,
+            &mut meshlet_vertices,
+            &mut meshlet_triangles,
+            &mesh.indices,
+            &mesh.vertices,
+            MAX_VERTICES,
+            min_triangles,
+            max_triangles,
+            cone_weight,
+            split_factor,
+        )
     } else {
+        // note: equivalent to the call of build_meshlets_flex() with non-negative cone_weight and split_factor = 0
         build_meshlets(
             &mut meshlets,
             &mut meshlet_vertices,
@@ -1086,13 +1181,12 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
             &mesh.vertices,
             MAX_VERTICES,
             max_triangles,
-            CONE_WEIGHT,
+            cone_weight,
         )
     };
 
     meshlets.truncate(size);
 
-    #[cfg(feature = "experimental")]
     for meshlet in &meshlets {
         optimize_meshlet(
             meshlet.vertices_mut(&mut meshlet_vertices),
@@ -1113,8 +1207,8 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
     let mut vertices = 0;
     let mut triangles = 0;
     let mut boundaries = 0;
+    let mut connected = 0;
     let mut not_full = 0;
-    let mut not_connected = 0;
 
     let mut boundary = vec![0u32; mesh.vertices.len()];
 
@@ -1163,13 +1257,15 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
         }
 
         assert_ne!(roots, 0);
-        not_connected += (roots > 1) as usize;
+        connected += roots;
     }
 
     println!(
-        "Meshlets{}: {} meshlets (avg vertices {:.1}, avg triangles {:.1}, avg boundary {:.1}, not full {}, not connected {}) in {:.2} msec",
+        "Meshlets{}: {} meshlets (avg vertices {:.1}, avg triangles {:.1}, avg boundary {:.1}, avg connected {:.2}, not full {}) in {:.2} msec",
         if scan {
             'S'
+        } else if flex {
+            'F'
         } else if uniform {
             'U'
         } else {
@@ -1179,8 +1275,8 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool) {
         vertices as f64 / meshlets.len() as f64,
         triangles as f64 / meshlets.len() as f64,
         boundaries as f64 / meshlets.len() as f64,
+        connected as f64 / meshlets.len() as f64,
         not_full,
-        not_connected,
         duration.as_micros() as f64 / 1000.0
     );
 
@@ -1259,7 +1355,7 @@ fn spatial_sort_mesh(mesh: &Mesh) {
     remap_vertex_buffer(&mut pv, &pv_copy, &remap);
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(mesh.vertices.len(), std::mem::size_of::<PackedVertexOct>())];
-    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::default()).unwrap();
+    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::V1).unwrap();
     vbuf.resize(vb_size, 0);
 
     let csize = compress_data(&vbuf);
@@ -1291,7 +1387,7 @@ fn spatial_sort_mesh_triangles(mesh: &Mesh) {
     pack_mesh_oct(&mut pv, &copy.vertices);
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(mesh.vertices.len(), std::mem::size_of::<PackedVertexOct>())];
-    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::default()).unwrap();
+    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::V1).unwrap();
     vbuf.resize(vb_size, 0);
 
     let mut ibuf = vec![0; encode_index_buffer_bound(mesh.indices.len(), mesh.vertices.len())];
@@ -1518,11 +1614,16 @@ fn process(mesh: &Mesh) {
     optimize_vertex_fetch(&mut copystrip.vertices, &mut copystrip.indices, &copystrip_vertices);
 
     stripify_mesh(&copy, false, ' ');
-    stripify_mesh(&copy, true, 'R');
-    stripify_mesh(&copystrip, true, 'S');
+    stripify_mesh(&copy, /* use_restart= */ true, 'R');
+    stripify_mesh(&copystrip, /* use_restart= */ true, 'S');
 
-    meshlets(&copy, false, false);
-    meshlets(&copy, true, false);
+    meshlets(&copy, /* scan= */ true, false, false);
+    meshlets(&copy, /* scan= */ false, false, false);
+    meshlets(&copy, /* scan= */ false, /* uniform= */ true, false);
+    #[cfg(feature = "experimental")]
+    meshlets(
+        &copy, /* scan= */ false, /* uniform= */ false, /* flex= */ true,
+    );
 
     shadow(&copy);
     tessellation_adjacency(&copy);
@@ -1539,20 +1640,19 @@ fn process(mesh: &Mesh) {
     encode_index_sequence1(&strip, copystrip.vertices.len(), 'D');
 
     pack_vertex(&copy);
-    encode_vertex(&copy);
-    encode_vertex_oct(&copy);
+    encode_vertex(&copy, VertexEncodingVersion::V1, ' ', 2);
+    encode_vertex_oct(&copy, VertexEncodingVersion::V1, 'O', 2);
 
     simplify_mesh(mesh, 0.2, SimplificationOptions::empty());
     simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
 
+    simplify_attr(mesh, 0.2, SimplificationOptions::empty());
     #[cfg(feature = "experimental")]
-    {
-        simplify_attr(mesh, 0.2, SimplificationOptions::empty());
-        simplify_mesh_sloppy(mesh, 0.2);
-        simplify_mesh_complete(mesh);
-        simplify_mesh_points(mesh, 0.2);
-        simplify_mesh_clusters(mesh, 0.2);
-    }
+    simplify_mesh_sloppy(mesh, 0.2);
+    simplify_mesh_complete(mesh);
+    simplify_mesh_points(mesh, 0.2);
+    #[cfg(feature = "experimental")]
+    simplify_mesh_clusters(mesh, 0.2);
 
     spatial_sort_mesh(mesh);
 
@@ -1561,7 +1661,16 @@ fn process(mesh: &Mesh) {
 }
 
 fn process_dev(mesh: &Mesh) {
-    meshlets(mesh, false, true);
+    meshlets(
+        mesh, /* scan= */ false, /* uniform= */ false, /* flex= */ false,
+    );
+    meshlets(
+        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ false,
+    );
+    #[cfg(feature = "experimental")]
+    meshlets(
+        mesh, /* scan= */ false, /* uniform= */ true, /* flex= */ true,
+    );
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {

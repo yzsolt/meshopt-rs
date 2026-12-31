@@ -1,7 +1,6 @@
 pub mod buffer;
 pub mod cache;
 pub mod fetch;
-#[cfg(feature = "experimental")]
 pub mod filter;
 
 #[derive(Debug)]
@@ -10,19 +9,35 @@ pub enum DecodeError {
     UnsupportedVersion,
     ExtraBytes,
     UnexpectedEof,
+    InvalidChannelType,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VertexEncodingVersion {
     /// Decodable by all versions
     #[default]
     V0,
+    /// Decodable by 0.23+
+    V1,
 }
 
 impl From<VertexEncodingVersion> for u8 {
     fn from(value: VertexEncodingVersion) -> Self {
         match value {
             VertexEncodingVersion::V0 => 0,
+            VertexEncodingVersion::V1 => 1,
+        }
+    }
+}
+
+impl TryFrom<u8> for VertexEncodingVersion {
+    type Error = DecodeError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::V0),
+            1 => Ok(Self::V1),
+            _ => Err(DecodeError::UnsupportedVersion),
         }
     }
 }
