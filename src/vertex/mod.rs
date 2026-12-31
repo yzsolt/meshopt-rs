@@ -64,7 +64,6 @@ impl Vertex for [f32; 3] {
 }
 
 /// Vertex with positions and attributes that can be updated.
-#[cfg(feature = "experimental")]
 pub trait VertexMut<const ATTR_COUNT: usize = 0>: Vertex<ATTR_COUNT> {
     fn set_pos(&mut self, pos: [f32; 3]);
 
@@ -75,7 +74,6 @@ pub trait VertexMut<const ATTR_COUNT: usize = 0>: Vertex<ATTR_COUNT> {
     }
 }
 
-#[cfg(feature = "experimental")]
 impl VertexMut for [f32; 3] {
     #[inline]
     fn set_pos(&mut self, pos: [f32; 3]) {

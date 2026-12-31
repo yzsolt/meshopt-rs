@@ -15,9 +15,7 @@ use crate::INVALID_INDEX;
 use crate::Vector3;
 use crate::hash::BuildNoopHasher;
 use crate::util::zero_inverse;
-#[cfg(feature = "experimental")]
-use crate::vertex::VertexMut;
-use crate::vertex::{Vertex, calc_pos_extents};
+use crate::vertex::{Vertex, VertexMut, calc_pos_extents};
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::fmt::Debug;
@@ -622,7 +620,6 @@ where
 }
 
 /// Data needed to update the original vertices after simplification
-#[cfg_attr(not(feature = "experimental"), allow(dead_code))]
 #[derive(Default)]
 struct VertexUpdate<const ATTR_COUNT: usize> {
     vertex_positions: Vec<Vector3>,
@@ -634,7 +631,6 @@ struct VertexUpdate<const ATTR_COUNT: usize> {
     vertex_update: Vec<bool>,
 }
 
-#[cfg(feature = "experimental")]
 fn finalize_vertices<V, const ATTR_COUNT: usize>(
     vertices: &mut [V],
     attribute_weights: &[f32; ATTR_COUNT],
@@ -2642,7 +2638,7 @@ where
     )
 }
 
-/// Experimental: Mesh simplifier with position/attribute update
+/// Mesh simplifier with position/attribute update
 ///
 /// Reduces the number of triangles in the mesh, attempting to preserve mesh appearance as much as possible.
 /// Similar to [`simplify_with_attributes`], but destructively updates positions and attribute values for optimal appearance.
@@ -2662,7 +2658,6 @@ where
 /// * `vertex_lock`: when `Some`, it should have a value for each vertex; [`SimplificationVertexFlags::SimplifyVertexLock`] denotes vertices that can't be moved
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
 /// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
-#[cfg(feature = "experimental")]
 #[allow(clippy::too_many_arguments)]
 pub fn simplify_with_update<V, const ATTR_COUNT: usize>(
     indices: &mut [u32],
@@ -4707,7 +4702,6 @@ mod test {
         assert_eq!(dst[..3], [6, 7, 8]);
     }
 
-    #[cfg(feature = "experimental")]
     impl VertexMut<1> for TestVertexWith1Attribute {
         fn set_pos(&mut self, pos: [f32; 3]) {
             self.0.0 = pos;
@@ -4718,7 +4712,6 @@ mod test {
         }
     }
 
-    #[cfg(feature = "experimental")]
     const UPDATE_VB: [([f32; 3], f32); 5] = [
         ([0.0, 0.0, 0.0], 0.0),
         ([1.0, 1.0, 0.0], 0.0),
@@ -4730,7 +4723,6 @@ mod test {
     //     1
     //    3 4
     // 0       2
-    #[cfg(feature = "experimental")]
     #[rustfmt::skip]
     const UPDATE_IB: [u32; 15] = [
         0, 1, 3,
@@ -4741,7 +4733,6 @@ mod test {
     ];
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_update() {
         let mut vb = UPDATE_VB.map(TestVertexWith1Attribute);
         let mut ib = UPDATE_IB;
@@ -4774,7 +4765,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_simplify_update_locked() {
         for options in [
             SimplificationOptions::empty(),

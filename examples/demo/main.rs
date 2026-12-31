@@ -44,7 +44,6 @@ impl Vertex<3> for DemoVertex {
     }
 }
 
-#[cfg(feature = "experimental")]
 impl VertexMut<3> for DemoVertex {
     fn set_pos(&mut self, pos: [f32; 3]) {
         self.p = pos;
@@ -535,7 +534,6 @@ fn simplify_attr(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     );
 }
 
-#[cfg(feature = "experimental")]
 fn simplify_update(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     let start = Instant::now();
 
@@ -1659,7 +1657,6 @@ fn process(mesh: &Mesh) {
 
     simplify_attr(mesh, 0.2, SimplificationOptions::empty());
     simplify_attr(mesh, 0.1, SimplificationOptions::SimplifyPermissive);
-    #[cfg(feature = "experimental")]
     simplify_update(mesh, 0.2, SimplificationOptions::empty());
     simplify_mesh_sloppy(mesh, 0.2);
     simplify_mesh_complete(mesh);
@@ -1676,8 +1673,7 @@ fn process(mesh: &Mesh) {
     coverage(mesh);
 }
 
-fn process_dev(#[allow(unused)] mesh: &Mesh) {
-    #[cfg(feature = "experimental")]
+fn process_dev(mesh: &Mesh) {
     simplify_update(
         mesh,
         0.1,
