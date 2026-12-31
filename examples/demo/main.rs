@@ -470,11 +470,12 @@ fn encode_index(mesh: &Mesh, desc: char) {
     }
 
     println!(
-        "IdxCodec{}: {:.1} bits/triangle (post-deflate {:.1} bits/triangle); encode {:.2} msec, decode {:.2} msec ({:.2} GB/s)",
+        "IdxCodec{}: {:.1} bits/triangle (post-deflate {:.1} bits/triangle); encode {:.2} msec ({:.3} GB/s), decode {:.2} msec ({:.2} GB/s)",
         desc,
         (buffer.len() * 8) as f64 / (mesh.indices.len() / 3) as f64,
         (csize * 8) as f64 / (mesh.indices.len() / 3) as f64,
         encode.as_micros() as f64 / 1000.0,
+        ((result.len() * 4) as f64 / (1 << 30) as f64) / encode.as_secs_f64(),
         decode.as_micros() as f64 / 1000.0,
         ((result.len() * 4) as f64 / (1 << 30) as f64) / decode.as_secs_f64(),
     );
@@ -503,11 +504,12 @@ fn encode_index_sequence1(data: &[u32], vertex_count: usize, desc: char) {
     assert_eq!(data, result);
 
     println!(
-        "IdxCodec{}: {:.1} bits/index (post-deflate {:.1} bits/index); encode {:.2} msec, decode {:.2} msec ({:.2} GB/s)",
+        "IdxCodec{}: {:.1} bits/index (post-deflate {:.1} bits/index); encode {:.2} msec ({:.3} GB/s), decode {:.2} msec ({:.2} GB/s)",
         desc,
         (buffer.len() * 8) as f64 / data.len() as f64,
         (csize * 8) as f64 / data.len() as f64,
         encode.as_micros() as f64 / 1000.0,
+        ((result.len() * 4) as f64 / (1 << 30) as f64) / encode.as_secs_f64(),
         decode.as_micros() as f64 / 1000.0,
         ((result.len() * 4) as f64 / (1 << 30) as f64) / decode.as_secs_f64(),
     );
@@ -565,11 +567,12 @@ where
     let csize = compress_data(&vbuf);
 
     println!(
-        "VtxCodec{:1}: {:.1} bits/vertex (post-deflate {:.1} bits/vertex); encode {:2} msec, decode {:2} msec ({:2} GB/s)",
+        "VtxCodec{:1}: {:.1} bits/vertex (post-deflate {:.1} bits/vertex); encode {:.2} msec ({:.3} GB/s), decode {:.2} msec ({:.2} GB/s)",
         pvn,
         (vbuf.len() * 8) as f64 / pv.len() as f64,
         (csize * 8) as f64 / pv.len() as f64,
         encode.as_micros() as f64 / 1000.0,
+        ((result.len() * std::mem::size_of::<PV>()) as f64 / (1 << 30) as f64) / encode.as_secs_f64(),
         decode.as_micros() as f64 / 1000.0,
         ((result.len() * std::mem::size_of::<PV>()) as f64 / (1 << 30) as f64) / decode.as_secs_f64(),
     );

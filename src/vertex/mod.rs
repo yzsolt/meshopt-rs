@@ -10,6 +10,7 @@ pub enum DecodeError {
     UnsupportedVersion,
     ExtraBytes,
     UnexpectedEof,
+    InvalidChannelType,
 }
 
 #[derive(Default)]
