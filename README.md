@@ -10,12 +10,10 @@ If you want to use the original C++ implementation from Rust, check out the [mes
 
 ## Features
 
-All core `meshoptimizer` v0.25 features are supported, except:
+All core `meshoptimizer` v1.0 features are supported, except:
 - [SIMD support](https://github.com/yzsolt/meshopt-rs/issues/1)
 - [WASM support](https://github.com/yzsolt/meshopt-rs/issues/2)
 - `gltfpack`: support is not planned currently
-
-Porting all v1.0 features is still in progress, done in incremental steps.
 
 Experimental features (hidden behind `MESHOPTIMIZER_EXPERIMENTAL` in the original implementation) can be enabled with the `experimental` Cargo feature. There are no such features currently, as the original implementation marked all of them as stable for v1.0.
 

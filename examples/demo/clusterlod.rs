@@ -531,7 +531,7 @@ pub fn clod_default_config(max_triangles: usize) -> ClodConfig {
 
     ClodConfig {
         max_vertices: max_triangles,
-        min_triangles: (max_triangles / 3) & !3,
+        min_triangles: max_triangles / 3,
         max_triangles,
 
         partition_spatial: true,
