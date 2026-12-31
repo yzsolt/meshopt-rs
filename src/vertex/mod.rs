@@ -89,8 +89,9 @@ pub(crate) fn calc_pos_extents(vertices: impl Iterator<Item = [f32; 3]>) -> ([f3
 
     for v in vertices {
         for j in 0..3 {
-            minv[j] = minv[j].min(v[j]);
-            maxv[j] = maxv[j].max(v[j]);
+            // note: min/max could change the sign of zeros
+            minv[j] = if minv[j] > v[j] { v[j] } else { minv[j] };
+            maxv[j] = if maxv[j] < v[j] { v[j] } else { maxv[j] };
         }
     }
 
@@ -148,5 +149,19 @@ pub(crate) fn build_triangle_adjacency(adjacency: &mut TriangleAdjacency, indice
         assert!(adjacency.offsets[i] >= adjacency.counts[i]);
 
         adjacency.offsets[i] -= adjacency.counts[i];
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_calc_pos_extents_zero_sign() {
+        // the first one of equal values should be kept
+        let (minv, extent) = calc_pos_extents([[0.0, -0.0, 0.0], [-0.0, 0.0, 1.0]].into_iter());
+
+        assert_eq!(minv.map(f32::to_bits), [0.0f32, -0.0, 0.0].map(f32::to_bits));
+        assert_eq!(extent, 1.0);
     }
 }
