@@ -137,21 +137,21 @@ macro_rules! decode_filter_color_scalar_impl {
     };
 }
 
-/// Decodes octahedral encoding of a unit vector with K-bit (K <= 16) signed X/Y as an input; Z must store 1.0.
+/// Decodes octahedral encoding of a unit vector with K-bit signed X/Y as an input; Z will store 1.0.
 ///
 /// Each component is stored as an 8-bit normalized integer. W is preserved as is.
 pub fn decode_filter_oct_8<'a>(data: impl Iterator<Item = &'a mut [u8; 4]>) {
     decode_filter_oct_scalar_impl!(u8, i8, data);
 }
 
-/// Decodes octahedral encoding of a unit vector with K-bit (K <= 16) signed X/Y as an input; Z must store 1.0.
+/// Decodes octahedral encoding of a unit vector with K-bit signed X/Y as an input; Z will store 1.0.
 ///
 /// Each component is stored as a 16-bit normalized integer. W is preserved as is.
 pub fn decode_filter_oct_16<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
     decode_filter_oct_scalar_impl!(u16, i16, data);
 }
 
-/// Decodes 3-component quaternion encoding with K-bit (4 <= K <= 16) component encoding and a 2-bit component index indicating which component to reconstruct.
+/// Decodes 3-component quaternion encoding with K-bit component encoding and a 2-bit component index indicating which component to reconstruct.
 pub fn decode_filter_quat<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
     decode_filter_quat_scalar(data);
 }
@@ -163,14 +163,14 @@ pub fn decode_filter_exp<'a>(data: impl Iterator<Item = &'a mut u32>) {
     decode_filter_exp_scalar(data);
 }
 
-/// Decodes YCoCg (+A) color encoding where RGB is converted to YCoCg space with variable bit quantization.
+/// Decodes RGBA colors from YCoCg (+A) color encoding where RGB is converted to YCoCg space with K-bit component encoding, and A is stored using K-1 bits.
 ///
 /// Each component is stored as an 8-bit normalized integer.
 pub fn decode_filter_color_8<'a>(data: impl Iterator<Item = &'a mut [u8; 4]>) {
     decode_filter_color_scalar_impl!(u8, i8, data);
 }
 
-/// Decodes YCoCg (+A) color encoding where RGB is converted to YCoCg space with variable bit quantization.
+/// Decodes RGBA colors from YCoCg (+A) color encoding where RGB is converted to YCoCg space with K-bit component encoding, and A is stored using K-1 bits.
 ///
 /// Each component is stored as a 16-bit normalized integer.
 pub fn decode_filter_color_16<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
@@ -179,7 +179,7 @@ pub fn decode_filter_color_16<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) 
 
 macro_rules! encode_filter_oct_scalar_impl {
     ($data_type:ty, $signed_data_type:ty, $bits: expr, $data:expr, $dest:expr) => {
-        assert!((1..=16).contains(&$bits));
+        assert!((2..=16).contains(&$bits));
 
         const STRIDE: usize = std::mem::size_of::<$data_type>() * 4;
         const BYTE_BITS: u32 = (STRIDE * 2) as u32;
@@ -220,7 +220,7 @@ macro_rules! encode_filter_oct_scalar_impl {
     };
 }
 
-/// Encodes unit vectors with K-bit (K <= 16) signed X/Y as an output.
+/// Encodes unit vectors with K-bit (2 <= K <= 16) signed X/Y as an output.
 ///
 /// Each component is stored as an 8-bit normalized integer. W is preserved as is.
 pub fn encode_filter_oct_8<'a>(
@@ -231,7 +231,7 @@ pub fn encode_filter_oct_8<'a>(
     encode_filter_oct_scalar_impl!(u8, i8, bits, data, destination);
 }
 
-/// Encodes unit vectors with K-bit (K <= 16) signed X/Y as an output.
+/// Encodes unit vectors with K-bit (2 <= K <= 16) signed X/Y as an output.
 ///
 /// Each component is stored as a 16-bit normalized integer. W is preserved as is.
 pub fn encode_filter_oct_16<'a>(
@@ -402,7 +402,7 @@ macro_rules! encode_filter_color_scalar_impl {
     };
 }
 
-/// Encodes RGBA color data by converting RGB to YCoCg color space with variable bit quantization (2 <= K <= 16).
+/// Encodes RGBA color data by converting RGB to YCoCg color space with K-bit (2 <= K <= 16) component encoding; A is stored using K-1 bits.
 ///
 /// Each component is stored as an 8-bit integer.
 pub fn encode_filter_color_8<'a>(
@@ -413,7 +413,7 @@ pub fn encode_filter_color_8<'a>(
     encode_filter_color_scalar_impl!(u8, bits, data, destination);
 }
 
-/// Encodes RGBA color data by converting RGB to YCoCg color space with variable bit quantization (2 <= K <= 16).
+/// Encodes RGBA color data by converting RGB to YCoCg color space with K-bit (2 <= K <= 16) component encoding; A is stored using K-1 bits.
 ///
 /// Each component is stored as a 16-bit integer.
 pub fn encode_filter_color_16<'a>(
