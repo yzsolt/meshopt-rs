@@ -69,6 +69,6 @@ Conventions shared by the public API:
 - Encoders return `Option` (buffer too small). Decoders return `Result<_, DecodeError>` and must be safe on untrusted input; `index` and `vertex` have separate `DecodeError` types.
 - API misuse is caught with `assert!`, as upstream does.
 
-The codec binary formats must stay compatible with upstream. The tests check encoders and decoders against fixed byte arrays, so a mismatch there means the port is wrong, not the test data. The version is stored in the low nibble of the header byte; `VertexEncodingVersion::VE` (0xE) is an unfinalized experimental format.
+The codec binary formats must stay compatible with upstream. The tests check encoders and decoders against fixed byte arrays, so a mismatch there means the port is wrong, not the test data. The version is stored in the low nibble of the header byte; `VertexEncodingVersion::V0` is the default as in upstream, `V1` needs v0.23+ to decode; the demo uses `V1`.
 
 Upstream hash tables are replaced by `HashMap`s using `BuildNoopHasher` (`src/hash.rs`), which passes a `u32` through unchanged: key types do the actual hashing in their `Hash` impl and must call `write_u32`.

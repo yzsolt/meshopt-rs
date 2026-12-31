@@ -13,23 +13,20 @@ pub enum DecodeError {
     InvalidChannelType,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub enum VertexEncodingVersion {
     /// Decodable by all versions
     #[default]
     V0,
-
-    /// Experimental, the binary format is not finalized; this should not be used in production!
-    #[cfg(feature = "experimental")]
-    VE,
+    /// Decodable by 0.23+
+    V1,
 }
 
 impl From<VertexEncodingVersion> for u8 {
     fn from(value: VertexEncodingVersion) -> Self {
         match value {
             VertexEncodingVersion::V0 => 0,
-            #[cfg(feature = "experimental")]
-            VertexEncodingVersion::VE => 0xE,
+            VertexEncodingVersion::V1 => 1,
         }
     }
 }
@@ -40,8 +37,7 @@ impl TryFrom<u8> for VertexEncodingVersion {
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(Self::V0),
-            #[cfg(feature = "experimental")]
-            0xE => Ok(Self::VE),
+            1 => Ok(Self::V1),
             _ => Err(DecodeError::UnsupportedVersion),
         }
     }

@@ -788,7 +788,7 @@ pub fn encode_vertex_buffer<Vertex>(
 
 /// Experimental: Encodes vertex data just like [encode_vertex_buffer], but allows to override compression level.
 ///
-/// For compression level to take effect, the experimental vertex encoding version must be used.
+/// For compression level to take effect, the vertex encoding version must be set to [V1](VertexEncodingVersion::V1).
 /// The default compression level implied by [encode_vertex_buffer] is 2.
 ///
 /// # Arguments
@@ -1060,9 +1060,8 @@ mod test {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
 
-    #[cfg(feature = "experimental")]
     const VERTEX_DATA_V1: [u8; 44] = [
-        0xae, 0xee, 0xaa, 0xee, 0x00, 0x4b, 0x4b, 0x4b, 0x00, 0x00, 0x4b, 0x00, 0x00, 0x7d, 0x7d, 0x7d, 0x00, 0x00,
+        0xa1, 0xee, 0xaa, 0xee, 0x00, 0x4b, 0x4b, 0x4b, 0x00, 0x00, 0x4b, 0x00, 0x00, 0x7d, 0x7d, 0x7d, 0x00, 0x00,
         0x7d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x62, 0x00, 0x62,
     ];
@@ -1070,9 +1069,8 @@ mod test {
     // This binary blob is a valid v1 encoding of vertex buffer but it used a custom version of
     // the encoder that exercised all features of the format; because of this it is much larger
     // and will never be produced by the encoder itself.
-    #[cfg(feature = "experimental")]
     const VERTEX_DATA_V1_CUSTOM: [u8; 103] = [
-        0xae, 0xd4, 0x94, 0xd4, 0x01, 0x0e, 0x00, 0x58, 0x57, 0x58, 0x02, 0x02, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xa1, 0xd4, 0x94, 0xd4, 0x01, 0x0e, 0x00, 0x58, 0x57, 0x58, 0x02, 0x02, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x03, 0x00, 0x00, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x7d, 0x7d, 0x7d, 0x01, 0x00,
@@ -1089,7 +1087,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_decode_vertex_v1() {
         let mut decoded = [PackedVertexOct::default(); VERTEX_BUFFER.len()];
 
@@ -1098,7 +1095,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "experimental")]
     fn test_decode_vertex_v1_custom() {
         let mut decoded = [PackedVertexOct::default(); VERTEX_BUFFER.len()];
 
@@ -1106,23 +1102,25 @@ mod test {
         assert_eq!(decoded, VERTEX_BUFFER);
     }
 
-    fn encode_test_vertex() -> Vec<u8> {
+    fn encode_test_vertex(version: VertexEncodingVersion) -> Vec<u8> {
         let mut buffer =
             vec![0; encode_vertex_buffer_bound(VERTEX_BUFFER.len(), std::mem::size_of::<PackedVertexOct>())];
 
-        let written = encode_vertex_buffer(&mut buffer, &VERTEX_BUFFER, VertexEncodingVersion::default()).unwrap();
+        let written = encode_vertex_buffer(&mut buffer, &VERTEX_BUFFER, version).unwrap();
         buffer.truncate(written);
 
         buffer
     }
 
-    #[test]
-    fn test_encode_vertex_memory_safe() {
-        let mut buffer = encode_test_vertex();
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_encode_vertex_memory_safe(#[case] version: VertexEncodingVersion) {
+        let mut buffer = encode_test_vertex(version);
 
         // check that encode is memory-safe
         for i in 0..=buffer.len() {
-            let result = encode_vertex_buffer(&mut buffer[0..i], &VERTEX_BUFFER, VertexEncodingVersion::default());
+            let result = encode_vertex_buffer(&mut buffer[0..i], &VERTEX_BUFFER, version);
 
             if i == buffer.len() {
                 assert_eq!(result, Some(buffer.len()));
@@ -1132,9 +1130,11 @@ mod test {
         }
     }
 
-    #[test]
-    fn test_decode_vertex_memory_safe() {
-        let buffer = encode_test_vertex();
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_memory_safe(#[case] version: VertexEncodingVersion) {
+        let buffer = encode_test_vertex(version);
 
         // check that decode is memory-safe
         let mut decoded = vec![PackedVertexOct::default(); VERTEX_BUFFER.len()];
@@ -1150,9 +1150,11 @@ mod test {
         }
     }
 
-    #[test]
-    fn test_decode_vertex_reject_extra_bytes() {
-        let mut buffer = encode_test_vertex();
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_reject_extra_bytes(#[case] version: VertexEncodingVersion) {
+        let mut buffer = encode_test_vertex(version);
 
         // check that decoder doesn't accept extra bytes after a valid stream
         buffer.push(0);
@@ -1161,9 +1163,11 @@ mod test {
         assert!(decode_vertex_buffer(&mut decoded, &buffer).is_err());
     }
 
-    #[test]
-    fn test_decode_vertex_reject_malformed_headers() {
-        let mut buffer = encode_test_vertex();
+    #[rstest]
+    #[case::v0(VertexEncodingVersion::V0)]
+    #[case::v1(VertexEncodingVersion::V1)]
+    fn test_decode_vertex_reject_malformed_headers(#[case] version: VertexEncodingVersion) {
+        let mut buffer = encode_test_vertex(version);
 
         // check that decoder doesn't accept malformed headers
         buffer[0] = 0;
@@ -1178,8 +1182,7 @@ mod test {
 
     #[rstest]
     #[case::v0(VertexEncodingVersion::V0)]
-    #[cfg(feature = "experimental")]
-    #[case::ve(VertexEncodingVersion::VE)]
+    #[case::v1(VertexEncodingVersion::V1)]
     fn test_decode_vertex_bit_groups(#[case] version: VertexEncodingVersion) {
         let mut data = [Vertex::default(); 16];
 
@@ -1201,8 +1204,7 @@ mod test {
 
     #[rstest]
     #[case::v0(VertexEncodingVersion::V0)]
-    #[cfg(feature = "experimental")]
-    #[case::ve(VertexEncodingVersion::VE)]
+    #[case::v1(VertexEncodingVersion::V1)]
     fn test_decode_vertex_bit_group_sentinels(#[case] version: VertexEncodingVersion) {
         let mut data = [Vertex::default(); 16];
 
@@ -1229,8 +1231,7 @@ mod test {
 
     #[rstest]
     #[case::v0(VertexEncodingVersion::V0)]
-    #[cfg(feature = "experimental")]
-    #[case::ve(VertexEncodingVersion::VE)]
+    #[case::v1(VertexEncodingVersion::V1)]
     fn test_decode_vertex_deltas(#[case] version: VertexEncodingVersion) {
         let mut data = [[0u16; 4]; 16];
 
@@ -1252,8 +1253,7 @@ mod test {
 
     #[rstest]
     #[case::v0(VertexEncodingVersion::V0)]
-    #[cfg(feature = "experimental")]
-    #[case::ve(VertexEncodingVersion::VE)]
+    #[case::v1(VertexEncodingVersion::V1)]
     fn test_decode_vertex_bit_xor(#[case] version: VertexEncodingVersion) {
         let mut data = [[0u32; 4]; 16];
 
@@ -1275,8 +1275,7 @@ mod test {
 
     #[rstest]
     #[case::v0(VertexEncodingVersion::V0)]
-    #[cfg(feature = "experimental")]
-    #[case::ve(VertexEncodingVersion::VE)]
+    #[case::v1(VertexEncodingVersion::V1)]
     fn test_decode_vertex_large(#[case] version: VertexEncodingVersion) {
         let mut data = [Vertex::default(); 128];
 
@@ -1298,8 +1297,7 @@ mod test {
 
     #[rstest]
     #[case::v0(VertexEncodingVersion::V0)]
-    #[cfg(feature = "experimental")]
-    #[case::ve(VertexEncodingVersion::VE)]
+    #[case::v1(VertexEncodingVersion::V1)]
     fn test_decode_vertex_small(#[case] version: VertexEncodingVersion) {
         let mut data = [Vertex::default(); 13];
 
@@ -1320,12 +1318,11 @@ mod test {
 
     #[rstest]
     #[case::v0(VertexEncodingVersion::V0)]
-    #[cfg(feature = "experimental")]
-    #[case::ve(VertexEncodingVersion::VE)]
+    #[case::v1(VertexEncodingVersion::V1)]
     fn test_decode_vertex_literals(#[case] version: VertexEncodingVersion) {
         let mut data = [Vertex::default(); 32];
 
-        // incompressible data, this tests consecutive literal encoded byte streams in `VE`
+        // incompressible data, this tests consecutive literal encoded byte streams in `V1`
         let mut state = 1u32;
 
         for v in data.iter_mut() {
@@ -1347,8 +1344,7 @@ mod test {
 
     #[rstest]
     #[case::v0(VertexEncodingVersion::V0)]
-    #[cfg(feature = "experimental")]
-    #[case::ve(VertexEncodingVersion::VE)]
+    #[case::v1(VertexEncodingVersion::V1)]
     fn test_encode_vertex_empty(#[case] version: VertexEncodingVersion) {
         let mut buffer = vec![0; encode_vertex_buffer_bound(0, 16)];
         let size = encode_vertex_buffer::<PackedVertexOct>(&mut buffer, &[], version).unwrap();

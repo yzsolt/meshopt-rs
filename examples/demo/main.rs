@@ -858,7 +858,7 @@ fn simplify_mesh_complete(mesh: &Mesh) {
         pack_mesh_oct(&mut pv, &vertices);
 
         let mut vbuf = vec![0; encode_vertex_buffer_bound(vertices.len(), std::mem::size_of::<PackedVertexOct>())];
-        let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::default()).unwrap();
+        let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::V1).unwrap();
         vbuf.resize(vb_size, 0);
 
         let mut ibuf = vec![0; encode_index_buffer_bound(indices.len(), vertices.len())];
@@ -1262,7 +1262,7 @@ fn spatial_sort_mesh(mesh: &Mesh) {
     remap_vertex_buffer(&mut pv, &pv_copy, &remap);
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(mesh.vertices.len(), std::mem::size_of::<PackedVertexOct>())];
-    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::default()).unwrap();
+    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::V1).unwrap();
     vbuf.resize(vb_size, 0);
 
     let csize = compress_data(&vbuf);
@@ -1294,7 +1294,7 @@ fn spatial_sort_mesh_triangles(mesh: &Mesh) {
     pack_mesh_oct(&mut pv, &copy.vertices);
 
     let mut vbuf = vec![0; encode_vertex_buffer_bound(mesh.vertices.len(), std::mem::size_of::<PackedVertexOct>())];
-    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::default()).unwrap();
+    let vb_size = encode_vertex_buffer(&mut vbuf, &pv, VertexEncodingVersion::V1).unwrap();
     vbuf.resize(vb_size, 0);
 
     let mut ibuf = vec![0; encode_index_buffer_bound(mesh.indices.len(), mesh.vertices.len())];
@@ -1542,8 +1542,8 @@ fn process(mesh: &Mesh) {
     encode_index_sequence1(&strip, copystrip.vertices.len(), 'D');
 
     pack_vertex(&copy);
-    encode_vertex(&copy, VertexEncodingVersion::default(), ' ', 2);
-    encode_vertex_oct(&copy, VertexEncodingVersion::default(), 'O', 2);
+    encode_vertex(&copy, VertexEncodingVersion::V1, ' ', 2);
+    encode_vertex_oct(&copy, VertexEncodingVersion::V1, 'O', 2);
 
     simplify_mesh(mesh, 0.2, SimplificationOptions::empty());
     simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
@@ -1570,13 +1570,10 @@ fn process_dev(mesh: &Mesh) {
     optimize_vertex_fetch(&mut copy.vertices, &mut copy.indices, &copy_vertices);
 
     encode_vertex(&copy, VertexEncodingVersion::V0, 'L', 2);
-    #[cfg(feature = "experimental")]
-    {
-        encode_vertex(&copy, VertexEncodingVersion::VE, '0', 0);
-        encode_vertex(&copy, VertexEncodingVersion::VE, '1', 1);
-        encode_vertex(&copy, VertexEncodingVersion::VE, '2', 2);
-        encode_vertex(&copy, VertexEncodingVersion::VE, '3', 3);
-    }
+    encode_vertex(&copy, VertexEncodingVersion::V1, '0', 0);
+    encode_vertex(&copy, VertexEncodingVersion::V1, '1', 1);
+    encode_vertex(&copy, VertexEncodingVersion::V1, '2', 2);
+    encode_vertex(&copy, VertexEncodingVersion::V1, '3', 3);
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {
