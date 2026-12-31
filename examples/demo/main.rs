@@ -1627,9 +1627,8 @@ fn process(mesh: &Mesh) {
     coverage(mesh);
 }
 
-fn process_dev(#[allow(unused)] mesh: &Mesh) {
-    #[cfg(feature = "experimental")]
-    simplify_mesh_clusters(mesh, 0.2);
+fn process_dev(mesh: &Mesh) {
+    simplify_mesh(mesh, 0.1, SimplificationOptions::SimplifyPrune);
 }
 
 fn process_nanite(#[allow(unused)] mesh: &Mesh) {
