@@ -206,6 +206,12 @@ impl MeshletVertex for u16 {
 pub trait MeshletTriangle: Copy {
     /// Converts a triangle packed as `a | (b << 8) | (c << 16)`.
     fn from_packed(triangle: u32) -> Self;
+
+    /// Returns the triangles as consecutive indices if that's how they are stored, which allows writing several of them at once.
+    #[inline]
+    fn as_indices_mut(_triangles: &mut [Self]) -> Option<&mut [u8]> {
+        None
+    }
 }
 
 impl MeshletTriangle for u32 {
@@ -221,6 +227,11 @@ impl MeshletTriangle for [u8; 3] {
             (triangle >> 8) as u8,
             (triangle >> 16) as u8,
         ]
+    }
+
+    #[inline]
+    fn as_indices_mut(triangles: &mut [Self]) -> Option<&mut [u8]> {
+        Some(triangles.as_flattened_mut())
     }
 }
 

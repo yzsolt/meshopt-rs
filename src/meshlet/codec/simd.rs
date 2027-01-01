@@ -171,6 +171,17 @@ const fn decode_build_tables() -> DecodeTables {
     tables
 }
 
+/// Returns `N` bytes of `buffer` starting at `offset`, without a bounds check.
+///
+/// # Safety
+///
+/// `offset + N` must not be greater than the length of `buffer`.
+#[inline(always)]
+unsafe fn read<const N: usize>(buffer: &[u8], offset: usize) -> &[u8; N] {
+    debug_assert!(offset + N <= buffer.len());
+    unsafe { &*(buffer.as_ptr().add(offset) as *const [u8; N]) }
+}
+
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn decode_triangles_simd<T: MeshletTriangle>(
@@ -180,7 +191,44 @@ fn decode_triangles_simd<T: MeshletTriangle>(
     mut extra: usize,
     bound: usize,
 ) -> Result<usize, DecodeError> {
+    // the gap guarantees 16 bytes of overread, which covers every read below
+    assert!(buffer.len() >= 16 && bound <= buffer.len() - 16);
+
     let mut state = prep_triangles();
+
+    // if the output is tightly packed, we can optimize writes by processing 2 *pairs* at a time (12-byte write)
+    // unlike the original, we can't write past the last triangle, so the remaining 1-3 triangles are processed below
+    let groups = triangles.len() / 4;
+    let (mut triangles, mut codes) = (triangles, codes);
+
+    if let Some(indices) = T::as_indices_mut(&mut triangles[..groups * 4]) {
+        let (group_codes, tail_codes) = codes.split_at(groups * 2);
+
+        for (group, [code0, code1]) in indices
+            .as_chunks_mut::<12>()
+            .0
+            .iter_mut()
+            .zip(group_codes.as_chunks().0)
+        {
+            // each triangle pair reads <=6 bytes from extra, so two pairs need <=12 bytes and gap guarantees 16 byte of overread
+            if extra > bound {
+                return Err(DecodeError::UnexpectedEof);
+            }
+
+            // SAFETY: `extra <= bound`, and `buffer` contains at least 16 bytes after `bound`
+            let state0 = decode_triangle_group(state, *code0, unsafe { read(buffer, extra) });
+            extra += DECODE_TABLE_EXTRA[*code0 as usize] as usize;
+
+            // SAFETY: the first pair advanced `extra` by at most 6, so this reads at most 14 bytes after `bound`
+            state = decode_triangle_group(state0, *code1, unsafe { read(buffer, extra) });
+            extra += DECODE_TABLE_EXTRA[*code1 as usize] as usize;
+
+            write_triangles4(group, state0, state);
+        }
+
+        triangles = &mut triangles[groups * 4..];
+        codes = tail_codes;
+    }
 
     let (pairs, tail) = triangles.as_chunks_mut::<2>();
     let (codes, tail_codes) = codes.split_at(pairs.len());
@@ -191,7 +239,8 @@ fn decode_triangles_simd<T: MeshletTriangle>(
             return Err(DecodeError::UnexpectedEof);
         }
 
-        state = decode_triangle_group(state, *code, buffer[extra..].first_chunk().unwrap());
+        // SAFETY: `extra <= bound`, and `buffer` contains at least 16 bytes after `bound`
+        state = decode_triangle_group(state, *code, unsafe { read(buffer, extra) });
         extra += DECODE_TABLE_EXTRA[*code as usize] as usize;
 
         *pair = repack_triangles(state).map(T::from_packed);
@@ -203,7 +252,8 @@ fn decode_triangles_simd<T: MeshletTriangle>(
             return Err(DecodeError::UnexpectedEof);
         }
 
-        state = decode_triangle_group(state, *code, buffer[extra..].first_chunk().unwrap());
+        // SAFETY: `extra <= bound`, and `buffer` contains at least 16 bytes after `bound`
+        state = decode_triangle_group(state, *code, unsafe { read(buffer, extra) });
         extra += DECODE_TABLE_EXTRA[*code as usize] as usize;
 
         *triangle = T::from_packed(repack_triangles(state)[0]);
@@ -221,6 +271,9 @@ fn decode_vertices_simd<V: MeshletVertex>(
     mut data: usize,
     bound: usize,
 ) -> Result<usize, DecodeError> {
+    // the gap guarantees 16 bytes of overread, which covers every read below
+    assert!(buffer.len() >= 16 && bound <= buffer.len() - 16);
+
     let mut last = prep_vertices();
 
     let (groups, tail) = vertices.as_chunks_mut::<4>();
@@ -232,7 +285,8 @@ fn decode_vertices_simd<V: MeshletVertex>(
             return Err(DecodeError::UnexpectedEof);
         }
 
-        last = decode_vertex_group(last, *code, buffer[data..].first_chunk().unwrap());
+        // SAFETY: `data <= bound`, and `buffer` contains at least 16 bytes after `bound`
+        last = decode_vertex_group(last, *code, unsafe { read(buffer, data) });
         data += DECODE_TABLE_LENGTH[*code as usize] as usize;
 
         *group = unpack_vertices(last).map(V::from_index);
@@ -244,7 +298,8 @@ fn decode_vertices_simd<V: MeshletVertex>(
             return Err(DecodeError::UnexpectedEof);
         }
 
-        last = decode_vertex_group(last, *code, buffer[data..].first_chunk().unwrap());
+        // SAFETY: `data <= bound`, and `buffer` contains at least 16 bytes after `bound`
+        last = decode_vertex_group(last, *code, unsafe { read(buffer, data) });
         data += DECODE_TABLE_LENGTH[*code as usize] as usize;
 
         for (vertex, r) in tail.iter_mut().zip(unpack_vertices(last)) {

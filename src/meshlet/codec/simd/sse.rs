@@ -51,6 +51,22 @@ pub fn repack_triangles(state: __m128i) -> [u32; 2] {
     ]
 }
 
+/// Writes the last two triangles of both states as 12 consecutive indices.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+pub fn write_triangles4(indices: &mut [u8; 12], state0: __m128i, state1: __m128i) {
+    // write first decoded triangle and first index of second decoded triangle
+    let r0 = _mm_srli_si128::<9>(state0);
+    // SAFETY: `indices` is 12 bytes long
+    unsafe { (indices.as_mut_ptr() as *mut i32).write_unaligned(_mm_cvtsi128_si32(r0)) };
+
+    // write last two indices of second decoded triangle that we didn't write above plus two new ones
+    // note that the second decoded triangle has shifted down to 6-8 bytes, hence shift by 7
+    let r1 = _mm_srli_si128::<7>(state1);
+    // SAFETY: `indices` is 12 bytes long
+    unsafe { _mm_storel_epi64(indices.as_mut_ptr().add(4) as *mut __m128i, r1) };
+}
+
 #[inline]
 #[target_feature(enable = "sse4.1")]
 pub fn prep_vertices() -> __m128i {

@@ -46,6 +46,22 @@ pub fn repack_triangles(state: uint8x16_t) -> [u32; 2] {
     [vget_lane_u32::<0>(r), vget_lane_u32::<1>(r)]
 }
 
+/// Writes the last two triangles of both states as 12 consecutive indices.
+#[inline]
+#[target_feature(enable = "neon")]
+pub fn write_triangles4(indices: &mut [u8; 12], state0: uint8x16_t, state1: uint8x16_t) {
+    // write first decoded triangle and first index of second decoded triangle
+    let r0 = vreinterpretq_u32_u8(vextq_u8::<9>(state0, vdupq_n_u8(0)));
+    // SAFETY: `indices` is 12 bytes long
+    unsafe { (indices.as_mut_ptr() as *mut u32).write_unaligned(vgetq_lane_u32::<0>(r0)) };
+
+    // write last two indices of second decoded triangle that we didn't write above plus two new ones
+    // note that the second decoded triangle has shifted down to 6-8 bytes, hence shift by 7
+    let r1 = vextq_u8::<7>(state1, vdupq_n_u8(0));
+    // SAFETY: `indices` is 12 bytes long
+    unsafe { vst1_u8(indices.as_mut_ptr().add(4), vget_low_u8(r1)) };
+}
+
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn prep_vertices() -> uint32x4_t {
