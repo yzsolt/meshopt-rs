@@ -1020,7 +1020,7 @@ pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], mut buffer: &[u8
     }
 
     if data.len() != tail_size_pad {
-        return Err(DecodeError::UnexpectedEof);
+        return Err(DecodeError::ExtraBytes);
     }
 
     Ok(())
@@ -1088,6 +1088,19 @@ mod test {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x7d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x62,
     ];
+
+    #[test]
+    fn test_decode_vertex_extra_bytes() {
+        let mut decoded = [PackedVertexOct::default(); VERTEX_BUFFER.len()];
+
+        let mut buffer = VERTEX_DATA_V1.to_vec();
+        buffer.extend([0; 4]);
+
+        assert!(matches!(
+            decode_vertex_buffer(&mut decoded, &buffer),
+            Err(DecodeError::ExtraBytes)
+        ));
+    }
 
     #[test]
     fn test_decode_vertex_v0() {
