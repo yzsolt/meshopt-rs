@@ -3,7 +3,10 @@ use std::f32::consts::PI;
 use std::io::{BufWriter, Write, stderr};
 
 use crate::DemoVertex;
-use crate::clusterlod::{ClodBounds, ClodMesh, clod_build, clod_default_config, clod_default_config_rt};
+use crate::clusterlod::{
+    ClodBounds, ClodGroup, ClodMesh, ClodNode, clod_build, clod_build_hierarchy, clod_build_hierarchy_bound,
+    clod_default_config, clod_default_config_rt,
+};
 
 use meshopt_rs::{index::generator::generate_position_remap, vertex::Vertex};
 
@@ -45,6 +48,61 @@ struct Stats {
     indices: Vec<Vec<u32>>, // for detailed connectivity analysis
 }
 
+// simulate BVH based LOD cut and return triangle count
+#[allow(clippy::too_many_arguments)]
+fn count_triangles(
+    nodes: &[ClodNode],
+    index: u32,
+    groups: &[ClodGroup],
+    group_clusters: &[(u32, u32)],
+    clusters: &[(i32, u32)],
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    proj: f32,
+    znear: f32,
+    threshold: f32,
+) -> usize {
+    let node = &nodes[index as usize];
+
+    // prune the subtree once it's too detailed
+    if bounds_error(&node.bounds, cx, cy, cz, proj, znear) <= threshold {
+        return 0;
+    }
+
+    let mut tris = 0;
+
+    if node.group < 0 {
+        // internal node: recurse into children
+        for i in 0..node.child_count {
+            tris += count_triangles(
+                nodes,
+                node.child_offset + i,
+                groups,
+                group_clusters,
+                clusters,
+                cx,
+                cy,
+                cz,
+                proj,
+                znear,
+                threshold,
+            );
+        }
+    } else {
+        // leaf node: keep each cluster that is the least detailed one passing the threshold
+        let (offset, count) = group_clusters[node.group as usize];
+        for (refined, triangles) in &clusters[offset as usize..(offset + count) as usize] {
+            if *refined < 0 || bounds_error(&groups[*refined as usize].simplified, cx, cy, cz, proj, znear) <= threshold
+            {
+                tris += *triangles as usize;
+            }
+        }
+    }
+
+    tris
+}
+
 pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
     let dump = env::var("DUMP").ok();
     let clrt = env::var("CLRT").ok();
@@ -65,7 +123,10 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
     };
 
     let mut stats: Vec<Stats> = Vec::new();
-    let mut groups: Vec<ClodBounds> = Vec::new();
+    let mut groups: Vec<ClodGroup> = Vec::new();
+
+    let mut group_clusters = Vec::new(); // per group: (offset, count) into cluster_data
+    let mut cluster_data = Vec::new(); // per cluster: (ClodCluster::refined, triangle count)
 
     let mut cut = Vec::new();
     let cut_level: i32 = dump.map_or(-2, |dump| dump.parse().unwrap_or(0));
@@ -100,7 +161,11 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
             level.stuck_clusters += clusters.len();
         }
 
+        group_clusters.push((cluster_data.len() as u32, clusters.len() as u32));
+
         for cluster in clusters {
+            cluster_data.push((cluster.refined, (cluster.indices.len() / 3) as u32));
+
             level.triangles += cluster.indices.len() / 3;
             if stuck {
                 level.stuck_triangles += cluster.indices.len() / 3;
@@ -121,7 +186,14 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
             // when requesting DAG cut from a viewpoint, we need to check if each cluster is the least detailed cluster that passes the error threshold
             if cut_level == -1
                 && (cluster.refined < 0
-                    || bounds_error(&groups[cluster.refined as usize], maxx, maxy, maxz, proj, znear) <= threshold)
+                    || bounds_error(
+                        &groups[cluster.refined as usize].simplified,
+                        maxx,
+                        maxy,
+                        maxz,
+                        proj,
+                        znear,
+                    ) <= threshold)
                 && bounds_error(&group.simplified, maxx, maxy, maxz, proj, znear) > threshold
             {
                 cut.push(cluster.indices.to_vec());
@@ -130,7 +202,7 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
 
         level.indices.push(Vec::new()); // mark end of group for measure_boundary
 
-        groups.push(group.simplified);
+        groups.push(group);
         groups.len() as i32 - 1
     });
 
@@ -186,6 +258,36 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
     }
 
     println!("lowest lod: {lowest_clusters} clusters, {lowest_triangles} triangles");
+
+    // build a spatial hierarchy over the groups and use it to compute the cut size from a given viewpoint
+    if let Some(last) = groups.last() {
+        let node_width = 8;
+        let levels = last.depth + 1; // groups are generated in order of increasing depth
+
+        let mut nodes = vec![ClodNode::default(); clod_build_hierarchy_bound(groups.len(), node_width, levels)];
+        let size = clod_build_hierarchy(&mut nodes, &groups, node_width, levels);
+        nodes.truncate(size);
+
+        // the hierarchy is a forest with one root per level
+        let bvh_tris: usize = (0..levels as u32)
+            .map(|i| {
+                count_triangles(
+                    &nodes,
+                    i,
+                    &groups,
+                    &group_clusters,
+                    &cluster_data,
+                    maxx,
+                    maxy,
+                    maxz,
+                    proj,
+                    znear,
+                    threshold,
+                )
+            })
+            .sum();
+        println!("bvh cut (error {threshold:.3}): {bvh_tris} triangles");
+    }
 
     if cut_level >= -1 {
         let cut_tris: usize = cut.iter().map(|cluster| cluster.len() / 3).sum();

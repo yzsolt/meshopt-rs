@@ -736,4 +736,75 @@ mod test {
         assert!((opaque - 0.36).abs() < 1e-2);
         assert!((known - 0.76).abs() < 1e-2);
     }
+
+    #[test]
+    fn test_opacity_map_rasterize_0() {
+        const TEXTURE_SIZE: usize = 32;
+        let mut texture = [0u8; TEXTURE_SIZE * TEXTURE_SIZE];
+
+        let center = TEXTURE_SIZE as f32 * 0.5;
+        let radius = 10.0;
+
+        for y in 0..TEXTURE_SIZE {
+            for x in 0..TEXTURE_SIZE {
+                let dx = x as f32 + 0.5 - center;
+                let dy = y as f32 + 0.5 - center;
+                let dc = radius - (dx * dx + dy * dy).sqrt();
+
+                texture[y * TEXTURE_SIZE + x] = quantize_unorm(dc + 0.5, 8) as u8;
+            }
+        }
+
+        const UV0: [f32; 2] = [0.0, 0.0];
+        const UV1: [f32; 2] = [1.0, 0.0];
+        const UV2: [f32; 2] = [0.0, 1.0];
+        const UV3: [f32; 2] = [0.5, 0.0];
+        const UV4: [f32; 2] = [0.0, 0.5];
+        const UV5: [f32; 2] = [0.5, 0.5];
+
+        let rasterize = |uvs: [[f32; 2]; 3]| {
+            let mut result = [0u8; 1];
+            opacity_map_rasterize(
+                &mut result,
+                0,
+                4,
+                &uvs,
+                &texture,
+                1,
+                TEXTURE_SIZE,
+                TEXTURE_SIZE as u32,
+                TEXTURE_SIZE as u32,
+            );
+            result[0]
+        };
+
+        assert_eq!(rasterize([UV0, UV1, UV2]), 2); // unknown-transparent
+        assert_eq!(rasterize([UV0, UV3, UV4]), 0); // transparent
+        assert_eq!(rasterize([UV5, UV3, UV4]), 3); // unknown-opaque
+    }
+
+    fn opacity_map_special_index(level: u8, states: u32, value: u8) -> i32 {
+        let mut data = vec![value; opacity_map_entry_size(level, states)];
+        let mut levels = [level];
+        let mut offsets = [0];
+        let mut omm_indices = [0];
+
+        let compact_count = opacity_map_compact(&mut data, &mut levels, &mut offsets, &mut omm_indices, states);
+        assert_eq!(compact_count, 0);
+
+        omm_indices[0]
+    }
+
+    #[test]
+    fn test_opacity_map_special() {
+        for level in 0..=2 {
+            assert_eq!(opacity_map_special_index(level, 2, 0x00), -1);
+            assert_eq!(opacity_map_special_index(level, 2, 0xff), -2);
+
+            assert_eq!(opacity_map_special_index(level, 4, 0x00), -1);
+            assert_eq!(opacity_map_special_index(level, 4, 0x55), -2);
+            assert_eq!(opacity_map_special_index(level, 4, 0xaa), -3);
+            assert_eq!(opacity_map_special_index(level, 4, 0xff), -4);
+        }
+    }
 }

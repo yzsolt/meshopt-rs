@@ -2566,7 +2566,7 @@ bitflags! {
         /// Experimental: Allow collapses across attribute discontinuities, except for vertices that are tagged with [`SimplificationVertexFlags::SimplifyVertexProtect`] in `vertex_lock`.
         const SimplifyPermissive = 1 << 5;
 
-        /// Experimental: Produce more regular triangle sizes and shapes during simplification, at a small cost to geometric and attribute quality.
+        /// Produce more regular triangle sizes and shapes during simplification, at a small cost to geometric and attribute quality.
         const SimplifyRegularizeLight = 1 << 6;
     }
 }
@@ -2581,7 +2581,7 @@ bitflags! {
         /// Protect attribute discontinuity at this vertex; must be used together with [`SimplificationOptions::SimplifyPermissive`] option.
         const SimplifyVertexProtect = 1 << 1;
 
-        /// Experimental: Increase priority for this vertex, making it more likely that it's preserved during simplification.
+        /// Increase priority for this vertex, making it more likely that it's preserved during simplification.
         const SimplifyVertexPriority = 1 << 2;
     }
 }
@@ -2598,8 +2598,8 @@ bitflags! {
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements (**not** `target_index_count`)!
-/// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
-/// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
+/// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation (unless absolute error option is used)
+/// * `result_error`: can be None; when it's not None, it will contain the resulting (relative/absolute) error after simplification
 pub fn simplify<V>(
     destination: &mut [u32],
     indices: &[u32],
@@ -2644,8 +2644,8 @@ where
 /// * `ATTR_COUNT`: must be <= 32
 /// * `attribute_weights`: the weights determine relative priority of attributes between each other and wrt position
 /// * `vertex_lock`: when `Some`, it should have a value for each vertex composed of [`SimplificationVertexFlags`]
-/// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
-/// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
+/// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation (unless absolute error option is used)
+/// * `result_error`: can be None; when it's not None, it will contain the resulting (relative/absolute) error after simplification
 #[allow(clippy::too_many_arguments)]
 pub fn simplify_with_attributes<V, const ATTR_COUNT: usize>(
     destination: &mut [u32],
@@ -2693,8 +2693,8 @@ where
 /// * `ATTR_COUNT`: must be <= 32
 /// * `attribute_weights`: the weights determine relative priority of attributes between each other and wrt position
 /// * `vertex_lock`: when `Some`, it should have a value for each vertex composed of [`SimplificationVertexFlags`]
-/// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
-/// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
+/// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation (unless absolute error option is used)
+/// * `result_error`: can be None; when it's not None, it will contain the resulting (relative/absolute) error after simplification
 #[allow(clippy::too_many_arguments)]
 pub fn simplify_with_update<V, const ATTR_COUNT: usize>(
     indices: &mut [u32],
@@ -3172,6 +3172,7 @@ where
 {
     assert!(indices.len().is_multiple_of(3));
     assert!(target_index_count <= indices.len());
+    assert!(target_error >= 0.0);
 
     // we expect to get ~2 triangles/vertex in the output
     let target_cell_count = target_index_count / 6;
@@ -3416,7 +3417,7 @@ where
     let mut min_vertices = 0;
     let mut max_vertices = vertices.len();
 
-    // instead of starting in the middle, let's guess as to what the answer might be! triangle count usually grows as a square of grid size...
+    // instead of starting in the middle, let's guess as to what the answer might be! surface point count usually grows as a square of grid size...
     let mut next_grid_size = ((target_cell_count as f32).sqrt() + 0.5) as i32;
 
     for pass in 0..10 + INTERPOLATION_PASSES {

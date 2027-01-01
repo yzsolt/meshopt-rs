@@ -556,7 +556,7 @@ fn optimize_meshlet_inner(meshlet_vertices: &mut [u32], meshlet_triangles: &mut 
                 let mut needbc = false;
                 let mut needca = false;
 
-                for j in (i + 1)..triangle_count.min(i + 4) {
+                for j in (i + 1)..triangle_count.min(i + CACHE_CUTOFF as usize + 1) {
                     let oa = indices[j * 3 + 0];
                     let ob = indices[j * 3 + 1];
                     let oc = indices[j * 3 + 2];
@@ -572,6 +572,9 @@ fn optimize_meshlet_inner(meshlet_vertices: &mut [u32], meshlet_triangles: &mut 
                     (a, b, c) = (b, c, a);
                 } else if needab && !needca {
                     // abc -> cab
+                    (a, b, c) = (c, a, b);
+                } else if !needab && needbc && !needca {
+                    // abc -> cab: put bc at most recent FIFO position
                     (a, b, c) = (c, a, b);
                 }
             }
@@ -618,28 +621,26 @@ pub fn optimize_meshlet(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u
     optimize_meshlet_inner(meshlet_vertices, meshlet_triangles, 0);
 }
 
-/// Experimental: Reorders meshlet vertices and triangles to maximize locality, with higher levels resulting in smaller compressed size at the cost of optimization time.
+/// Reorders meshlet vertices and triangles to maximize locality, with higher levels resulting in smaller compressed size at the cost of optimization time.
 ///
 /// At level 0 the result is equivalent to [optimize_meshlet]; levels >= 1 may rotate triangle corners to improve compression (which can change provoking vertex and affect opacity micromap data).
 ///
 /// # Arguments
 ///
 /// * `level`: should be in the range `0..=9` with 0 equivalent to [optimize_meshlet] and 9 being the slowest; the sweet spot for compression ratio is around 3
-#[cfg(feature = "experimental")]
 pub fn optimize_meshlet_level(meshlet_vertices: &mut [u32], meshlet_triangles: &mut [u8], level: u32) {
     optimize_meshlet_inner(meshlet_vertices, meshlet_triangles, level);
 }
 
-/// Experimental: Extracts meshlet-local vertex and triangle indices from absolute cluster indices.
+/// Extracts meshlet-local vertex and triangle indices from absolute cluster indices.
 ///
 /// Fills `triangles` and `vertices` such that `vertices[triangles[i]] == indices[i]`, and returns the number of unique vertices.
 ///
 /// # Arguments
 ///
-/// * `vertices`: must contain enough space for the unique vertices, worst case is 256 elements
-/// * `triangles`: must contain enough space for `indices.len()` elements
+/// * `vertices`: must contain enough space for the resulting references (up to 256 elements)
+/// * `triangles`: must contain enough space for local indices (`indices.len()` elements)
 /// * `indices`: should have at most 256 unique vertex indices, `indices.len() / 3` must not exceed implementation limits (<= 512)
-#[cfg(feature = "experimental")]
 pub fn extract_meshlet_indices(vertices: &mut [u32], triangles: &mut [u8], indices: &[u32]) -> usize {
     assert!(indices.len().is_multiple_of(3));
     assert!(indices.len() / 3 <= MESHLET_MAX_TRIANGLES);
@@ -691,7 +692,6 @@ pub fn extract_meshlet_indices(vertices: &mut [u32], triangles: &mut [u8], indic
 mod test {
     use super::*;
 
-    #[cfg(feature = "experimental")]
     #[test]
     fn test_extract_meshlet() {
         // 15 and 1039 collide in low 10 bits

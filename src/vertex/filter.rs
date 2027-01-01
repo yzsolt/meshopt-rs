@@ -180,6 +180,7 @@ pub fn decode_filter_color_16<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) 
 macro_rules! encode_filter_oct_scalar_impl {
     ($data_type:ty, $signed_data_type:ty, $bits: expr, $data:expr, $dest:expr) => {
         assert!((2..=16).contains(&$bits));
+        assert!(std::mem::size_of::<$data_type>() == 2 || $bits <= 8);
 
         const STRIDE: usize = std::mem::size_of::<$data_type>() * 4;
         const BYTE_BITS: u32 = (STRIDE * 2) as u32;
@@ -220,7 +221,7 @@ macro_rules! encode_filter_oct_scalar_impl {
     };
 }
 
-/// Encodes unit vectors with K-bit (2 <= K <= 16) signed X/Y as an output.
+/// Encodes unit vectors with K-bit (2 <= K <= 8) signed X/Y as an output.
 ///
 /// Each component is stored as an 8-bit normalized integer. Z will store 1.0, W is preserved as is.
 pub fn encode_filter_oct_8<'a>(
@@ -244,7 +245,7 @@ pub fn encode_filter_oct_16<'a>(
 
 /// Encodes unit quaternions with K-bit (4 <= K <= 16) component encoding.
 ///
-/// Each component is stored as an 16-bit integer.
+/// Each component is stored as a 16-bit integer.
 pub fn encode_filter_quat<'a>(
     destination: impl Iterator<Item = &'a mut [u16; 4]>,
     bits: u32,
@@ -275,12 +276,9 @@ pub fn encode_filter_quat<'a>(
 // optimized variant of frexp
 fn optlog2(v: f32) -> i32 {
     let u = v.to_bits();
-    // +1 accounts for implicit 1. in mantissa; denormalized numbers will end up clamped to min_exp by calling code
-    if v == 0.0 {
-        0
-    } else {
-        ((u >> 23) & 0xff) as i32 - 127 + 1
-    }
+    // +1 accounts for implicit 1. in mantissa; zero and denormalized numbers will end up clamped to min_exp by calling code
+    // this is important for shared exponent modes, as a zero component should not inflate the shared exponent
+    ((u >> 23) & 0xff) as i32 - 127 + 1
 }
 
 // optimized variant of ldexp
@@ -303,7 +301,7 @@ pub enum EncodeExpMode {
 
 /// Encodes arbitrary (finite) floating-point data with 8-bit exponent and K-bit integer mantissa (1 <= K <= 24).
 ///
-/// Exponent can be shared between all components of a given vector as defined by `N` or all values of a given component.
+/// Exponent can be shared between all components of a given vector as defined by `N` (<= 64) or all values of a given component.
 pub fn encode_filter_exp<'a, const N: usize>(
     destination: impl Iterator<Item = &'a mut [u32; N]>,
     bits: u32,
@@ -314,7 +312,9 @@ pub fn encode_filter_exp<'a, const N: usize>(
     assert!((1..=64).contains(&N));
 
     const MIN_EXP: i32 = -100;
-    let mut component_exp = [MIN_EXP; N];
+
+    // used to track maximum exponent for EncodeExpMode::SharedComponent and zero exponent reuse for EncodeExpMode::Separate
+    let mut component_exp = [if mode == EncodeExpMode::Separate { 0 } else { MIN_EXP }; N];
 
     if mode == EncodeExpMode::SharedComponent {
         for v in data.clone() {
@@ -340,7 +340,11 @@ pub fn encode_filter_exp<'a, const N: usize>(
             EncodeExpMode::Separate => {
                 for (c, ce) in v.iter().zip(component_exp.iter_mut()) {
                     let e = optlog2(*c);
-                    *ce = MIN_EXP.max(e);
+
+                    // zero values inherit the last encoded exponent to keep the encoded data more compressible
+                    if *c != 0.0 {
+                        *ce = MIN_EXP.max(e);
+                    }
                 }
             }
             EncodeExpMode::Clamped => {
@@ -376,6 +380,7 @@ pub fn encode_filter_exp<'a, const N: usize>(
 macro_rules! encode_filter_color_scalar_impl {
     ($data_type:ty, $bits: expr, $data:expr, $dest:expr) => {
         assert!((2..=16).contains(&$bits));
+        assert!(std::mem::size_of::<$data_type>() == 2 || $bits <= 8);
 
         for (c, dest) in $data.zip($dest) {
             let fr = quantize_unorm(c[0], $bits as i32);
@@ -402,7 +407,7 @@ macro_rules! encode_filter_color_scalar_impl {
     };
 }
 
-/// Encodes RGBA color data by converting RGB to YCoCg color space with K-bit (2 <= K <= 16) component encoding; A is stored using K-1 bits.
+/// Encodes RGBA color data by converting RGB to YCoCg color space with K-bit (2 <= K <= 8) component encoding; A is stored using K-1 bits.
 ///
 /// Each component is stored as an 8-bit integer.
 pub fn encode_filter_color_8<'a>(
@@ -699,6 +704,39 @@ mod test {
         decode_filter_exp(decoded.iter_mut().flatten());
 
         assert!(decoded.iter().flatten().all(|d| f32::from_bits(*d) == 0.0));
+    }
+
+    #[test]
+    fn test_encode_filter_exp_zero_shared() {
+        const DATA: [[f32; 2]; 2] = [[0.0, 0.1], [-0.025, -0.0]];
+
+        // shared exponents (vector)
+        const EXPECTED1: [[u32; 2]; 2] = [[0xef000000, 0xef003333], [0xedffcccd, 0xed000000]];
+
+        // shared exponents (component)
+        const EXPECTED2: [[u32; 2]; 2] = [[0xed000000, 0xef003333], [0xedffcccd, 0xef000000]];
+
+        let mut encoded1 = [[0u32; 2]; 2];
+        encode_filter_exp::<2>(encoded1.iter_mut(), 15, DATA.iter(), EncodeExpMode::SharedVector);
+
+        let mut encoded2 = [[0u32; 2]; 2];
+        encode_filter_exp::<2>(encoded2.iter_mut(), 15, DATA.iter(), EncodeExpMode::SharedComponent);
+
+        assert_eq!(encoded1, EXPECTED1);
+        assert_eq!(encoded2, EXPECTED2);
+
+        for mut decoded in [encoded1, encoded2] {
+            decode_filter_exp(decoded.iter_mut().flatten());
+
+            let decoded = decoded.map(|v| v.map(f32::from_bits));
+
+            for (decoded, data) in decoded.iter().flatten().zip(DATA.iter().flatten()) {
+                assert!((decoded - data).abs() < 1e-5);
+            }
+
+            // zeroes should be preserved exactly
+            assert!(decoded[0][0] == 0.0 && decoded[1][1] == 0.0);
+        }
     }
 
     #[test]

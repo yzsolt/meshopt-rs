@@ -151,7 +151,7 @@ where
 {
     let (minv, extent) = calc_pos_extents(vertices.iter().map(|v| v.pos()));
 
-    let scale = VIEWPORT as f32 / extent;
+    let scale = if extent == 0.0 { 0.0 } else { VIEWPORT as f32 / extent };
 
     for (i, index) in indices.iter().enumerate() {
         let index = *index as usize;

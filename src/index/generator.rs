@@ -10,6 +10,8 @@ use crate::vertex::Vertex;
 use crate::{INVALID_INDEX, Stream};
 
 use std::collections::HashMap;
+#[cfg(feature = "experimental")]
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
@@ -287,6 +289,99 @@ pub fn remap_index_buffer(indices: &mut [u32], remap: &[u32]) {
 
         *v = remap[*v as usize];
     }
+}
+
+#[cfg(feature = "experimental")]
+#[derive(PartialEq, Eq)]
+struct TriangleKey {
+    a: u32,
+    b: u32,
+    c: u32,
+}
+
+#[cfg(feature = "experimental")]
+impl Hash for TriangleKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Optimized Spatial Hashing for Collision Detection of Deformable Objects
+        state.write_u32(self.a.wrapping_mul(73856093) ^ self.b.wrapping_mul(19349663) ^ self.c.wrapping_mul(83492791));
+    }
+}
+
+#[cfg(feature = "experimental")]
+fn filter_index_buffer_inner(destination: &mut [u32], indices: &[u32], remap: &[u32]) -> usize {
+    let face_count = indices.len() / 3;
+
+    let mut table = HashSet::with_capacity_and_hasher(face_count, BuildNoopHasher::default());
+
+    let mut write = 0;
+
+    for abc in indices.as_chunks::<3>().0 {
+        let [mut ra, mut rb, mut rc] = abc.map(|v| remap[v as usize]);
+
+        // degenerate triangle
+        if ra == rb || ra == rc || rb == rc {
+            continue;
+        }
+
+        // canonicalize triangle wrt winding preserving rotation
+        if rb < ra && rb < rc {
+            // abc -> bca
+            (ra, rb, rc) = (rb, rc, ra);
+        } else if rc < ra && rc < rb {
+            // abc -> cab
+            (ra, rb, rc) = (rc, ra, rb);
+        }
+
+        // duplicate triangle
+        if !table.insert(TriangleKey { a: ra, b: rb, c: rc }) {
+            continue;
+        }
+
+        destination[write..write + 3].copy_from_slice(abc);
+        write += 3;
+    }
+
+    write
+}
+
+/// Experimental: Filters out redundant triangles from the index buffer and returns the number of remaining indices.
+///
+/// Triangles are considered redundant if they are degenerate (two vertices have the same vertex key) or duplicate (matching triangle was present earlier).
+/// All `Stream::subset` bytes of every vertex are compared for equality; typically the subset should cover the position attribute.
+///
+/// Note that duplicate triangles with opposite windings are preserved, as they may be needed for double-sided rendering.
+///
+/// # Arguments
+///
+/// * `destination`: must contain enough space for the resulting index buffer (`indices.len()` elements)
+#[cfg(feature = "experimental")]
+pub fn filter_index_buffer(destination: &mut [u32], indices: &[u32], vertices: &Stream) -> usize {
+    assert!(indices.len().is_multiple_of(3));
+
+    let mut remap = vec![0u32; vertices.len()];
+    generate_vertex_remap(&mut remap, Some(indices), vertices);
+
+    filter_index_buffer_inner(destination, indices, &remap)
+}
+
+/// Experimental: Filters out redundant triangles from the index buffer and returns the number of remaining indices.
+///
+/// Triangles are considered redundant if they are degenerate (two vertices have the same vertex key) or duplicate (matching triangle was present earlier).
+/// All `Stream::subset` bytes in specified streams are compared for equality; streams should include attributes relevant for position transform (e.g. bone influences).
+///
+/// Note that duplicate triangles with opposite windings are preserved, as they may be needed for double-sided rendering.
+///
+/// # Arguments
+///
+/// * `destination`: must contain enough space for the resulting index buffer (`indices.len()` elements)
+#[cfg(feature = "experimental")]
+pub fn filter_index_buffer_multi(destination: &mut [u32], indices: &[u32], streams: &[Stream]) -> usize {
+    assert!(indices.len().is_multiple_of(3));
+
+    let mut remap = vec![0u32; streams[0].len()];
+    generate_vertex_remap_multi(&mut remap, Some(indices), streams);
+
+    filter_index_buffer_inner(destination, indices, &remap)
 }
 
 fn generate_shadow_index_buffer_inner<Vertex, Lookup>(
@@ -696,6 +791,39 @@ mod test {
         ];
 
         assert_eq!(tessib, expected);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn test_filter_triangles() {
+        // v0/v3 match fully; v0/v4 match on prefix only
+        const VB: [[u32; 3]; 5] = [[1, 0, 10], [2, 0, 20], [3, 0, 30], [1, 1, 10], [1, 1, 99]];
+
+        #[rustfmt::skip]
+        const IB: [u32; 15] = [
+            0, 1, 2,
+            3, 1, 2, // dup of (0,1,2)
+            4, 1, 2, // dup prefix
+            2, 1, 0, // opposite winding of (0,1,2)
+            0, 4, 1, // degen prefix
+        ];
+
+        // prefix only: vertex key is first 4 bytes
+        let mut sib = [0; IB.len()];
+        let slen = filter_index_buffer(&mut sib, &IB, &Stream::from_slice_with_subset(&VB, 0..4));
+
+        assert_eq!(sib[..slen], [0, 1, 2, 2, 1, 0]);
+
+        // prefix+suffix: vertex key is first 4 and last 4 bytes
+        let streams = [
+            Stream::from_slice_with_subset(&VB, 0..4),
+            Stream::from_slice_with_subset(&VB, 8..12),
+        ];
+
+        let mut mib = [0; IB.len()];
+        let mlen = filter_index_buffer_multi(&mut mib, &IB, &streams);
+
+        assert_eq!(mib[..mlen], [0, 1, 2, 4, 1, 2, 2, 1, 0, 0, 4, 1]);
     }
 
     #[test]
