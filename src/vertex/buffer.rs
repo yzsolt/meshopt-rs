@@ -1,5 +1,13 @@
 //! Vertex buffer encoding and decoding
 
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+mod simd;
+
 use crate::util::{as_bytes, as_mut_bytes, read_byte, write_byte, write_exact};
 
 use std::io::Read;
@@ -748,6 +756,32 @@ fn decode_vertex_block(
     Ok(())
 }
 
+type DecodeVertexBlock = unsafe fn(
+    data: &mut &[u8],
+    vertex_data: &mut [u8],
+    vertex_count: usize,
+    vertex_size: usize,
+    last_vertex: &mut [u8; 256],
+    channels: &[u8],
+    version: u8,
+    transposed: &mut [u8; VERTEX_BLOCK_SIZE_BYTES],
+) -> Result<(), DecodeError>;
+
+/// Returns the fastest decoder that the CPU supports.
+fn get_decode_vertex_block() -> DecodeVertexBlock {
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    if simd::is_supported() {
+        return simd::decode_vertex_block_simd;
+    }
+
+    decode_vertex_block
+}
+
 /// Encodes vertex data into an array of bytes that is generally smaller and compresses better compared to original.
 ///
 /// Returns encoded data size on success, `None` on error; the only error condition is if buffer doesn't have enough space.
@@ -951,14 +985,34 @@ pub fn decode_vertex_version(buffer: &[u8]) -> Result<VertexEncodingVersion, Dec
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the resulting vertex buffer (vertex_count * vertex_size bytes)
-pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], mut buffer: &[u8]) -> Result<(), DecodeError> {
+pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], buffer: &[u8]) -> Result<(), DecodeError> {
     let vertex_size = std::mem::size_of::<Vertex>();
     let vertex_count = destination.len();
 
+    // SAFETY: the returned decoder is supported by the CPU
+    unsafe {
+        decode_vertex_buffer_inner(
+            as_mut_bytes(destination),
+            vertex_count,
+            vertex_size,
+            buffer,
+            get_decode_vertex_block(),
+        )
+    }
+}
+
+/// # Safety
+///
+/// The CPU must support the instructions used by `decode`.
+unsafe fn decode_vertex_buffer_inner(
+    vertex_data: &mut [u8],
+    vertex_count: usize,
+    vertex_size: usize,
+    mut buffer: &[u8],
+    decode: DecodeVertexBlock,
+) -> Result<(), DecodeError> {
     assert!((1..=256).contains(&vertex_size));
     assert!(vertex_size.is_multiple_of(4));
-
-    let vertex_data = as_mut_bytes(destination);
 
     if buffer.len() < 1 {
         return Err(DecodeError::UnexpectedEof);
@@ -1005,16 +1059,19 @@ pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], mut buffer: &[u8
             vertex_count - vertex_offset
         };
 
-        decode_vertex_block(
-            data,
-            &mut vertex_data[vertex_offset * vertex_size..],
-            block_size,
-            vertex_size,
-            &mut last_vertex,
-            channels,
-            version,
-            &mut transposed,
-        )?;
+        // SAFETY: ensured by the caller
+        unsafe {
+            decode(
+                data,
+                &mut vertex_data[vertex_offset * vertex_size..],
+                block_size,
+                vertex_size,
+                &mut last_vertex,
+                channels,
+                version,
+                &mut transposed,
+            )?;
+        }
 
         vertex_offset += block_size;
     }
@@ -1031,6 +1088,33 @@ mod test {
     use rstest::rstest;
 
     use super::*;
+
+    /// Decodes with both the scalar and the fastest supported decoder, and makes sure that they agree.
+    fn decode_vertex_buffer<Vertex: Copy>(destination: &mut [Vertex], buffer: &[u8]) -> Result<(), DecodeError> {
+        let vertex_size = std::mem::size_of::<Vertex>();
+        let vertex_count = destination.len();
+
+        let mut scalar = destination.to_vec();
+        // SAFETY: the scalar decoder is always supported
+        let scalar_result = unsafe {
+            decode_vertex_buffer_inner(
+                as_mut_bytes(&mut scalar),
+                vertex_count,
+                vertex_size,
+                buffer,
+                decode_vertex_block,
+            )
+        };
+
+        let result = super::decode_vertex_buffer(destination, buffer);
+
+        assert_eq!(result.is_ok(), scalar_result.is_ok());
+        if result.is_ok() {
+            assert!(as_bytes(destination) == as_bytes(&scalar));
+        }
+
+        result
+    }
 
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     #[repr(C)]
@@ -1494,5 +1578,55 @@ mod test {
             decode_vertex_version(b"\xb1"),
             Err(DecodeError::InvalidHeader)
         ));
+    }
+
+    #[rstest]
+    fn test_decode_vertex_random(
+        #[values(VertexEncodingVersion::V0, VertexEncodingVersion::V1)] version: VertexEncodingVersion,
+        #[values(0, 1, 2, 3)] level: u32,
+        #[values(1, 15, 16, 17, 63, 64, 65, 250, 256, 700)] vertex_count: usize,
+    ) {
+        let mut state = 1u32;
+        let mut random = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state >> 16
+        };
+
+        // deltas of each word have a different magnitude, with occasional outliers, to cover every group type
+        let mut vertices = vec![[0u32; 12]; vertex_count];
+        let mut last = [0u32; 12];
+
+        for v in &mut vertices {
+            for (k, l) in last.iter_mut().enumerate() {
+                let bits = if random() % 16 == 0 { 15 } else { k as u32 };
+                let d = random() & ((1 << bits) - 1);
+
+                *l = match k % 3 {
+                    0 => l.wrapping_add(d.wrapping_mul(0x01010101)),
+                    1 => l.wrapping_sub(d.wrapping_mul(0x00010001)),
+                    _ => *l ^ (d << 7),
+                };
+            }
+
+            *v = last;
+        }
+
+        let mut buffer = vec![0; encode_vertex_buffer_bound(vertex_count, std::mem::size_of::<[u32; 12]>())];
+        let size = encode_vertex_buffer_level(&mut buffer, &vertices, version, level).unwrap();
+        buffer.truncate(size);
+
+        let mut decoded = vec![[0u32; 12]; vertex_count];
+        assert!(decode_vertex_buffer(&mut decoded, &buffer).is_ok());
+        assert!(decoded == vertices);
+
+        // corrupted data may decode to garbage or fail, but must not panic
+        for _ in 0..20 {
+            let mut corrupted = buffer.clone();
+            for _ in 0..3 {
+                corrupted[1 + random() as usize % (size - 1)] = random() as u8;
+            }
+
+            let _ = super::decode_vertex_buffer(&mut decoded, &corrupted);
+        }
     }
 }
