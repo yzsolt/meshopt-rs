@@ -52,7 +52,15 @@ pub fn encode_index_sequence(buffer: &mut [u8], indices: &[u32], version: IndexE
         let v = (d << 1) ^ (((d as i32) >> 31) as u32);
 
         // note: low bit encodes the index of the last baseline which will be used for reconstruction
-        encode_v_byte(&mut data, (v << 1) | (current as u32));
+        let v = (v << 1) | (current as u32);
+
+        // fast path: single byte
+        if v < 128 {
+            data[0] = v as u8;
+            data = &mut data[1..];
+        } else {
+            encode_v_byte(&mut data, v);
+        }
 
         // update last for the next iteration that uses it
         last[current] = *index;

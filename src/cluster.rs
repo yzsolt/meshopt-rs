@@ -1047,7 +1047,7 @@ fn get_neighbor_triangle(
             let b = *b as usize;
             let c = *c as usize;
 
-            let extra = [used[a], used[b], used[c]].iter().filter(|v| **v == UNUSED).count();
+            let extra = (used[a] < 0) as usize + (used[b] < 0) as usize + (used[c] < 0) as usize;
             assert!(extra <= 2);
 
             let priority = if extra == 0 {

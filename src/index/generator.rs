@@ -6,7 +6,7 @@
 // John Hable. Variable Rate Shading with Visibility Buffer Rendering. 2024
 
 use crate::INVALID_INDEX;
-use crate::hash::BuildNoopHasher;
+use crate::hash::{BuildNoopHasher, NoopHasher, hash_buckets, hash_lookup};
 use crate::vertex::{VertexAttribSource, VertexKey};
 
 use std::collections::HashMap;
@@ -54,7 +54,8 @@ impl Hasher for VertexHasher {
     }
 
     fn finish(&self) -> u64 {
-        self.state as u64
+        // `HashMap` picks the bucket using the low bits, and filters entries by the top 7 bits, so both have to be filled
+        ((self.state as u64) << 32) | self.state as u64
     }
 }
 
@@ -102,7 +103,7 @@ where
 
     destination.fill(INVALID_INDEX);
 
-    let mut table = HashMap::with_capacity_and_hasher(vertex_count, BuildVertexHasher::default());
+    let mut table = vec![INVALID_INDEX; hash_buckets(vertex_count)];
 
     let mut next_vertex = 0;
 
@@ -114,17 +115,15 @@ where
         assert!(index < vertex_count);
 
         if destination[index] == INVALID_INDEX {
-            match table.entry(lookup(index)) {
-                Entry::Occupied(entry) => {
-                    let value = *entry.get();
-                    assert!(destination[value] != INVALID_INDEX);
-                    destination[index] = destination[value];
-                }
-                Entry::Vacant(entry) => {
-                    entry.insert(index);
-                    destination[index] = next_vertex as u32;
-                    next_vertex += 1;
-                }
+            let entry = hash_lookup::<VertexHasher, _>(&mut table, &lookup(index), |i| lookup(i as usize));
+
+            if *entry == INVALID_INDEX {
+                *entry = index as u32;
+                destination[index] = next_vertex as u32;
+                next_vertex += 1;
+            } else {
+                assert!(destination[*entry as usize] != INVALID_INDEX);
+                destination[index] = destination[*entry as usize];
             }
         }
     }
@@ -625,16 +624,22 @@ where
 
     let callback = |_, _| true;
 
-    let mut table = HashMap::with_capacity_and_hasher(vertex_count, BuildNoopHasher::default());
+    let mut table = vec![INVALID_INDEX; hash_buckets(vertex_count)];
+
+    let lookup = |index| CustomVertex {
+        positions,
+        callback: &callback,
+        index,
+    };
 
     for index in 0..vertex_count {
-        let vertex = CustomVertex {
-            positions,
-            callback: &callback,
-            index,
-        };
+        let entry = hash_lookup::<NoopHasher, _>(&mut table, &lookup(index), |i| lookup(i as usize));
 
-        destination[index] = *table.entry(vertex).or_insert(index as u32);
+        if *entry == INVALID_INDEX {
+            *entry = index as u32;
+        }
+
+        destination[index] = *entry;
     }
 }
 
