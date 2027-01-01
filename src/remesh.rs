@@ -360,8 +360,9 @@ fn voxelize<P>(
             sr = 1.0 / samples as f32;
         }
 
-        for u in 0..=samples {
-            for v in 0..=samples - u {
+        // note: inclusive ranges are noticeably slower here
+        for u in 0..samples + 1 {
+            for v in 0..samples - u + 1 {
                 let su = u as f32 * sr;
                 let sv = v as f32 * sr;
                 let px = sx + su * ex + sv * fx;
