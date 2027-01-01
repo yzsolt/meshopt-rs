@@ -239,8 +239,8 @@ enum VertexKind {
     Manifold, // not on an attribute seam, not on any boundary
     Border,   // not on an attribute seam, has exactly two open edges
     Seam,     // on an attribute seam with exactly two attribute seam edges
-    #[allow(unused)]
-    Complex, // none of the above; these vertices can move as long as all wedges move to the target vertex
+    Complex,  // none of the above; these vertices can move as long as all wedges move to the target vertex
+    Fringe,   // complex vertex on a geometric border; can only move to another fringe vertex
     Locked,   // none of the above; these vertices can't move
 }
 
@@ -251,24 +251,27 @@ impl VertexKind {
             VertexKind::Border => 1,
             VertexKind::Seam => 2,
             VertexKind::Complex => 3,
-            VertexKind::Locked => 4,
+            VertexKind::Fringe => 4,
+            VertexKind::Locked => 5,
         }
     }
 }
 
-const KIND_COUNT: usize = 5;
+const KIND_COUNT: usize = 6;
 
 // manifold vertices can collapse onto anything
 // border/seam vertices can collapse onto border/seam respectively, or locked
 // complex vertices can collapse onto complex/locked
+// fringe vertices can only collapse onto fringe vertices; border, manifold and complex vertices can collapse onto them
 // a rule of thumb is that collapsing kind A into kind B preserves the kind B in the target vertex
 // for example, while we could collapse Complex into Manifold, this would mean the target vertex isn't Manifold anymore
 const CAN_COLLAPSE: [[bool; KIND_COUNT]; KIND_COUNT] = [
-    [true, true, true, true, true],
-    [false, true, false, false, true],
-    [false, false, true, false, true],
-    [false, false, false, true, true],
-    [false, false, false, false, false],
+    [true, true, true, true, true, true],
+    [false, true, false, false, true, true],
+    [false, false, true, false, false, true],
+    [false, false, false, true, true, true],
+    [false, false, false, false, true, false],
+    [false, false, false, false, false, false],
 ];
 
 // if a vertex is manifold or seam, adjoining edges are guaranteed to have an opposite edge
@@ -277,11 +280,12 @@ const CAN_COLLAPSE: [[bool; KIND_COUNT]; KIND_COUNT] = [
 // while many complex collapses have the opposite edge, since complex vertices collapse to the
 // same wedge, keeping opposite edges separate improves the quality by considering both targets
 const HAS_OPPOSITE: [[bool; KIND_COUNT]; KIND_COUNT] = [
-    [true, true, true, true, true],
-    [true, false, true, false, false],
-    [true, true, true, false, true],
-    [true, false, false, false, false],
-    [true, false, true, false, false],
+    [true, true, true, true, true, true],
+    [true, false, true, false, false, false],
+    [true, true, true, false, false, true],
+    [true, false, false, false, false, false],
+    [true, false, false, false, false, false],
+    [true, false, true, false, false, false],
 ];
 
 fn has_edge(adjacency: &EdgeAdjacency, a: u32, b: u32) -> bool {
@@ -368,9 +372,6 @@ fn classify_vertices(
         }
     }
 
-    #[cfg(feature = "trace")]
-    let mut stats = [0usize; 4];
-
     for i in 0..vertex_count {
         if remap[i] == i as u32 {
             if wedge[i] == i as u32 {
@@ -396,11 +397,6 @@ fn classify_vertices(
                     result[i] = VertexKind::Border;
                 } else {
                     result[i] = VertexKind::Locked;
-
-                    #[cfg(feature = "trace")]
-                    {
-                        stats[0] += 1;
-                    }
                 }
             } else if wedge[wedge[i] as usize] == i as u32 {
                 // attribute seam; need to distinguish between Seam and Locked
@@ -419,36 +415,18 @@ fn classify_vertices(
                     && openiw != w
                     && openow != INVALID_INDEX as usize
                     && openow != w
+                    && remap[openiv] == remap[openow]
+                    && remap[openov] == remap[openiw]
+                    && remap[openiv] != remap[openov]
                 {
-                    if remap[openiv] == remap[openow]
-                        && remap[openov] == remap[openiw]
-                        && remap[openiv] != remap[openov]
-                    {
-                        result[i] = VertexKind::Seam;
-                    } else {
-                        result[i] = VertexKind::Locked;
-
-                        #[cfg(feature = "trace")]
-                        {
-                            stats[1] += 1;
-                        }
-                    }
+                    result[i] = VertexKind::Seam;
                 } else {
+                    // mismatched seam endpoints or disconnected seam; we don't have classification available
                     result[i] = VertexKind::Locked;
-
-                    #[cfg(feature = "trace")]
-                    {
-                        stats[2] += 1;
-                    }
                 }
             } else {
                 // more than one vertex maps to this one; we don't have classification available
                 result[i] = VertexKind::Locked;
-
-                #[cfg(feature = "trace")]
-                {
-                    stats[3] += 1;
-                }
             }
         } else {
             assert!(remap[i] < i as u32);
@@ -466,10 +444,10 @@ fn classify_vertices(
                     continue;
                 }
 
-                let mut protect = false;
+                let mut v = i;
 
                 // vertex_lock may protect any wedge, not just the primary vertex, so we switch to complex only if no wedges are protected
-                let mut v = i;
+                let mut protect = false;
 
                 loop {
                     let rv = sparse_remap.map_or(v, |sparse_remap| sparse_remap[v] as usize);
@@ -482,13 +460,15 @@ fn classify_vertices(
                     }
                 }
 
-                // protect if any adjoining edge doesn't have an opposite edge (indicating vertex is on the border)
+                // check if any adjoining edge doesn't have an opposite edge (indicating vertex is on the border)
+                let mut border = false;
+
                 loop {
                     let start = adjacency.offsets[v] as usize;
                     let end = adjacency.offsets[v + 1] as usize;
 
                     for edge in &adjacency.data[start..end] {
-                        protect |= !has_edge_remap(adjacency, edge.next, v as u32, remap, wedge);
+                        border |= !has_edge_remap(adjacency, edge.next, v as u32, remap, wedge);
                     }
 
                     v = wedge[v] as usize;
@@ -498,8 +478,13 @@ fn classify_vertices(
                     }
                 }
 
+                // border vertices with attribute discontinuities can only collapse along the border, so they need a separate tagging
                 if !protect {
-                    result[i] = VertexKind::Complex;
+                    result[i] = if border {
+                        VertexKind::Fringe
+                    } else {
+                        VertexKind::Complex
+                    };
                 }
             }
         }
@@ -524,17 +509,11 @@ fn classify_vertices(
 
     if options.contains(SimplificationOptions::SimplifyLockBorder) {
         for r in &mut result[0..vertex_count] {
-            if *r == VertexKind::Border {
+            if *r == VertexKind::Border || *r == VertexKind::Fringe {
                 *r = VertexKind::Locked;
             }
         }
     }
-
-    #[cfg(feature = "trace")]
-    println!(
-        "locked: many open edges {}, disconnected seam {}, many seam edges {}, many wedges {}",
-        stats[0], stats[1], stats[2], stats[3]
-    );
 }
 
 fn rescale_positions<V, const ATTR_COUNT: usize>(
@@ -932,28 +911,15 @@ impl Quadric {
     }
 
     pub fn eval(&self, v: &Vector3) -> f32 {
-        let mut rx = self.b0;
-        let mut ry = self.b1;
-        let mut rz = self.b2;
-
-        rx += self.a10 * v.y;
-        ry += self.a21 * v.z;
-        rz += self.a20 * v.x;
-
-        rx *= 2.0;
-        ry *= 2.0;
-        rz *= 2.0;
+        let mut rx = (self.b0 + self.a10 * v.y) * 2.0;
+        let mut ry = (self.b1 + self.a21 * v.z) * 2.0;
+        let mut rz = (self.b2 + self.a20 * v.x) * 2.0;
 
         rx += self.a00 * v.x;
         ry += self.a11 * v.y;
         rz += self.a22 * v.z;
 
-        let mut r = self.c;
-        r += rx * v.x;
-        r += ry * v.y;
-        r += rz * v.z;
-
-        r
+        self.c + rx * v.x + ry * v.y + rz * v.z
     }
 
     pub fn error(&self, v: &Vector3) -> f32 {
@@ -1193,14 +1159,25 @@ fn fill_edge_quadrics(
             let k0 = vertex_kind[i0];
             let k1 = vertex_kind[i1];
 
-            // check that either i0 or i1 are border/seam and are on the same edge loop
-            // note that we need to add the error even for edged that connect e.g. border & locked
-            // if we don't do that, the adjacent border->border edge won't have correct errors for corners
-            if k0 != VertexKind::Border && k0 != VertexKind::Seam && k1 != VertexKind::Border && k1 != VertexKind::Seam
+            // early out: manifold vertices never lie on a border
+            if k0 == VertexKind::Manifold || k1 == VertexKind::Manifold {
+                continue;
+            }
+
+            // one of the vertices must be border/seam/fringe; additional checks help validate the border
+            if k0 != VertexKind::Border
+                && k0 != VertexKind::Seam
+                && k0 != VertexKind::Fringe
+                && k1 != VertexKind::Border
+                && k1 != VertexKind::Seam
+                && k1 != VertexKind::Fringe
             {
                 continue;
             }
 
+            // if i0/i1 are border/seam we check if they are on the same edge loop
+            // note that we need to add the error even for edges that connect e.g. border & locked
+            // if we don't do that, the adjacent border->border edge won't have correct errors for corners
             if (k0 == VertexKind::Border || k0 == VertexKind::Seam) && loop_[i0] != i1 as u32 {
                 continue;
             }
@@ -1209,17 +1186,25 @@ fn fill_edge_quadrics(
                 continue;
             }
 
+            // fringe vertices don't have proper edge loops, so we need to add edge quadrics to fringe-fringe or fringe-locked edges
+            // note that border-fringe edges are still processed, guarded by the loop check above
+            if (k0 == VertexKind::Fringe || k1 == VertexKind::Fringe)
+                && (k0 == VertexKind::Complex || k1 == VertexKind::Complex)
+            {
+                continue;
+            }
+
             let i2 = i[NEXT[e + 1]] as usize;
 
             // we try hard to maintain border edge geometry; seam edges can move more freely
-            // due to topological restrictions on collapses, seam quadrics slightly improves collapse structure but aren't critical
+            // due to topological restrictions on collapses, seam quadrics slightly improve collapse structure but aren't critical
             const EDGE_WEIGHT_SEAM: f32 = 0.5; // applied twice due to opposite edges
             const EDGE_WEIGHT_BORDER: f32 = 10.0;
 
-            let edge_weight = if k0 == VertexKind::Border || k1 == VertexKind::Border {
-                EDGE_WEIGHT_BORDER
-            } else {
+            let edge_weight = if k0 == VertexKind::Seam || k1 == VertexKind::Seam {
                 EDGE_WEIGHT_SEAM
+            } else {
+                EDGE_WEIGHT_BORDER
             };
 
             let mut q = Quadric::from_triangle_edge(
@@ -1670,7 +1655,7 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                 };
             } else {
                 // complex edges can have multiple wedges, so we need to aggregate errors for all wedges based on the selected target
-                if vertex_kind[i0 as usize] == VertexKind::Complex {
+                if vertex_kind[i0 as usize] == VertexKind::Complex || vertex_kind[i0 as usize] == VertexKind::Fringe {
                     let mut v = wedge[i0 as usize];
 
                     while v != i0 {
@@ -1685,7 +1670,9 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                     }
                 }
 
-                if vertex_kind[i1 as usize] == VertexKind::Complex && bidi {
+                if (vertex_kind[i1 as usize] == VertexKind::Complex || vertex_kind[i1 as usize] == VertexKind::Fringe)
+                    && bidi
+                {
                     let mut v = wedge[i1 as usize];
 
                     while v != i1 {
@@ -1792,7 +1779,7 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
         }
 
         // we limit the error in each pass based on the error of optimal last collapse; since many collapses will be locked
-        // as they will share vertices with other successfull collapses, we need to increase the acceptable error by some factor
+        // as they will share vertices with other successful collapses, we need to increase the acceptable error by some factor
         let error_goal = if edge_collapse_goal < collapse_count {
             1.5 * collapses[collapse_order[edge_collapse_goal] as usize].u.error()
         } else {
@@ -1830,19 +1817,15 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
         assert_eq!(collapse_remap[r1] as usize, r1);
 
         match kind {
-            VertexKind::Complex => {
-                // remap all vertices in the complex to the target vertex
-                let mut v = i0;
+            VertexKind::Complex | VertexKind::Fringe => {
+                collapse_remap[i0] = i1 as u32;
 
-                loop {
-                    let t = get_complex_target(v as u32, i1 as u32, remap, loop_, loopback);
+                // remap all vertices in the complex to the target vertex, using the same ranking that we used to evaluate the collapses
+                let mut v = wedge[i0] as usize;
 
-                    collapse_remap[v] = t;
+                while v != i0 {
+                    collapse_remap[v] = get_complex_target(v as u32, i1 as u32, remap, loop_, loopback);
                     v = wedge[v] as usize;
-
-                    if v == i0 {
-                        break;
-                    }
                 }
             }
             VertexKind::Seam => {
@@ -1881,6 +1864,7 @@ fn perform_edge_collapses<const ATTR_COUNT: usize>(
         collapse_locked[r1] = true;
 
         // border edges collapse 1 triangle, other edges collapse 2 or more
+        // fringe edges often collapse 1 but may also collapse 2 because they don't respect loops, so we conservatively assume 2
         triangle_collapses += if kind == VertexKind::Border { 1 } else { 2 };
         edge_collapses += 1;
 
@@ -1965,10 +1949,7 @@ fn solve_positions<const ATTR_COUNT: usize>(
 
         // moving vertices on an attribute discontinuity may result in extrapolating UV outside of the chart bounds
         // moving vertices on a border requires a stronger edge quadric to preserve the border geometry
-        if vertex_kind[i] == VertexKind::Locked
-            || vertex_kind[i] == VertexKind::Seam
-            || vertex_kind[i] == VertexKind::Border
-        {
+        if vertex_kind[i] != VertexKind::Manifold && vertex_kind[i] != VertexKind::Complex {
             continue;
         }
 
@@ -2086,7 +2067,7 @@ fn solve_attributes<const ATTR_COUNT: usize>(
             let mut shared = None;
 
             // for complex vertices, preserve attribute continuity and use highest weight wedge if values were shared
-            if vertex_kind[i] == VertexKind::Complex {
+            if vertex_kind[i] == VertexKind::Complex || vertex_kind[i] == VertexKind::Fringe {
                 shared = Some(i);
 
                 let mut v = wedge[i] as usize;
@@ -2901,11 +2882,12 @@ where
         }
 
         println!(
-            "kinds: manifold {}, border {}, seam {}, complex {}, locked {}",
+            "kinds: manifold {}, border {}, seam {}, complex {}, fringe {}, locked {}",
             kinds[VertexKind::Manifold.index()],
             kinds[VertexKind::Border.index()],
             kinds[VertexKind::Seam.index()],
             kinds[VertexKind::Complex.index()],
+            kinds[VertexKind::Fringe.index()],
             kinds[VertexKind::Locked.index()],
         );
     }
