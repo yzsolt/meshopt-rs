@@ -1,4 +1,4 @@
-//! **Experimental** tangent space generation
+//! **Experimental** tangent space and normal generation
 
 // This work is based on:
 // Morten Mikkelsen. Simulation of wrinkled surfaces revisited. 2008
@@ -23,11 +23,11 @@ struct Tangent {
 }
 
 // position is in `pos`, normal and texture coordinates are in `attrs`
-fn normal(attrs: &[f32; 5]) -> [f32; 3] {
+fn normal(attrs: &[f32]) -> [f32; 3] {
     [attrs[0], attrs[1], attrs[2]]
 }
 
-fn uv(attrs: &[f32; 5]) -> [f32; 2] {
+fn uv(attrs: &[f32]) -> [f32; 2] {
     [attrs[3], attrs[4]]
 }
 
@@ -92,25 +92,58 @@ where
     }
 }
 
-struct VertexKey {
-    pos: [f32; 3],
-    attrs: [f32; 5],
+#[derive(Clone, Copy, Default)]
+struct Normal {
+    x: f32,
+    y: f32,
+    z: f32,
+    id: i32,
 }
 
-impl PartialEq for VertexKey {
+fn compute_face_normals<V>(result: &mut [Normal], indices: Option<&[u32]>, vertices: &[V])
+where
+    V: Vertex,
+{
+    for (i, result) in result.iter_mut().enumerate() {
+        let pa = vertices[corner_vertex(indices, i * 3 + 0)].pos();
+        let pb = vertices[corner_vertex(indices, i * 3 + 1)].pos();
+        let pc = vertices[corner_vertex(indices, i * 3 + 2)].pos();
+
+        let dp1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        let dp2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+
+        let nx = dp1[1] * dp2[2] - dp1[2] * dp2[1];
+        let ny = dp1[2] * dp2[0] - dp1[0] * dp2[2];
+        let nz = dp1[0] * dp2[1] - dp1[1] * dp2[0];
+
+        let nl = (nx * nx + ny * ny + nz * nz).sqrt();
+        let ns = zero_inverse(nl);
+
+        result.x = nx * ns;
+        result.y = ny * ns;
+        result.z = nz * ns;
+        result.id = (nl != 0.0) as i32;
+    }
+}
+
+// note: only the position is used when ATTR_COUNT is 0
+struct VertexKey<const ATTR_COUNT: usize> {
+    pos: [f32; 3],
+    attrs: [f32; ATTR_COUNT],
+}
+
+impl<const ATTR_COUNT: usize> PartialEq for VertexKey<ATTR_COUNT> {
     fn eq(&self, other: &Self) -> bool {
         // note: this compares floats, so negative zero is equal to zero, and vertices with NaNs are never equal
         self.pos == other.pos && self.attrs == other.attrs
     }
 }
 
-impl Eq for VertexKey {}
+impl<const ATTR_COUNT: usize> Eq for VertexKey<ATTR_COUNT> {}
 
-impl Hash for VertexKey {
+impl<const ATTR_COUNT: usize> Hash for VertexKey<ATTR_COUNT> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let [mut x, mut y, mut z] = self.pos.map(f32::to_bits);
-        let n = normal(&self.attrs).map(f32::to_bits);
-        let t = uv(&self.attrs).map(f32::to_bits);
 
         // replace negative zero with zero
         x = if x == 0x80000000 { 0 } else { x };
@@ -121,6 +154,14 @@ impl Hash for VertexKey {
         x ^= x >> 17;
         y ^= y >> 17;
         z ^= z >> 17;
+
+        if ATTR_COUNT == 0 {
+            state.write_u32(x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ z.wrapping_mul(83492791));
+            return;
+        }
+
+        let n = normal(&self.attrs).map(f32::to_bits);
+        let t = uv(&self.attrs).map(f32::to_bits);
 
         // mix in normal bits
         x ^= if n[0] == 0x80000000 { 0 } else { n[0] >> 15 };
@@ -138,9 +179,9 @@ impl Hash for VertexKey {
     }
 }
 
-fn build_vertex_remap<V>(remap: &mut [u32], vertices: &[V])
+fn build_vertex_remap<V, const ATTR_COUNT: usize>(remap: &mut [u32], vertices: &[V])
 where
-    V: Vertex<5>,
+    V: Vertex<ATTR_COUNT>,
 {
     let mut vertex_table = HashMap::with_capacity_and_hasher(vertices.len(), BuildNoopHasher::default());
 
@@ -275,6 +316,50 @@ fn merge_tangent_groups(
     }
 }
 
+fn merge_normal_groups(
+    groups: &mut [u32],
+    data: &[u32],
+    indices: Option<&[u32]>,
+    remap: &[u32],
+    face_normals: &[Normal],
+    crease_cutoff: f32,
+) {
+    const NEXT: [u32; 4] = [1, 2, 0, 1];
+
+    for i in 0..data.len() {
+        let ti = data[i] >> 2;
+        let cib = ti * 3 + NEXT[(data[i] & 3) as usize + 0];
+        let cic = ti * 3 + NEXT[(data[i] & 3) as usize + 1];
+
+        let nib = remap[corner_vertex(indices, cib as usize)];
+        let nic = remap[corner_vertex(indices, cic as usize)];
+
+        let fi = face_normals[ti as usize];
+
+        for j in (i + 1)..data.len() {
+            let tj = data[j] >> 2;
+            let cjb = tj * 3 + NEXT[(data[j] & 3) as usize + 0];
+            let cjc = tj * 3 + NEXT[(data[j] & 3) as usize + 1];
+
+            let njb = remap[corner_vertex(indices, cjb as usize)];
+            let njc = remap[corner_vertex(indices, cjc as usize)];
+
+            let fj = face_normals[tj as usize];
+
+            // merge normal groups if triangles are adjacent and normal angle is below crease threshold
+            if (njb == nic || njc == nib) && fi.x * fj.x + fi.y * fj.y + fi.z * fj.z > crease_cutoff && fi.id == fj.id {
+                // union normal groups for individual corners with gi as the root
+                let gi = follow2(groups, ti * 3 + (data[i] & 3));
+                let gj = follow2(groups, tj * 3 + (data[j] & 3));
+
+                if gi != gj {
+                    groups[gj as usize] = gi;
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 #[allow(clippy::approx_constant)]
 #[allow(clippy::excessive_precision)]
@@ -287,11 +372,10 @@ fn optacos(x: f32) -> f32 {
     if x < 0.0 { 3.1415926 - r } else { r }
 }
 
-fn accumulate_tangent_groups<V>(
+fn accumulate_tangents<V>(
     result: &mut [[f32; 4]],
     groups: &[u32],
     indices: Option<&[u32]>,
-    remap: &[u32],
     face_tangents: &[Tangent],
     vertices: &[V],
     options: TangentOptions,
@@ -308,9 +392,9 @@ fn accumulate_tangent_groups<V>(
         for k in 0..3 {
             let r = &mut result[groups[i * 3 + k] as usize];
 
-            let a = remap[corner_vertex(indices, i * 3 + k)] as usize;
-            let b = remap[corner_vertex(indices, i * 3 + NEXT[k])] as usize;
-            let c = remap[corner_vertex(indices, i * 3 + NEXT[k + 1])] as usize;
+            let a = corner_vertex(indices, i * 3 + k);
+            let b = corner_vertex(indices, i * 3 + NEXT[k]);
+            let c = corner_vertex(indices, i * 3 + NEXT[k + 1]);
 
             let pa = vertices[a].pos();
             let pb = vertices[b].pos();
@@ -360,6 +444,105 @@ fn accumulate_tangent_groups<V>(
     }
 }
 
+fn accumulate_normals<V>(
+    result: &mut [[f32; 3]],
+    groups: &[u32],
+    indices: Option<&[u32]>,
+    face_normals: &[Normal],
+    vertices: &[V],
+) where
+    V: Vertex,
+{
+    const NEXT: [usize; 4] = [1, 2, 0, 1];
+
+    for (i, n) in face_normals.iter().enumerate() {
+        for k in 0..3 {
+            let r = &mut result[groups[i * 3 + k] as usize];
+
+            let a = corner_vertex(indices, i * 3 + k);
+            let b = corner_vertex(indices, i * 3 + NEXT[k]);
+            let c = corner_vertex(indices, i * 3 + NEXT[k + 1]);
+
+            let pa = vertices[a].pos();
+            let pb = vertices[b].pos();
+            let pc = vertices[c].pos();
+
+            // compute incident angle for weighting
+            let dp1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+            let dp2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+
+            let dp1l = dp1[0] * dp1[0] + dp1[1] * dp1[1] + dp1[2] * dp1[2];
+            let dp2l = dp2[0] * dp2[0] + dp2[1] * dp2[1] + dp2[2] * dp2[2];
+            let dpl = (dp1l * dp2l).sqrt();
+
+            let cosa = (dp1[0] * dp2[0] + dp1[1] * dp2[1] + dp1[2] * dp2[2]) * zero_inverse(dpl);
+            let angle = optacos(cosa); // optacos handles clamping to [-1..1]
+
+            // accumulate normal weighted by angle and edge length product; this weighting scheme matches the default scheme used for tangents
+            let w = angle * dpl;
+
+            r[0] += n.x * w;
+            r[1] += n.y * w;
+            r[2] += n.z * w;
+        }
+    }
+}
+
+fn smooth_normals(result: &mut [[f32; 3]], scratch: &mut [[f32; 4]], groups: &[u32], alpha: f32) {
+    const NEXT: [usize; 3] = [1, 2, 0];
+
+    scratch.fill([0.0; 4]);
+
+    // for each triangle, accumulate normal deltas alongside each edge in both directions
+    for face in groups.as_chunks::<3>().0 {
+        for k in 0..3 {
+            let ga = face[k] as usize;
+            let gb = face[NEXT[k]] as usize;
+
+            let na = result[ga];
+            let nb = result[gb];
+
+            // normal alignment is symmetric; we compute it once per edge and use dp^2 for stronger alignment
+            let dp = na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2];
+            let w = if dp > 0.0 { dp * dp } else { 0.0 };
+
+            let nx = (nb[0] - na[0]) * w;
+            let ny = (nb[1] - na[1]) * w;
+            let nz = (nb[2] - na[2]) * w;
+
+            // accumulate deltas; the last component is used to compute delta averages below
+            let sa = &mut scratch[ga];
+            sa[0] += nx;
+            sa[1] += ny;
+            sa[2] += nz;
+            sa[3] += 1.0;
+
+            let sb = &mut scratch[gb];
+            sb[0] -= nx;
+            sb[1] -= ny;
+            sb[2] -= nz;
+            sb[3] += 1.0;
+        }
+    }
+
+    // apply average delta to group roots and renormalize the results
+    for (i, (r, s)) in result.iter_mut().zip(scratch).enumerate() {
+        if groups[i] as usize == i && s[3] > 0.0 {
+            let sw = alpha / s[3];
+            let rx = r[0] + s[0] * sw;
+            let ry = r[1] + s[1] * sw;
+            let rz = r[2] + s[2] * sw;
+
+            let rl = (rx * rx + ry * ry + rz * rz).sqrt();
+            let rs = zero_inverse(rl);
+
+            r[0] = rx * rs;
+            r[1] = ry * rs;
+            r[2] = rz * rs;
+        }
+    }
+}
+
 bitflags! {
     /// Tangent generation options
     #[derive(Clone, Copy)]
@@ -380,7 +563,7 @@ bitflags! {
 /// To apply tangents to the mesh, either deindex and reindex it with the tangent stream, or copy tangents to existing vertex data while duplicating
 /// vertices with different tangent vectors (e.g. on UV mirror seams).
 ///
-/// Input can be indexed or unindexed (`indices` is `None`); this does not affect the resulting tangents, but indexed inputs are ~30% faster to process.
+/// Input can be indexed or unindexed (`indices` is `None`); this does not affect the resulting tangents, but indexed inputs are faster to process.
 ///
 /// # Arguments
 ///
@@ -440,7 +623,7 @@ where
 
     // accumulate tangents into their own respective groups
     result.fill([0.0; 4]);
-    accumulate_tangent_groups(result, &groups, indices, &remap, &face_tangents, vertices, options);
+    accumulate_tangents(result, &groups, indices, &face_tangents, vertices, options);
 
     // finalize tangent signs for each face using facegroups
     for (i, result) in result.as_chunks_mut::<3>().0.iter_mut().enumerate() {
@@ -463,9 +646,12 @@ where
             r[1] *= s;
             r[2] *= s;
 
-            if !options.contains(TangentOptions::TangentZeroFallback) {
-                r[0] = if s == 0.0 { 1.0 } else { r[0] }; // for isolated degenerate triangles, use (1, 0, 0) tangent for consistency
-            }
+            // for isolated degenerate triangles, use (1, 0, 0) tangent for consistency
+            r[0] = if l == 0.0 && !options.contains(TangentOptions::TangentZeroFallback) {
+                1.0
+            } else {
+                r[0]
+            };
         }
     }
 
@@ -477,9 +663,116 @@ where
     }
 }
 
+/// Experimental: Generates normals.
+///
+/// Computes per-corner normal vectors; normals are averaged across soft edges, using crease angle to determine which edges are hard.
+///
+/// To apply normals to the mesh, either deindex and reindex it with the normal stream, or copy normals to existing vertex data while duplicating
+/// vertices with different normal vectors (on normal seams).
+///
+/// Input can be indexed or unindexed (`indices` is `None`); this does not affect the resulting normals, but indexed inputs are faster to process.
+///
+/// # Arguments
+///
+/// * `result`: must contain enough space for the output normal data (one element per index, or per vertex if the input is unindexed)
+/// * `indices`: can be `None` if the input is unindexed
+/// * `crease_angle`: specifies the angle in radians below which normals are averaged across edges
+/// * `smoothing`: specifies the amount of smoothing to apply to resulting normals as a post-process; larger smoothing values take longer, with the recommended range being `0.0..=5.0`
+#[allow(clippy::approx_constant)]
+pub fn generate_normals<V>(
+    result: &mut [[f32; 3]],
+    indices: Option<&[u32]>,
+    vertices: &[V],
+    crease_angle: f32,
+    smoothing: f32,
+) where
+    V: Vertex,
+{
+    let index_count = indices.map_or(vertices.len(), |indices| indices.len());
+
+    assert!(index_count.is_multiple_of(3));
+    assert!(result.len() >= index_count);
+    assert!((0.0..=3.1415927).contains(&crease_angle));
+    assert!(smoothing >= 0.0);
+
+    let result = &mut result[..index_count];
+
+    let face_count = index_count / 3;
+    let crease_cutoff = crease_angle.cos();
+
+    // compute vertex remap to unique vertex index
+    let mut remap = vec![0u32; vertices.len()];
+    build_vertex_remap(&mut remap, vertices);
+
+    // build adjacency information
+    let adjacency = build_corner_adjacency(indices, index_count, &remap, vertices.len());
+
+    // compute per-triangle normals
+    let mut face_normals = vec![Normal::default(); face_count];
+    compute_face_normals(&mut face_normals, indices, vertices);
+
+    // compute per-corner normal groups: triangles adjacent to the same vertex with similar normals are merged in strips
+    let mut groups: Vec<u32> = (0..index_count as u32).collect();
+
+    for offsets in adjacency.offsets.windows(2) {
+        if offsets[1] != offsets[0] {
+            merge_normal_groups(
+                &mut groups,
+                &adjacency.data[offsets[0] as usize..offsets[1] as usize],
+                indices,
+                &remap,
+                &face_normals,
+                crease_cutoff,
+            );
+        }
+    }
+
+    for i in 0..index_count {
+        groups[i] = follow2(&mut groups, i as u32);
+    }
+
+    // accumulate normals into their own respective groups
+    result.fill([0.0; 3]);
+    accumulate_normals(result, &groups, indices, &face_normals, vertices);
+
+    // normalize accumulated normals; we need to do this before smoothing as smoothing expects normalized inputs
+    for (i, r) in result.iter_mut().enumerate() {
+        if groups[i] as usize == i {
+            let l = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+            let s = zero_inverse(l);
+
+            r[0] *= s;
+            r[1] *= s;
+            r[2] *= s;
+        }
+    }
+
+    if smoothing > 0.0 {
+        let passes = (smoothing.ceil() as i32).min(10); // clamp to avoid pathological cases
+
+        let mut scratch = vec![[0.0; 4]; index_count];
+
+        for pass in 0..passes {
+            let rem = smoothing - pass as f32;
+            let alpha = 0.5 * if rem < 1.0 { rem } else { 1.0 };
+
+            smooth_normals(result, &mut scratch, &groups, alpha);
+        }
+    }
+
+    // finalize normal vectors by propagating the rest
+    for i in 0..index_count {
+        if groups[i] as usize != i {
+            result[i] = result[groups[i] as usize];
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    use std::f32::consts::PI;
 
     struct TestVertex {
         p: [f32; 3],
@@ -590,6 +883,75 @@ mod test {
         for (tangent, expected) in tangents.iter().zip(&EXPECTED) {
             for k in 0..4 {
                 assert!((tangent[k] - expected[k]).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn test_normals_basic() {
+        const VERTICES: [[f32; 3]; 4] = [
+            [-1.0, -0.57735, 0.0],
+            [1.0, -0.57735, 0.0],
+            [0.0, 1.15470, 0.0],
+            [0.0, 0.0, 0.38],
+        ];
+
+        // flattened tetrahedron (apex is closer to the base so that we can get soft side edges)
+        const INDICES: [u32; 12] = [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3];
+
+        let mut normals = [[0.0; 3]; 12];
+        generate_normals(&mut normals, Some(&INDICES), &VERTICES, PI / 3.0, 0.0);
+
+        const BASE: [f32; 3] = [0.0, 0.0, -1.0];
+        const SIDE0: [f32; 3] = [-0.2707, -0.1563, 0.9499];
+        const SIDE1: [f32; 3] = [0.2707, -0.1563, 0.9499];
+        const SIDE2: [f32; 3] = [0.0, 0.3126, 0.9499];
+        const APEX: [f32; 3] = [0.0, 0.0, 1.0];
+
+        const EXPECTED: [[f32; 3]; 12] = [
+            BASE, BASE, BASE, SIDE0, SIDE1, APEX, SIDE1, SIDE2, APEX, SIDE2, SIDE0, APEX,
+        ];
+
+        for (normal, expected) in normals.iter().zip(&EXPECTED) {
+            for k in 0..3 {
+                assert!((normal[k] - expected[k]).abs() < 1e-3);
+            }
+        }
+
+        // shared vertices around soft side edges get the same normal vector
+        assert_eq!(normals[3], normals[10]); // side0
+        assert_eq!(normals[4], normals[6]); // side1
+        assert_eq!(normals[7], normals[9]); // side2
+        assert_eq!(normals[5], normals[8]); // apex
+        assert_eq!(normals[5], normals[11]); // apex
+    }
+
+    #[test]
+    fn test_normals_degenerate() {
+        const VERTICES: [[f32; 3]; 5] = [
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+        ];
+
+        // degenerate triangle connects the triangles across a hard edge
+        const INDICES: [u32; 9] = [0, 1, 2, 0, 2, 3, 0, 3, 4];
+
+        let mut normals = [[0.0; 3]; 9];
+        generate_normals(&mut normals, Some(&INDICES), &VERTICES, PI * 3.0 / 4.0, 0.0);
+
+        const NEGATIVE: [f32; 3] = [0.0, 0.0, -1.0];
+        const ZERO: [f32; 3] = [0.0, 0.0, 0.0];
+        const POSITIVE: [f32; 3] = [0.0, 0.0, 1.0];
+        const EXPECTED: [[f32; 3]; 9] = [
+            NEGATIVE, NEGATIVE, NEGATIVE, ZERO, ZERO, ZERO, POSITIVE, POSITIVE, POSITIVE,
+        ];
+
+        for (normal, expected) in normals.iter().zip(&EXPECTED) {
+            for k in 0..3 {
+                assert!((normal[k] - expected[k]).abs() < 1e-3);
             }
         }
     }

@@ -2107,6 +2107,50 @@ fn tangents(mesh: &Mesh) {
 }
 
 #[cfg(feature = "experimental")]
+fn normals(mesh: &Mesh, smoothing: f32) {
+    // note: normal generation produces a normal vector per *corner* (3 per triangle), even for indexed inputs
+    // you could split the existing vertices on the fly (see tangents()), here we demonstrate an alternative approach with full reindexing
+    let mut normals = vec![[0.0f32; 3]; mesh.indices.len()];
+
+    let start = Instant::now();
+
+    let crease = 1.0; // 1 rad ~= 60 deg
+    generate_normals(&mut normals, Some(&mesh.indices), &mesh.vertices, crease, smoothing);
+
+    let middle = Instant::now();
+
+    let unindexed: Vec<DemoVertex> = mesh
+        .indices
+        .iter()
+        .zip(&normals)
+        .map(|(index, normal)| DemoVertex {
+            n: *normal,
+            ..mesh.vertices[*index as usize]
+        })
+        .collect();
+
+    let mut remap = vec![0; mesh.indices.len()];
+    let vertex_count = generate_vertex_remap(&mut remap, None, &Stream::from_slice(&unindexed));
+
+    let mut newindices: Vec<u32> = (0..mesh.indices.len() as u32).collect();
+    remap_index_buffer(&mut newindices, &remap);
+
+    let mut newvertices = vec![DemoVertex::default(); vertex_count];
+    remap_vertex_buffer(&mut newvertices, &unindexed, &remap);
+
+    let end = Instant::now();
+
+    println!(
+        "Normals {}: {} corners, {} vertices in {:.2} msec; reindexed in {:.2} msec",
+        smoothing.ceil() as i32,
+        mesh.indices.len(),
+        vertex_count,
+        (middle - start).as_micros() as f64 / 1000.0,
+        (end - middle).as_micros() as f64 / 1000.0
+    );
+}
+
+#[cfg(feature = "experimental")]
 fn remesh_mesh(mesh: &Mesh, name: char, resolution: usize, options: RemeshOptions) {
     let start = Instant::now();
     let capacity = remesh::<DemoVertex>(None, &mesh.indices, &mesh.vertices, resolution, options);
@@ -2203,6 +2247,7 @@ fn process(mesh: &Mesh) {
     #[cfg(feature = "experimental")]
     {
         tangents(mesh);
+        normals(mesh, 1.5);
 
         remesh_mesh(mesh, ' ', 128, RemeshOptions::empty());
         remesh_mesh(mesh, 'T', 128, RemeshOptions::RemeshThicken);
