@@ -62,9 +62,14 @@ Upstream's C++ files map to modules here, with functions losing the `meshopt_` p
 | `remesher` | `remesh` |
 | `clusterizer`, `partition`, `simplifier`, `spatialorder`, `stripifier`, `quantization` | `cluster`, `partition`, `simplify`, `spatial_order`, `stripify`, `quantize` |
 
-Upstream's raw pointer + stride parameters are replaced by two abstractions:
+Upstream's raw pointer + stride parameters are being moved to one abstraction; `cluster`, `simplify` and `tangent_space` (and the bounds functions in `meshlet::utils`) already use it:
 
-- `Vertex<const ATTR_COUNT: usize = 0>` (`src/vertex/mod.rs`): implemented by user vertex types; provides `pos()`, and optionally `attrs()` / `colors()`. Used by algorithms that need to interpret vertices (simplification, clusters, overdraw, spatial order). The attribute count is a compile-time constant.
+- `VertexAttribSource<T>` (`src/vertex/source.rs`): random access to one attribute, with `vertex_count()` and `at()`. Implemented for slices, arrays and `Vec`s of `T`; `from_slice` picks a field of interleaved vertices, `from_fn` covers everything else. Each attribute (positions, normals, ...) is a separate parameter, as upstream. Name what is read (`from_slice(&triangles, Cone::pos)`) instead of relying on conversions.
+- `VertexAttribSourceMut<T>`: adds `set()`. `from_cells` allows several sources to update different fields of the same vertices.
+
+Other modules still use the previous ones, don't add new uses of these:
+
+- `Vertex<const ATTR_COUNT: usize = 0>` (`src/vertex/mod.rs`): implemented by user vertex types; provides `pos()`, and optionally `attrs()`. Used by `overdraw`, `partition`, `remesh`, `spatial_order` and a few `index::generator` / `vertex::fetch` functions.
 - `Stream` (`src/lib.rs`): untyped bytes with a stride and a per-element byte subset. Used by the `index::generator` functions that compare vertices bitwise; the `_multi` variants take several streams.
 
 Conventions shared by the public API:

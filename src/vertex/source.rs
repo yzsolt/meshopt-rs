@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 /// Random access to one vertex attribute (e.g. positions, normals or texture coordinates).
 ///
 /// Replaces the pointer + stride parameters of the original implementation. It's implemented for slices, arrays and `Vec`s
@@ -94,7 +96,46 @@ where
     }
 }
 
-struct FromFn<F> {
+/// [VertexAttribSource] with attributes that can be updated.
+///
+/// For vertices that store several attributes, use [from_cells].
+pub trait VertexAttribSourceMut<T>: VertexAttribSource<T> {
+    /// Updates the attribute of a vertex. Panics if `index` is out of bounds.
+    fn set(&mut self, index: usize, value: T);
+}
+
+impl<T> VertexAttribSourceMut<T> for [T]
+where
+    T: Copy,
+{
+    #[inline]
+    fn set(&mut self, index: usize, value: T) {
+        self[index] = value;
+    }
+}
+
+impl<T, const N: usize> VertexAttribSourceMut<T> for [T; N]
+where
+    T: Copy,
+{
+    #[inline]
+    fn set(&mut self, index: usize, value: T) {
+        self[index] = value;
+    }
+}
+
+impl<T> VertexAttribSourceMut<T> for Vec<T>
+where
+    T: Copy,
+{
+    #[inline]
+    fn set(&mut self, index: usize, value: T) {
+        self[index] = value;
+    }
+}
+
+/// [VertexAttribSource] created by [from_fn].
+pub struct FromFn<F> {
     vertex_count: usize,
     f: F,
 }
@@ -118,14 +159,118 @@ where
 ///
 /// `f` must accept every index below `vertex_count`.
 #[inline]
-pub fn from_fn<T>(vertex_count: usize, f: impl Fn(usize) -> T) -> impl VertexAttribSource<T> {
+pub fn from_fn<T, F>(vertex_count: usize, f: F) -> FromFn<F>
+where
+    F: Fn(usize) -> T,
+{
     FromFn { vertex_count, f }
 }
 
 /// Creates a [VertexAttribSource] that reads an attribute of the elements of `vertices` using `f`.
 #[inline]
-pub fn from_slice<V, T>(vertices: &[V], f: impl Fn(&V) -> T) -> impl VertexAttribSource<T> {
-    from_fn(vertices.len(), move |index| f(&vertices[index]))
+pub fn from_slice<V, T, F>(vertices: &[V], f: F) -> FromSlice<'_, V, F>
+where
+    F: Fn(&V) -> T,
+{
+    FromSlice { vertices, f }
+}
+
+/// [VertexAttribSource] created by [from_slice].
+pub struct FromSlice<'a, V, F> {
+    vertices: &'a [V],
+    f: F,
+}
+
+impl<T, V, F> VertexAttribSource<T> for FromSlice<'_, V, F>
+where
+    F: Fn(&V) -> T,
+{
+    #[inline]
+    fn vertex_count(&self) -> usize {
+        self.vertices.len()
+    }
+
+    #[inline]
+    fn at(&self, index: usize) -> T {
+        (self.f)(&self.vertices[index])
+    }
+}
+
+/// [VertexAttribSourceMut] created by [from_cells].
+pub struct FromCells<'a, V, G, S> {
+    vertices: &'a [Cell<V>],
+    get: G,
+    set: S,
+}
+
+impl<T, V, G, S> VertexAttribSource<T> for FromCells<'_, V, G, S>
+where
+    V: Copy,
+    G: Fn(&V) -> T,
+{
+    #[inline]
+    fn vertex_count(&self) -> usize {
+        self.vertices.len()
+    }
+
+    #[inline]
+    fn at(&self, index: usize) -> T {
+        (self.get)(&self.vertices[index].get())
+    }
+}
+
+impl<T, V, G, S> VertexAttribSourceMut<T> for FromCells<'_, V, G, S>
+where
+    V: Copy,
+    G: Fn(&V) -> T,
+    S: Fn(&mut V, T),
+{
+    #[inline]
+    fn set(&mut self, index: usize, value: T) {
+        let cell = &self.vertices[index];
+
+        let mut vertex = cell.get();
+        (self.set)(&mut vertex, value);
+        cell.set(vertex);
+    }
+}
+
+/// Creates a [VertexAttribSourceMut] that reads and updates an attribute of the elements of `vertices` using `get` and `set`.
+///
+/// Cells allow several sources to update different attributes of the same vertices.
+///
+/// # Example
+///
+/// ```
+/// use meshopt_rs::vertex::{VertexAttribSourceMut, from_cells};
+/// use std::cell::Cell;
+///
+/// #[derive(Clone, Copy, Default)]
+/// struct Vertex {
+///     position: [f32; 3],
+///     uv: [f32; 2],
+/// }
+///
+/// let mut vertices = vec![Vertex::default(); 3];
+/// let cells = Cell::from_mut(&mut vertices[..]).as_slice_of_cells();
+///
+/// let mut positions = from_cells(cells, |v| v.position, |v, position| v.position = position);
+/// let mut uvs = from_cells(cells, |v| v.uv, |v, uv| v.uv = uv);
+///
+/// positions.set(1, [1.0, 2.0, 3.0]);
+/// uvs.set(1, [0.5, 1.0]);
+///
+/// assert_eq!(vertices[1].position, [1.0, 2.0, 3.0]);
+/// assert_eq!(vertices[1].uv, [0.5, 1.0]);
+/// ```
+#[inline]
+pub fn from_cells<V, T, G, S>(vertices: &[Cell<V>], get: G, set: S) -> FromCells<'_, V, G, S>
+where
+    V: Copy,
+    G: Fn(&V) -> T,
+    S: Fn(&mut V, T),
+{
+    FromCells { vertices, get, set }
 }
 
 #[cfg(test)]

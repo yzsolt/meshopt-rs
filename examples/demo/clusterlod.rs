@@ -19,7 +19,7 @@ use meshopt_rs::{
         SimplificationOptions, SimplificationVertexFlags, simplify_scale, simplify_sloppy, simplify_with_attributes,
     },
     spatial_order::{spatial_cluster_points, spatial_sort_remap},
-    vertex::{Vertex, VertexMut, from_slice},
+    vertex::{Vertex, from_slice},
 };
 
 use std::borrow::Cow;
@@ -83,6 +83,11 @@ pub struct ClodConfig {
     // should ClodCluster::indices be optimized for locality; helps with rasterization performance and ray tracing performance in fast-build modes
     pub optimize_clusters: bool,
     pub optimize_clusters_level: u32,
+}
+
+// vertex with a position that can be updated, for border dilation
+pub trait VertexMut: Vertex {
+    fn set_pos(&mut self, pos: [f32; 3]);
 }
 
 pub struct ClodMesh<'a, V, const ATTR_COUNT: usize> {
@@ -409,12 +414,6 @@ struct SloppyVertex {
     id: u32,
 }
 
-impl Vertex for SloppyVertex {
-    fn pos(&self) -> [f32; 3] {
-        self.p
-    }
-}
-
 fn simplify_fallback(
     vertices: &[impl Vertex],
     indices: &[u32],
@@ -437,7 +436,7 @@ fn simplify_fallback(
     let size = simplify_sloppy(
         &mut lod,
         &subset_indices,
-        &subset,
+        &from_slice(&subset, |v| v.p),
         Some(&subset_locks),
         target_count,
         f32::MAX,
@@ -446,7 +445,7 @@ fn simplify_fallback(
     lod.truncate(size);
 
     // convert error to absolute
-    *error *= simplify_scale(&subset);
+    *error *= simplify_scale(&from_slice(&subset, |v| v.p));
 
     // restore original vertex indices
     for v in &mut lod {
@@ -483,10 +482,14 @@ fn simplify<V, const ATTR_COUNT: usize>(
         config.simplify_preserve_folds,
     );
 
-    let size = simplify_with_attributes::<V, ATTR_COUNT>(
+    let positions = from_slice(vertices, Vertex::<0>::pos);
+    let attributes = from_slice(vertices, Vertex::<ATTR_COUNT>::attrs);
+
+    let size = simplify_with_attributes(
         lod,
         indices,
-        vertices,
+        &positions,
+        &attributes,
         &mesh.attribute_weights,
         Some(locks),
         target_count,
@@ -498,10 +501,11 @@ fn simplify<V, const ATTR_COUNT: usize>(
 
     if lod.len() > target_count && config.simplify_fallback_permissive && !config.simplify_permissive {
         lod.resize(indices.len(), 0);
-        let size = simplify_with_attributes::<V, ATTR_COUNT>(
+        let size = simplify_with_attributes(
             lod,
             indices,
-            vertices,
+            &positions,
+            &attributes,
             &mesh.attribute_weights,
             Some(locks),
             target_count,

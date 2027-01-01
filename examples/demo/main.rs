@@ -25,6 +25,7 @@ use meshopt_rs::vertex::fetch::*;
 use meshopt_rs::vertex::*;
 use meshopt_rs::{INVALID_INDEX, Stream};
 
+use std::cell::Cell;
 use std::env;
 use std::f64::consts::PI;
 use std::fmt::Debug;
@@ -49,16 +50,6 @@ impl Vertex<3> for DemoVertex {
     }
 }
 
-impl VertexMut<3> for DemoVertex {
-    fn set_pos(&mut self, pos: [f32; 3]) {
-        self.p = pos;
-    }
-
-    fn set_attrs(&mut self, attrs: [f32; 3]) {
-        self.n = attrs;
-    }
-}
-
 // includes all attributes, for the clustered LOD demo
 impl Vertex<5> for DemoVertex {
     fn pos(&self) -> [f32; 3] {
@@ -76,7 +67,7 @@ impl Vertex<0> for DemoVertex {
     }
 }
 
-impl VertexMut for DemoVertex {
+impl clusterlod::VertexMut for DemoVertex {
     fn set_pos(&mut self, pos: [f32; 3]) {
         self.p = pos;
     }
@@ -867,7 +858,7 @@ fn simplify_mesh(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     let size = simplify(
         &mut lod.indices,
         &mesh.indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
         target_index_count,
         target_error,
         options,
@@ -905,10 +896,11 @@ fn simplify_attr(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     const ATTR_WEIGHTS: [f32; 3] = [NRM_WEIGHT, NRM_WEIGHT, NRM_WEIGHT];
 
     lod.indices.resize(mesh.indices.len(), 0); // note: simplify needs space for index_count elements in the destination array, not target_index_count
-    let size = simplify_with_attributes::<DemoVertex, 3>(
+    let size = simplify_with_attributes(
         &mut lod.indices,
         &mesh.indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
+        &from_slice(&mesh.vertices, |v| v.n),
         &ATTR_WEIGHTS,
         None,
         target_index_count,
@@ -946,9 +938,14 @@ fn simplify_update(mesh: &Mesh, threshold: f32, options: SimplificationOptions) 
     const ATTR_WEIGHTS: [f32; 3] = [NRM_WEIGHT, NRM_WEIGHT, NRM_WEIGHT];
 
     let mut lod = mesh.clone(); // start from the original mesh
-    let size = simplify_with_update::<DemoVertex, 3>(
+
+    // note: cells allow updating positions and normals of the same vertices
+    let cells = Cell::from_mut(&mut lod.vertices[..]).as_slice_of_cells();
+
+    let size = simplify_with_update(
         &mut lod.indices,
-        &mut lod.vertices,
+        &mut from_cells(cells, |v| v.p, |v, p| v.p = p),
+        &mut from_cells(cells, |v| v.n, |v, n| v.n = n),
         &ATTR_WEIGHTS,
         None,
         target_index_count,
@@ -998,7 +995,7 @@ fn simplify_mesh_sloppy(mesh: &Mesh, threshold: f32) {
     let size = simplify_sloppy(
         &mut lod.indices,
         &mesh.indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
         None,
         target_index_count,
         target_error,
@@ -1038,7 +1035,13 @@ fn simplify_mesh_points(mesh: &Mesh, threshold: f32) {
     }
 
     let mut indices = vec![0; target_vertex_count];
-    let size = simplify_points(&mut indices, &mesh.vertices, target_vertex_count, 0.0);
+    let size = simplify_points(
+        &mut indices,
+        &from_slice(&mesh.vertices, |v| v.p),
+        None,
+        target_vertex_count,
+        0.0,
+    );
     indices.resize(size, Default::default());
 
     let duration = start.elapsed();
@@ -1084,7 +1087,7 @@ fn simplify_mesh_complete(mesh: &Mesh) {
         let size = simplify(
             lod,
             source,
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
             target_index_count,
             target_error,
             SimplificationOptions::empty(),
@@ -1275,7 +1278,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
 
     let parttime = Instant::now();
 
-    let scale = simplify_scale(&mesh.vertices);
+    let scale = simplify_scale(&from_slice(&mesh.vertices, |v| v.p));
 
     let mut lod = Vec::with_capacity(mesh.indices.len());
 
@@ -1322,7 +1325,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
         let group_size = simplify(
             &mut dest,
             &lod[group_offset..],
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
             group_target,
             group_target_error,
             options,
