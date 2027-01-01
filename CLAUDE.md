@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v1.3 is covered except WASM support and SIMD meshlet decoding, and later versions are ported in incremental steps.
+`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v1.3 is covered except WASM support, and later versions are ported in incremental steps.
 
 **Follow the original implementation as closely as possible**: similar naming, code structure, comments and doc comments, so that upstream changes stay easy to port. Don't restructure an algorithm just to make it more idiomatic. The port proceeds manually, commit by commit in upstream order (a merged upstream PR can be one step), preserving the original logic and naming. Porting commits use the same `area: Message` subject style (`vertexcodec:`, `simplifier:`, `demo:`).
 
@@ -79,7 +79,7 @@ Conventions shared by the public API:
 
 The codec binary formats must stay compatible with upstream. The tests check encoders and decoders against fixed byte arrays, so a mismatch there means the port is wrong, not the test data. The version is stored in the low nibble of the header byte; `VertexEncodingVersion::V1` is the default as in upstream, which needs v0.23+ to decode.
 
-SIMD code is in a `simd` submodule of the scalar version (`src/vertex/buffer/simd.rs`, `src/vertex/filter/simd.rs`), with the shared part in the module itself and the instruction set specific functions in `simd/{neon,sse,wasm}.rs`, which have the same interface. It's selected at compile time, except for the vertex decoder's SSE version, which needs SSSE3 + POPCNT and is detected at runtime. Upstream's AVX-512 path isn't ported, and neither is the SIMD exponential filter, as the compiler vectorizes the scalar one well. The tests compare the scalar and the SIMD results; filters can differ by 1, as their rounding isn't the same. On a machine without x86 support the SSE code can be tested with Miri (`RUSTFLAGS="-C target-feature=+ssse3,+popcnt" cargo +nightly miri test --target x86_64-unknown-linux-gnu`), but it's slow, so filter the tests.
+SIMD code is in a `simd` submodule of the scalar version (`src/vertex/buffer/simd.rs`, `src/vertex/filter/simd.rs`, `src/meshlet/codec/simd.rs`), with the shared part in the module itself and the instruction set specific functions in `simd/{neon,sse,wasm}.rs`, which have the same interface. It's selected at compile time, except for the SSE versions of the vertex decoder (SSSE3 + POPCNT) and the meshlet decoder (SSE4.1), which are detected at runtime. The meshlet decoder has no WASM version, as upstream. Upstream's AVX-512 path isn't ported, and neither is the SIMD exponential filter, as the compiler vectorizes the scalar one well. The tests compare the scalar and the SIMD results; filters can differ by 1, as their rounding isn't the same. On a machine without x86 support the SSE code can be tested with Miri (`RUSTFLAGS="-C target-feature=+sse4.1,+popcnt" cargo +nightly miri test --target x86_64-unknown-linux-gnu`), but it's slow, so filter the tests.
 
 Upstream hash tables are replaced in two ways (`src/hash.rs`). Key types do the actual hashing in their `Hash` impl and must call `write_u32` for the `Noop` hashers, which pass a `u32` through unchanged:
 
