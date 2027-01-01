@@ -3595,6 +3595,14 @@ where
     let mut cell_remap = vec![INVALID_INDEX; cell_count];
     let mut cell_errors = vec![0.0; cell_count];
 
+    // we scale the color weight to bring it to the same scale as position so that error addition makes sense
+    let color_weight_scaled = color_weight
+        * if min_grid == 1 {
+            1.0
+        } else {
+            1.0 / (min_grid - 1) as f32
+        };
+
     fill_cell_remap2(
         &mut cell_remap,
         &mut cell_errors,
@@ -3602,7 +3610,7 @@ where
         &cell_reservoirs,
         &vertex_positions,
         vertices,
-        color_weight,
+        color_weight_scaled * color_weight_scaled,
     );
 
     // copy results to the output
@@ -3872,6 +3880,37 @@ mod test {
 
         // simplifying down to 0 points results in 0 immediately
         assert_eq!(simplify_points(&mut dst, &vb, 0, 0.0), 0);
+    }
+
+    #[test]
+    fn test_simplify_points_color_weight() {
+        struct ColorVertex(f32, f32);
+
+        impl Vertex for ColorVertex {
+            const HAS_COLORS: bool = true;
+
+            fn pos(&self) -> [f32; 3] {
+                [self.0, 0.0, 0.0]
+            }
+
+            fn colors(&self) -> [f32; 3] {
+                [self.1, 0.0, 0.0]
+            }
+        }
+
+        // first three points end up in the same cell; the color of the middle one is the furthest from the average, but
+        // the weight is scaled by the cell size
+        let vb = [
+            ColorVertex(0.0, 0.0),
+            ColorVertex(0.05, 0.15),
+            ColorVertex(0.1, 0.075),
+            ColorVertex(1.0, 0.0),
+        ];
+
+        let mut dst = [0; 2];
+
+        assert_eq!(simplify_points(&mut dst, &vb, 2, 1.0), 2);
+        assert_eq!(dst, [1, 3]);
     }
 
     // performs collapses (v0, v1, error) between disconnected manifold vertices
