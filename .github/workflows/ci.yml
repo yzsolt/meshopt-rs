@@ -3,7 +3,7 @@ name: continuous-integration
 on:
   push:
     branches:
-      - 'master'
+      - 'main'
   pull_request:
 
 jobs:
@@ -27,24 +27,39 @@ jobs:
     - name: Check Clippy
       run: cargo clippy ${{ matrix.features }} --examples --tests
 
+  # The tests compare the SIMD decoders with the scalar ones, so every instruction set needs a target here
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
     needs: precheck
     strategy:
+      fail-fast: false
       matrix:
-        targets:
-          - wasm32-wasip1
-          - x86_64-unknown-linux-gnu
+        include:
+          # SSE, detected at runtime
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          # SSE, parts of the vertex decoder are different on 32-bit
+          - target: i686-unknown-linux-gnu
+            os: ubuntu-latest
+          # NEON
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          # WASM SIMD, enabled in .cargo/config.toml
+          - target: wasm32-wasip1
+            os: ubuntu-latest
     steps:
     - name: Checkout
       uses: actions/checkout@v6
     - name: Install toolchain
       uses: dtolnay/rust-toolchain@stable
       with:
-        components: rustfmt
-        targets: wasm32-wasip1
+        targets: ${{ matrix.target }}
+    - name: Install 32-bit libraries
+      if: matrix.target == 'i686-unknown-linux-gnu'
+      run: sudo apt-get update && sudo apt-get install -y gcc-multilib
     - name: Install wasmtime
+      if: matrix.target == 'wasm32-wasip1'
       uses: bytecodealliance/actions/wasmtime/setup@v1
     - name: Run test
-      run: cargo test --all-features --target ${{ matrix.targets }}
+      run: cargo test --all-features --target ${{ matrix.target }}
