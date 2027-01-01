@@ -3,7 +3,7 @@
 use crate::Vector3;
 use crate::quantize::quantize_unorm;
 use crate::util::zero_inverse;
-use crate::vertex::{Vertex, calc_pos_extents};
+use crate::vertex::{VertexAttribSource, calc_pos_extents};
 
 const VIEWPORT: usize = 256;
 
@@ -145,18 +145,18 @@ fn rasterize(buffer: &mut OverdrawBuffer, mut v1: Vector3, mut v2: Vector3, mut 
     }
 }
 
-fn transform_triangles<V>(triangles: &mut [f32], indices: &[u32], vertices: &[V]) -> f32
+fn transform_triangles<P>(triangles: &mut [f32], indices: &[u32], positions: &P) -> f32
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
-    let (minv, extent) = calc_pos_extents(vertices.iter().map(|v| v.pos()));
+    let (minv, extent) = calc_pos_extents((0..positions.vertex_count()).map(|i| positions.at(i)));
 
     let scale = if extent == 0.0 { 0.0 } else { VIEWPORT as f32 / extent };
 
     for (i, index) in indices.iter().enumerate() {
         let index = *index as usize;
 
-        let v = vertices[index].pos();
+        let v = positions.at(index);
 
         triangles[i * 3 + 0] = (v[0] - minv[0]) * scale;
         triangles[i * 3 + 1] = (v[1] - minv[1]) * scale;
@@ -199,16 +199,16 @@ fn rasterize_triangles(buffer: &mut OverdrawBuffer, triangles: &[f32], axis: usi
 /// Returns overdraw statistics using a software rasterizer.
 ///
 /// Results may not match actual GPU performance.
-pub fn analyze_overdraw<V>(indices: &[u32], vertices: &[V]) -> OverdrawStatistics
+pub fn analyze_overdraw<P>(indices: &[u32], positions: &P) -> OverdrawStatistics
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
 
     let mut result = OverdrawStatistics::default();
 
     let mut triangles = vec![0.0; indices.len() * 3];
-    transform_triangles(&mut triangles, indices, vertices);
+    transform_triangles(&mut triangles, indices, positions);
 
     let mut buffer = Box::default();
 
@@ -238,16 +238,16 @@ where
 }
 
 /// Returns coverage statistics (ratio of viewport pixels covered from each axis) using a software rasterizer.
-pub fn analyze_coverage<V>(indices: &[u32], vertices: &[V]) -> CoverageStatistics
+pub fn analyze_coverage<P>(indices: &[u32], positions: &P) -> CoverageStatistics
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
 
     let mut result = CoverageStatistics::default();
 
     let mut triangles = vec![0.0; indices.len() * 3];
-    let extent = transform_triangles(&mut triangles, indices, vertices);
+    let extent = transform_triangles(&mut triangles, indices, positions);
 
     let mut buffer = Box::default();
 
@@ -271,23 +271,25 @@ where
     result
 }
 
-fn calculate_sort_data<V>(sort_data: &mut [f32], indices: &[u32], vertices: &[V], clusters: &[u32])
+fn calculate_sort_data<P>(sort_data: &mut [f32], indices: &[u32], positions: &P, clusters: &[u32])
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
+    let vertex_count = positions.vertex_count();
+
     let mut mesh_centroid = [0.0; 3];
 
-    for vertex in vertices {
-        let p = vertex.pos();
+    for i in 0..vertex_count {
+        let p = positions.at(i);
 
         mesh_centroid[0] += p[0];
         mesh_centroid[1] += p[1];
         mesh_centroid[2] += p[2];
     }
 
-    mesh_centroid[0] /= vertices.len() as f32;
-    mesh_centroid[1] /= vertices.len() as f32;
-    mesh_centroid[2] /= vertices.len() as f32;
+    mesh_centroid[0] /= vertex_count as f32;
+    mesh_centroid[1] /= vertex_count as f32;
+    mesh_centroid[2] /= vertex_count as f32;
 
     for (cluster_idx, cluster_begin) in clusters.iter().enumerate() {
         let cluster_end = if let Some(begin) = clusters.get(cluster_idx + 1) {
@@ -303,9 +305,9 @@ where
         let mut cluster_normal = [0.0f32; 3];
 
         for i in indices[cluster].chunks_exact(3) {
-            let p0 = vertices[i[0] as usize].pos();
-            let p1 = vertices[i[1] as usize].pos();
-            let p2 = vertices[i[2] as usize].pos();
+            let p0 = positions.at(i[0] as usize);
+            let p1 = positions.at(i[1] as usize);
+            let p2 = positions.at(i[2] as usize);
 
             let p10 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
             let p20 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
@@ -564,20 +566,22 @@ fn generate_soft_boundaries(
 /// * `destination`: must contain enough space for the resulting index buffer (`indices.len()` elements)
 /// * `indices`: must contain index data that is the result of [optimize_vertex_cache](crate::vertex::cache::optimize_vertex_cache) (**not** the original mesh indices!)
 /// * `threshold`: indicates how much the overdraw optimizer can degrade vertex cache efficiency (1.05 = up to 5%) to reduce overdraw more efficiently
-pub fn optimize_overdraw<V>(destination: &mut [u32], indices: &[u32], vertices: &[V], threshold: f32)
+pub fn optimize_overdraw<P>(destination: &mut [u32], indices: &[u32], positions: &P, threshold: f32)
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
 
+    let vertex_count = positions.vertex_count();
+
     // guard for empty meshes
-    if indices.is_empty() || vertices.is_empty() {
+    if indices.is_empty() || vertex_count == 0 {
         return;
     }
 
     const CACHE_SIZE: u32 = 16;
 
-    let mut cache_timestamps = vec![0u32; vertices.len()];
+    let mut cache_timestamps = vec![0u32; vertex_count];
 
     // generate hard boundaries from full-triangle cache misses
     let mut hard_clusters = vec![0u32; indices.len() / 3];
@@ -599,7 +603,7 @@ where
 
     // fill sort data
     let mut sort_data = vec![0.0; clusters.len()];
-    calculate_sort_data(&mut sort_data, indices, vertices, clusters);
+    calculate_sort_data(&mut sort_data, indices, positions, clusters);
 
     // sort clusters using sort data
     let mut sort_keys = vec![0u16; clusters.len()];
@@ -634,16 +638,8 @@ where
 mod test {
     use super::*;
 
-    struct DummyVertex;
-
-    impl Vertex for DummyVertex {
-        fn pos(&self) -> [f32; 3] {
-            [0.0; 3]
-        }
-    }
-
     #[test]
     fn test_empty() {
-        optimize_overdraw(&mut [], &[], &[DummyVertex], 1.0);
+        optimize_overdraw(&mut [], &[], &[[0.0; 3]], 1.0);
     }
 }

@@ -11,7 +11,7 @@ pub use crate::meshlet::utils::{
     Bounds, compute_cluster_bounds, compute_meshlet_bounds, compute_sphere_bounds, optimize_meshlet,
 };
 use crate::util::zero_inverse;
-use crate::vertex::{TriangleAdjacency, Vertex, build_triangle_adjacency};
+use crate::vertex::{TriangleAdjacency, VertexAttribSource, build_triangle_adjacency, from_slice};
 
 const UNUSED: i16 = -1;
 
@@ -146,7 +146,7 @@ struct Cone {
     nz: f32,
 }
 
-impl Vertex for Cone {
+impl Cone {
     fn pos(&self) -> [f32; 3] {
         [self.px, self.py, self.pz]
     }
@@ -182,9 +182,9 @@ fn get_meshlet_cone(acc: &Cone, triangle_count: u32) -> Cone {
     result
 }
 
-fn compute_triangle_cones<V>(triangles: &mut [Cone], indices: &[u32], vertices: &[V]) -> f32
+fn compute_triangle_cones<P>(triangles: &mut [Cone], indices: &[u32], positions: &P) -> f32
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     let face_count = indices.len() / 3;
 
@@ -195,9 +195,9 @@ where
         let b = indices[i * 3 + 1];
         let c = indices[i * 3 + 2];
 
-        let p0 = vertices[a as usize].pos();
-        let p1 = vertices[b as usize].pos();
-        let p2 = vertices[c as usize].pos();
+        let p0 = positions.at(a as usize);
+        let p1 = positions.at(b as usize);
+        let p2 = positions.at(c as usize);
 
         let p10 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let p20 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
@@ -314,15 +314,15 @@ impl Default for KdNodeType {
     }
 }
 
-fn kd_tree_partition<Point>(indices: &mut [u32], points: &[Point], axis: u32, pivot: f32) -> usize
+fn kd_tree_partition<Point>(indices: &mut [u32], points: &Point, axis: u32, pivot: f32) -> usize
 where
-    Point: Vertex,
+    Point: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     let mut m = 0;
 
     // invariant: elements in range [0, m) are < pivot, elements in range [m, i) are >= pivot
     for i in 0..indices.len() {
-        let v = points[indices[i] as usize].pos()[axis as usize];
+        let v = points.at(indices[i] as usize)[axis as usize];
 
         // swap(m, i) unconditionally
         indices.swap(m, i);
@@ -358,13 +358,13 @@ fn kd_tree_build_leaf(offset: usize, nodes: &mut [KdNode], indices: &[u32]) -> u
 fn kd_tree_build<Point>(
     offset: usize,
     nodes: &mut [KdNode],
-    points: &[Point],
+    points: &Point,
     indices: &mut [u32],
     leaf_size: usize,
     depth: i32,
 ) -> usize
 where
-    Point: Vertex,
+    Point: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(!indices.is_empty());
 
@@ -379,7 +379,7 @@ where
 
     // gather statistics on the points in the subtree using Welford's algorithm
     for i in 0..indices.len() {
-        let point = points[indices[i] as usize].pos();
+        let point = points.at(indices[i] as usize);
 
         for k in 0..3 {
             let delta = point[k] - mean[k];
@@ -434,13 +434,13 @@ where
 fn kd_tree_nearest<Point>(
     nodes: &mut [KdNode],
     root: u32,
-    points: &[Point],
+    points: &Point,
     emitted_flags: &[bool],
     position: &[f32; 3],
     result: &mut u32,
     limit: &mut f32,
 ) where
-    Point: Vertex,
+    Point: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     let KdNode { node_type, children } = nodes[root as usize];
 
@@ -461,7 +461,7 @@ fn kd_tree_nearest<Point>(
 
                         inactive = false;
 
-                        let point: [f32; 3] = points[index as usize].pos();
+                        let point: [f32; 3] = points.at(index as usize);
 
                         let dx = point[0] - position[0];
                         let dy = point[1] - position[1];
@@ -577,19 +577,21 @@ fn radix_pass(destination: &mut [u32], source: &[u32], keys: &[f32], hist: &mut 
     }
 }
 
-fn bvh_prepare<V>(boxes: &mut [BvhBox], centroids: &mut [f32], indices: &[u32], face_count: usize, vertices: &[V])
+fn bvh_prepare<P>(boxes: &mut [BvhBox], centroids: &mut [f32], indices: &[u32], face_count: usize, positions: &P)
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
+    let vertex_count = positions.vertex_count();
+
     for i in 0..face_count {
         let a = indices[i * 3 + 0] as usize;
         let b = indices[i * 3 + 1] as usize;
         let c = indices[i * 3 + 2] as usize;
-        assert!(a < vertices.len() && b < vertices.len() && c < vertices.len());
+        assert!(a < vertex_count && b < vertex_count && c < vertex_count);
 
-        let va = vertices[a].pos();
-        let vb = vertices[b].pos();
-        let vc = vertices[c].pos();
+        let va = positions.at(a);
+        let vb = positions.at(b);
+        let vc = positions.at(c);
 
         let box_ = &mut boxes[i];
 
@@ -1226,18 +1228,18 @@ fn select_seed_triangle(
 /// # Arguments
 ///
 /// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound] using `min_triangles` (**not** max!)
-/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case is `indices.len()` elements (**not** `vertices.len()`!)
+/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case is `indices.len()` elements (**not** `vertex_count`!)
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case is `indices.len()` elements
 /// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`)
 /// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency
 /// * `split_factor`: should be set to a non-negative value; when greater than 0, clusters that have large bounds may be split unless they are under the `min_triangles` threshold
 #[allow(clippy::too_many_arguments)]
-pub fn build_meshlets_flex<V>(
+pub fn build_meshlets_flex<P>(
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
     meshlet_triangles: &mut [u8],
     indices: &[u32],
-    vertices: &[V],
+    positions: &P,
     max_vertices: usize,
     min_triangles: usize,
     max_triangles: usize,
@@ -1245,7 +1247,7 @@ pub fn build_meshlets_flex<V>(
     split_factor: f32,
 ) -> usize
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
 
@@ -1259,11 +1261,13 @@ where
         return 0;
     }
 
+    let vertex_count = positions.vertex_count();
+
     let mut adjacency = TriangleAdjacency::default();
-    if vertices.len() > indices.len() && indices.len() < (1 << 31) {
-        build_triangle_adjacency_sparse(&mut adjacency, indices, vertices.len());
+    if vertex_count > indices.len() && indices.len() < (1 << 31) {
+        build_triangle_adjacency_sparse(&mut adjacency, indices, vertex_count);
     } else {
-        build_triangle_adjacency(&mut adjacency, indices, vertices.len());
+        build_triangle_adjacency(&mut adjacency, indices, vertex_count);
     }
 
     let face_count = indices.len() / 3;
@@ -1272,7 +1276,7 @@ where
 
     // for each triangle, precompute centroid & normal to use for scoring
     let mut triangles = vec![Cone::default(); face_count];
-    let mesh_area = compute_triangle_cones(&mut triangles, indices, vertices);
+    let mesh_area = compute_triangle_cones(&mut triangles, indices, positions);
 
     // assuming each meshlet is a square patch, expected radius is sqrt(expected area)
     let triangle_area_avg = if face_count == 0 {
@@ -1285,8 +1289,10 @@ where
     // build a kd-tree for nearest neighbor lookup
     let mut kdindices: Vec<u32> = (0..face_count).map(|c| c as u32).collect();
 
+    let centroids = from_slice(&triangles, Cone::pos);
+
     let mut nodes = vec![KdNode::default(); face_count * 2];
-    kd_tree_build(0, &mut nodes, &triangles, &mut kdindices, /* leaf_size= */ 8, 0);
+    kd_tree_build(0, &mut nodes, &centroids, &mut kdindices, /* leaf_size= */ 8, 0);
 
     // find a specific corner of the mesh to use as a starting point for meshlet flow
     let mut corner = [f32::MAX; 3];
@@ -1298,8 +1304,8 @@ where
     }
 
     // index of the vertex in the meshlet, `UNUSED` if the vertex isn't used
-    let mut used = vec![0; vertices.len()];
-    clear_used(&mut used, vertices.len(), indices);
+    let mut used = vec![0; vertex_count];
+    clear_used(&mut used, vertex_count, indices);
 
     // initial seed triangle is the one closest to the corner
     let mut initial_seed = None;
@@ -1358,7 +1364,7 @@ where
             kd_tree_nearest(
                 &mut nodes,
                 0,
-                &triangles,
+                &centroids,
                 &emitted_flags,
                 &position,
                 &mut index,
@@ -1482,30 +1488,30 @@ where
 /// # Arguments
 ///
 /// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound]
-/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case is `indices.len()` elements (**not** `vertices.len()`!)
+/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case is `indices.len()` elements (**not** `vertex_count`!)
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case is `indices.len()` elements
 /// * `max_vertices` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512)
 /// * `cone_weight`: should be set to 0 when cone culling is not used, and a value between 0 and 1 otherwise to balance between cluster size and cone culling efficiency
 #[allow(clippy::too_many_arguments)]
-pub fn build_meshlets<V>(
+pub fn build_meshlets<P>(
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
     meshlet_triangles: &mut [u8],
     indices: &[u32],
-    vertices: &[V],
+    positions: &P,
     max_vertices: usize,
     max_triangles: usize,
     cone_weight: f32,
 ) -> usize
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     build_meshlets_flex(
         meshlets,
         meshlet_vertices,
         meshlet_triangles,
         indices,
-        vertices,
+        positions,
         max_vertices,
         max_triangles,
         max_triangles,
@@ -1521,24 +1527,24 @@ where
 /// # Arguments
 ///
 /// * `meshlets`: must contain enough space for all meshlets, worst case size can be computed with [build_meshlets_bound] using `min_triangles` (**not** max!)
-/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case is `indices.len()` elements (**not** `vertices.len()`!)
+/// * `meshlet_vertices`: must contain enough space for all meshlets, worst case is `indices.len()` elements (**not** `vertex_count`!)
 /// * `meshlet_triangles`: must contain enough space for all meshlets, worst case is `indices.len()` elements
 /// * `max_vertices`, `min_triangles` and `max_triangles`: must not exceed implementation limits (`max_vertices` <= 256, `max_triangles` <= 512; `min_triangles` <= `max_triangles`)
 /// * `fill_weight`: allows to prioritize clusters that are closer to maximum size at some cost to SAH quality; 0.5 is a safe default
 #[allow(clippy::too_many_arguments)]
-pub fn build_meshlets_spatial<V>(
+pub fn build_meshlets_spatial<P>(
     meshlets: &mut [Meshlet],
     meshlet_vertices: &mut [u32],
     meshlet_triangles: &mut [u8],
     indices: &[u32],
-    vertices: &[V],
+    positions: &P,
     max_vertices: usize,
     min_triangles: usize,
     max_triangles: usize,
     fill_weight: f32,
 ) -> usize
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
 
@@ -1552,11 +1558,12 @@ where
     }
 
     let face_count = indices.len() / 3;
+    let vertex_count = positions.vertex_count();
 
     // compute bounding boxes and centroids for sorting
     let mut boxes = vec![BvhBox::default(); face_count];
     let mut centroids = vec![0f32; face_count * 3];
-    bvh_prepare(&mut boxes, &mut centroids, indices, face_count, vertices);
+    bvh_prepare(&mut boxes, &mut centroids, indices, face_count, positions);
 
     let mut axes = vec![0u32; face_count * 3];
     let mut temp = vec![0u32; face_count];
@@ -1579,8 +1586,8 @@ where
     }
 
     // index of the vertex in the meshlet, `UNUSED` if the vertex isn't used
-    let mut used = vec![0; vertices.len()];
-    clear_used(&mut used, vertices.len(), indices);
+    let mut used = vec![0; vertex_count];
+    clear_used(&mut used, vertex_count, indices);
 
     let mut boundary = vec![0u8; face_count];
 
@@ -1673,27 +1680,8 @@ where
 mod test {
     use super::*;
 
-    struct TestVertex {
-        x: f32,
-        y: f32,
-        z: f32,
-    }
-
-    impl Vertex for TestVertex {
-        fn pos(&self) -> [f32; 3] {
-            [self.x, self.y, self.z]
-        }
-    }
-
-    fn vb_from_slice(slice: &[f32]) -> Vec<TestVertex> {
-        slice
-            .chunks_exact(3)
-            .map(|v| TestVertex {
-                x: v[0],
-                y: v[1],
-                z: v[2],
-            })
-            .collect()
+    fn vb_from_slice(slice: &[f32]) -> &[[f32; 3]] {
+        slice.as_chunks().0
     }
 
     #[test]
@@ -1703,7 +1691,7 @@ mod test {
         let mut ml = [Meshlet::default()];
         let mut mv = [0u32; 4];
         let mut mt = [0u8; 8];
-        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &[], &vbd, 64, 64, 0.0);
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &[], vbd, 64, 64, 0.0);
         assert_eq!(mc, 0);
     }
 
@@ -1715,7 +1703,7 @@ mod test {
         let mut ml = [Meshlet::default()];
         let mut mv = [0u32; 4];
         let mut mt = [0u8; 8];
-        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, &vbd, 64, 64, 0.0);
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, vbd, 64, 64, 0.0);
 
         assert_eq!(mc, 1);
         assert_eq!(ml[0].triangle_count, 2);
@@ -1737,7 +1725,7 @@ mod test {
         let mut ml = [Meshlet::default()];
         let mut mv = [0u32; 4];
         let mut mt = [0u8; 8];
-        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, &vbd, 64, 64, 0.0);
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, vbd, 64, 64, 0.0);
 
         assert_eq!(mc, 1);
         assert_eq!(ml[0].triangle_count, 2);
@@ -1759,7 +1747,7 @@ mod test {
         let mut ml = [Meshlet::default()];
         let mut mv = [0u32; 4];
         let mut mt = [0u8; 3];
-        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, &vbd, 64, 64, 0.0);
+        let mc = build_meshlets(&mut ml, &mut mv, &mut mt, &ibd, vbd, 64, 64, 0.0);
 
         // repeated vertices should only be added to the meshlet once
         assert_eq!(mc, 1);

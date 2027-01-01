@@ -5,9 +5,9 @@
 // John McDonald, Mark Kilgard. Crack-Free Point-Normal Triangles using Adjacent Edge Normals. 2010
 // John Hable. Variable Rate Shading with Visibility Buffer Rendering. 2024
 
+use crate::INVALID_INDEX;
 use crate::hash::BuildNoopHasher;
-use crate::vertex::Vertex;
-use crate::{INVALID_INDEX, Stream};
+use crate::vertex::{VertexAttribSource, VertexKey};
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -47,6 +47,10 @@ impl Hasher for VertexHasher {
         }
 
         self.state = h;
+    }
+
+    fn write_usize(&mut self, _: usize) {
+        // array and slice lengths are the same for all vertices, so they don't have to be hashed
     }
 
     fn finish(&self) -> u64 {
@@ -135,77 +139,37 @@ where
 /// As a result, all vertices that are binary equivalent map to the same (new) location, with no gaps in the resulting sequence.
 /// Resulting remap table maps old vertices to new vertices and can be used in [remap_vertex_buffer]/[remap_index_buffer].
 ///
-/// Note that binary equivalence considers all `Stream::subset` bytes, including padding which should be zero-initialized.
+/// Vertices are compared using their [VertexKey]s, which can consist of several attributes.
+/// If attributes are stored in separate buffers, you will need to call [remap_vertex_buffer] for each of them.
 ///
 /// # Arguments
 ///
-/// * `destination`: must contain enough space for the resulting remap table (`vertex_count` elements defined by `vertices`)
+/// * `destination`: must contain enough space for the resulting remap table (`vertices.vertex_count()` elements)
 /// * `indices`: can be `None` if the input is unindexed
-pub fn generate_vertex_remap(destination: &mut [u32], indices: Option<&[u32]>, vertices: &Stream) -> usize {
-    generate_vertex_remap_inner(destination, indices, vertices.len(), |index| vertices.get(index))
-}
-
-struct StreamVertex<'a> {
-    streams: &'a [Stream<'a>],
-    index: usize,
-}
-
-impl<'a> PartialEq for StreamVertex<'a> {
-    fn eq(&self, other: &Self) -> bool {
-        self.streams
-            .iter()
-            .zip(other.streams)
-            .all(|(s1, s2)| s1.get(self.index) == s2.get(other.index))
-    }
-}
-
-impl<'a> Eq for StreamVertex<'a> {}
-
-impl<'a> std::hash::Hash for StreamVertex<'a> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        for stream in self.streams {
-            state.write(stream.get(self.index));
-        }
-    }
-}
-
-/// Generates a vertex remap table from multiple vertex streams and an optional index buffer and returns number of unique vertices.
-///
-/// As a result, all vertices that are binary equivalent map to the same (new) location, with no gaps in the resulting sequence.
-/// Resulting remap table maps old vertices to new vertices and can be used in [remap_vertex_buffer]/[remap_index_buffer].
-///
-/// To remap vertex buffers, you will need to call [remap_vertex_buffer] for each vertex stream.
-///
-/// Note that binary equivalence considers all `Stream::subset` bytes, including padding which should be zero-initialized.
-///
-/// # Arguments
-///
-/// * `destination`: must contain enough space for the resulting remap table (`vertex_count` elements defined by `streams`)
-/// * `indices`: can be `None` if the input is unindexed
-pub fn generate_vertex_remap_multi(destination: &mut [u32], indices: Option<&[u32]>, streams: &[Stream]) -> usize {
-    let vertex_count = streams[0].len();
-    assert!(&streams[1..].iter().all(|s| s.len() == vertex_count));
-
-    generate_vertex_remap_inner(destination, indices, vertex_count, |index| StreamVertex {
-        streams,
-        index,
+pub fn generate_vertex_remap<V, K>(destination: &mut [u32], indices: Option<&[u32]>, vertices: &V) -> usize
+where
+    V: VertexAttribSource<K> + ?Sized,
+    K: VertexKey,
+{
+    generate_vertex_remap_inner(destination, indices, vertices.vertex_count(), |index| {
+        vertices.at(index).to_bits()
     })
 }
 
-struct CustomVertex<'a, V, F> {
-    vertices: &'a [V],
+struct CustomVertex<'a, P: ?Sized, F> {
+    positions: &'a P,
     callback: &'a F,
     index: usize,
 }
 
-impl<'a, V, F> PartialEq for CustomVertex<'a, V, F>
+impl<'a, P, F> PartialEq for CustomVertex<'a, P, F>
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
     F: Fn(usize, usize) -> bool,
 {
     fn eq(&self, other: &Self) -> bool {
-        let lp = self.vertices[self.index].pos();
-        let rp = other.vertices[other.index].pos();
+        let lp = self.positions.at(self.index);
+        let rp = other.positions.at(other.index);
 
         if lp != rp {
             return false;
@@ -215,19 +179,19 @@ where
     }
 }
 
-impl<'a, V, F> Eq for CustomVertex<'a, V, F>
+impl<'a, P, F> Eq for CustomVertex<'a, P, F>
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
     F: Fn(usize, usize) -> bool,
 {
 }
 
-impl<'a, V, F> std::hash::Hash for CustomVertex<'a, V, F>
+impl<'a, P, F> std::hash::Hash for CustomVertex<'a, P, F>
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let [x, y, z] = self.vertices[self.index].pos().map(f32::to_bits);
+        let [x, y, z] = self.positions.at(self.index).map(f32::to_bits);
 
         // replace negative zero with zero
         let x = if x == 0x80000000 { 0 } else { x };
@@ -252,21 +216,21 @@ where
 ///
 /// # Arguments
 ///
-/// * `destination`: must contain enough space for the resulting remap table (`vertices.len()` elements)
+/// * `destination`: must contain enough space for the resulting remap table (`positions.vertex_count()` elements)
 /// * `indices`: can be `None` if the input is unindexed
 /// * `callback`: should return `true` if vertices with specified indices are equivalent; use `|_, _| true` if no additional equality check is needed
-pub fn generate_vertex_remap_custom<V, F>(
+pub fn generate_vertex_remap_custom<P, F>(
     destination: &mut [u32],
     indices: Option<&[u32]>,
-    vertices: &[V],
+    positions: &P,
     callback: F,
 ) -> usize
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
     F: Fn(usize, usize) -> bool,
 {
-    generate_vertex_remap_inner(destination, indices, vertices.len(), |index| CustomVertex {
-        vertices,
+    generate_vertex_remap_inner(destination, indices, positions.vertex_count(), |index| CustomVertex {
+        positions,
         callback: &callback,
         index,
     })
@@ -351,37 +315,22 @@ fn filter_index_buffer_inner(destination: &mut [u32], indices: &[u32], remap: &[
 /// Filters out redundant triangles from the index buffer and returns the number of remaining indices.
 ///
 /// Triangles are considered redundant if they are degenerate (two vertices have the same vertex key) or duplicate (matching triangle was present earlier).
-/// All `Stream::subset` bytes of every vertex are compared for equality; typically the subset should cover the position attribute.
+/// Typically the [VertexKey] should be the position attribute; it should also include other attributes relevant for position transform (e.g. bone influences).
 ///
 /// Note that duplicate triangles with opposite windings are preserved, as they may be needed for double-sided rendering.
 ///
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the resulting index buffer (`indices.len()` elements)
-pub fn filter_index_buffer(destination: &mut [u32], indices: &[u32], vertices: &Stream) -> usize {
+pub fn filter_index_buffer<V, K>(destination: &mut [u32], indices: &[u32], vertices: &V) -> usize
+where
+    V: VertexAttribSource<K> + ?Sized,
+    K: VertexKey,
+{
     assert!(indices.len().is_multiple_of(3));
 
-    let mut remap = vec![0u32; vertices.len()];
+    let mut remap = vec![0u32; vertices.vertex_count()];
     generate_vertex_remap(&mut remap, Some(indices), vertices);
-
-    filter_index_buffer_inner(destination, indices, &remap)
-}
-
-/// Filters out redundant triangles from the index buffer and returns the number of remaining indices.
-///
-/// Triangles are considered redundant if they are degenerate (two vertices have the same vertex key) or duplicate (matching triangle was present earlier).
-/// All `Stream::subset` bytes in specified streams are compared for equality; streams should include attributes relevant for position transform (e.g. bone influences).
-///
-/// Note that duplicate triangles with opposite windings are preserved, as they may be needed for double-sided rendering.
-///
-/// # Arguments
-///
-/// * `destination`: must contain enough space for the resulting index buffer (`indices.len()` elements)
-pub fn filter_index_buffer_multi(destination: &mut [u32], indices: &[u32], streams: &[Stream]) -> usize {
-    assert!(indices.len().is_multiple_of(3));
-
-    let mut remap = vec![0u32; streams[0].len()];
-    generate_vertex_remap_multi(&mut remap, Some(indices), streams);
 
     filter_index_buffer_inner(destination, indices, &remap)
 }
@@ -423,47 +372,32 @@ fn generate_shadow_index_buffer_inner<Vertex, Lookup>(
 /// All vertices that are binary equivalent map to the first vertex in the original vertex buffer.
 /// This makes it possible to use the index buffer for Z pre-pass or shadowmap rendering, while using the original index buffer for regular rendering.
 ///
-/// Note that binary equivalence considers all `Stream::subset` bytes, including padding which should be zero-initialized.
+/// Vertices are compared using their [VertexKey]s, which can consist of several attributes.
 ///
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the resulting index buffer (`indices.len()` elements)
-pub fn generate_shadow_index_buffer(destination: &mut [u32], indices: &[u32], vertices: &Stream) {
-    generate_shadow_index_buffer_inner(destination, indices, vertices.len(), |index| vertices.get(index))
-}
-
-/// Generates index buffer that can be used for more efficient rendering when only a subset of the vertex attributes is necessary.
-///
-/// All vertices that are binary equivalent map to the first vertex in the original vertex buffer.
-/// This makes it possible to use the index buffer for Z pre-pass or shadowmap rendering, while using the original index buffer for regular rendering.
-///
-/// Note that binary equivalence considers all `Stream::subset` bytes, including padding which should be zero-initialized.
-///
-/// # Arguments
-///
-/// * `destination`: must contain enough space for the resulting index buffer (`indices.len()` elements)
-pub fn generate_shadow_index_buffer_multi(destination: &mut [u32], indices: &[u32], streams: &[Stream]) {
-    let vertex_count = streams[0].len();
-    assert!(&streams[1..].iter().all(|s| s.len() == vertex_count));
-
-    generate_shadow_index_buffer_inner(destination, indices, vertex_count, |index| StreamVertex {
-        streams,
-        index,
+pub fn generate_shadow_index_buffer<V, K>(destination: &mut [u32], indices: &[u32], vertices: &V)
+where
+    V: VertexAttribSource<K> + ?Sized,
+    K: VertexKey,
+{
+    generate_shadow_index_buffer_inner(destination, indices, vertices.vertex_count(), |index| {
+        vertices.at(index).to_bits()
     })
 }
 
-fn build_position_remap(indices: &[u32], vertices: &Stream) -> Vec<u32> {
-    let mut table = HashMap::with_capacity_and_hasher(vertices.len(), BuildVertexHasher::default());
-    let mut remap = vec![INVALID_INDEX; vertices.len()];
+fn build_position_remap<P>(positions: &P) -> Vec<u32>
+where
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+{
+    let vertex_count = positions.vertex_count();
 
-    for index in indices.iter() {
-        remap[*index as usize] = match table.entry(vertices.get(*index as usize)) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                entry.insert(*index);
-                *index
-            }
-        };
+    let mut table = HashMap::with_capacity_and_hasher(vertex_count, BuildVertexHasher::default());
+    let mut remap = vec![0u32; vertex_count];
+
+    for (index, r) in remap.iter_mut().enumerate() {
+        *r = *table.entry(positions.at(index).to_bits()).or_insert(index as u32);
     }
 
     remap
@@ -484,14 +418,19 @@ fn build_position_remap(indices: &[u32], vertices: &Stream) -> Vec<u32> {
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the resulting index buffer (`indices.len() * 4` elements)
-pub fn generate_tessellation_index_buffer(destination: &mut [u32], indices: &[u32], vertices: &Stream) {
+pub fn generate_tessellation_index_buffer<P>(destination: &mut [u32], indices: &[u32], positions: &P)
+where
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+{
+    let vertex_count = positions.vertex_count();
+
     assert!(indices.len().is_multiple_of(3));
     assert!(destination.len() >= indices.len() * 4);
 
     const NEXT: [usize; 3] = [1, 2, 0];
 
     // build position remap: for each vertex, which other (canonical) vertex does it map to?
-    let remap = build_position_remap(indices, vertices);
+    let remap = build_position_remap(positions);
 
     // build edge set; this stores all triangle edges but we can look these up by any other wedge
     let mut edge_table = HashMap::with_capacity_and_hasher(indices.len(), BuildNoopHasher::default());
@@ -500,9 +439,11 @@ pub fn generate_tessellation_index_buffer(destination: &mut [u32], indices: &[u3
         for e in 0..3 {
             let i0 = i[e];
             let i1 = i[NEXT[e]];
-            assert!((i0 as usize) < vertices.len() && (i1 as usize) < vertices.len());
+            assert!((i0 as usize) < vertex_count && (i1 as usize) < vertex_count);
 
-            edge_table.insert(Edge((remap[i0 as usize], remap[i1 as usize])), Edge((i0, i1)));
+            edge_table
+                .entry(Edge((remap[i0 as usize], remap[i1 as usize])))
+                .or_insert(Edge((i0, i1)));
         }
     }
 
@@ -675,18 +616,20 @@ pub fn generate_provoking_index_buffer(
 ///
 /// # Arguments
 ///
-/// * `destination`: must contain enough space for the resulting remap table (`vertices.len()` elements)
-pub fn generate_position_remap<V>(destination: &mut [u32], vertices: &[V])
+/// * `destination`: must contain enough space for the resulting remap table (`positions.vertex_count()` elements)
+pub fn generate_position_remap<P>(destination: &mut [u32], positions: &P)
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
+    let vertex_count = positions.vertex_count();
+
     let callback = |_, _| true;
 
-    let mut table = HashMap::with_capacity_and_hasher(vertices.len(), BuildNoopHasher::default());
+    let mut table = HashMap::with_capacity_and_hasher(vertex_count, BuildNoopHasher::default());
 
-    for index in 0..vertices.len() {
+    for index in 0..vertex_count {
         let vertex = CustomVertex {
-            vertices,
+            positions,
             callback: &callback,
             index,
         };
@@ -707,14 +650,19 @@ where
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the resulting index buffer (`indices.len() * 2` elements)
-pub fn generate_adjacency_index_buffer(destination: &mut [u32], indices: &[u32], vertices: &Stream) {
+pub fn generate_adjacency_index_buffer<P>(destination: &mut [u32], indices: &[u32], positions: &P)
+where
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+{
+    let vertex_count = positions.vertex_count();
+
     assert!(indices.len().is_multiple_of(3));
     assert!(destination.len() >= indices.len() * 2);
 
     const NEXT: [usize; 4] = [1, 2, 0, 1];
 
     // build position remap: for each vertex, which other (canonical) vertex does it map to?
-    let remap = build_position_remap(indices, vertices);
+    let remap = build_position_remap(positions);
 
     // build edge set; this stores all triangle edges but we can look these up by any other wedge
     let mut edge_vertex_table = HashMap::with_capacity_and_hasher(indices.len(), BuildNoopHasher::default());
@@ -724,7 +672,7 @@ pub fn generate_adjacency_index_buffer(destination: &mut [u32], indices: &[u32],
             let i0 = i[e];
             let i1 = i[NEXT[e]];
             let i2 = i[NEXT[e + 1]];
-            assert!((i0 as usize) < vertices.len() && (i1 as usize) < vertices.len() && (i2 as usize) < vertices.len());
+            assert!((i0 as usize) < vertex_count && (i1 as usize) < vertex_count && (i2 as usize) < vertex_count);
 
             if let Entry::Vacant(entry) = edge_vertex_table.entry(Edge((remap[i0 as usize], remap[i1 as usize]))) {
                 // store vertex opposite to the edge
@@ -757,6 +705,7 @@ pub fn generate_adjacency_index_buffer(destination: &mut [u32], indices: &[u32],
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::vertex::from_slice;
 
     #[test]
     fn test_tesselation() {
@@ -773,7 +722,7 @@ mod test {
         const IB: [u32; 6] = [0, 1, 2, 5, 4, 3];
 
         let mut tessib = [0u32; 24];
-        generate_tessellation_index_buffer(&mut tessib, &IB, &Stream::from_slice(&VB));
+        generate_tessellation_index_buffer(&mut tessib, &IB, &VB);
 
         #[rustfmt::skip]
         let expected = [
@@ -796,6 +745,52 @@ mod test {
     }
 
     #[test]
+    fn test_tesselation_duplicate() {
+        // 0 1/4
+        // 2/5 3
+        const VB: [[f32; 3]; 6] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        // the first two triangles have the same positions, and use the duplicate vertices first
+        const IB: [u32; 9] = [5, 4, 3, 2, 1, 3, 0, 1, 2];
+
+        let mut tessib = [0u32; 36];
+        generate_tessellation_index_buffer(&mut tessib, &IB, &VB);
+
+        // dominant vertices are the first ones in the vertex buffer, opposing edges are the first ones in the index buffer
+        #[rustfmt::skip]
+        let expected = [
+            // patch 0
+            5, 4, 3,
+            2, 1,
+            4, 3,
+            3, 5,
+            2, 1, 3,
+
+            // patch 1
+            2, 1, 3,
+            2, 1,
+            1, 3,
+            3, 2,
+            2, 1, 3,
+
+            // patch 2
+            0, 1, 2,
+            0, 1,
+            4, 5,
+            2, 0,
+            0, 1, 2,
+        ];
+
+        assert_eq!(tessib, expected);
+    }
+
+    #[test]
     fn test_filter_triangles() {
         // v0/v3 match fully; v0/v4 match on prefix only
         const VB: [[u32; 3]; 5] = [[1, 0, 10], [2, 0, 20], [3, 0, 30], [1, 1, 10], [1, 1, 99]];
@@ -809,20 +804,15 @@ mod test {
             0, 4, 1, // degen prefix
         ];
 
-        // prefix only: vertex key is first 4 bytes
+        // prefix only: vertex key is the first element
         let mut sib = [0; IB.len()];
-        let slen = filter_index_buffer(&mut sib, &IB, &Stream::from_slice_with_subset(&VB, 0..4));
+        let slen = filter_index_buffer(&mut sib, &IB, &from_slice(&VB, |v| v[0]));
 
         assert_eq!(sib[..slen], [0, 1, 2, 2, 1, 0]);
 
-        // prefix+suffix: vertex key is first 4 and last 4 bytes
-        let streams = [
-            Stream::from_slice_with_subset(&VB, 0..4),
-            Stream::from_slice_with_subset(&VB, 8..12),
-        ];
-
+        // prefix+suffix: vertex key is the first and last element
         let mut mib = [0; IB.len()];
-        let mlen = filter_index_buffer_multi(&mut mib, &IB, &streams);
+        let mlen = filter_index_buffer(&mut mib, &IB, &from_slice(&VB, |v| (v[0], v[2])));
 
         assert_eq!(mib[..mlen], [0, 1, 2, 4, 1, 2, 2, 1, 0, 0, 4, 1]);
     }
@@ -842,7 +832,7 @@ mod test {
         const IB: [u32; 6] = [0, 1, 2, 5, 4, 3];
 
         let mut adjib = [0u32; 12];
-        generate_adjacency_index_buffer(&mut adjib, &IB, &Stream::from_slice(&VB));
+        generate_adjacency_index_buffer(&mut adjib, &IB, &VB);
 
         #[rustfmt::skip]
         let expected = [
@@ -938,7 +928,7 @@ mod test {
         let ib = [1, 3, 4];
 
         let mut remap = [0u32; 5];
-        let unique = generate_vertex_remap(&mut remap, Some(&ib), &Stream::from_slice(&vb));
+        let unique = generate_vertex_remap(&mut remap, Some(&ib), &vb);
         assert_eq!(unique, 3);
         assert_eq!(remap, [INVALID_INDEX, 0, INVALID_INDEX, 1, 2]);
 

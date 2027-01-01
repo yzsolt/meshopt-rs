@@ -2,6 +2,13 @@ pub mod buffer;
 pub mod cache;
 pub mod fetch;
 pub mod filter;
+mod key;
+mod source;
+
+pub use key::VertexKey;
+pub use source::{
+    FromCells, FromFn, FromSlice, VertexAttribSource, VertexAttribSourceMut, from_cells, from_fn, from_slice,
+};
 
 #[derive(Debug)]
 pub enum DecodeError {
@@ -39,45 +46,6 @@ impl TryFrom<u8> for VertexEncodingVersion {
             1 => Ok(Self::V1),
             _ => Err(DecodeError::UnsupportedVersion),
         }
-    }
-}
-
-pub trait Vertex<const ATTR_COUNT: usize = 0> {
-    const HAS_COLORS: bool = false;
-
-    fn pos(&self) -> [f32; 3];
-
-    fn attrs(&self) -> [f32; ATTR_COUNT] {
-        [0f32; ATTR_COUNT]
-    }
-
-    fn colors(&self) -> [f32; 3] {
-        [0f32; 3]
-    }
-}
-
-impl Vertex for [f32; 3] {
-    #[inline]
-    fn pos(&self) -> [f32; 3] {
-        *self
-    }
-}
-
-/// Vertex with positions and attributes that can be updated.
-pub trait VertexMut<const ATTR_COUNT: usize = 0>: Vertex<ATTR_COUNT> {
-    fn set_pos(&mut self, pos: [f32; 3]);
-
-    /// Must be implemented if `ATTR_COUNT` isn't 0.
-    fn set_attrs(&mut self, attrs: [f32; ATTR_COUNT]) {
-        let _ = attrs;
-        assert!(ATTR_COUNT == 0, "vertices with attributes must implement set_attrs");
-    }
-}
-
-impl VertexMut for [f32; 3] {
-    #[inline]
-    fn set_pos(&mut self, pos: [f32; 3]) {
-        *self = pos;
     }
 }
 

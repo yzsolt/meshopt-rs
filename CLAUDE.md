@@ -62,10 +62,14 @@ Upstream's C++ files map to modules here, with functions losing the `meshopt_` p
 | `remesher` | `remesh` |
 | `clusterizer`, `partition`, `simplifier`, `spatialorder`, `stripifier`, `quantization` | `cluster`, `partition`, `simplify`, `spatial_order`, `stripify`, `quantize` |
 
-Upstream's raw pointer + stride parameters are replaced by two abstractions:
+Upstream's raw pointer + stride parameters are replaced by one abstraction wherever vertex attributes are read as values:
 
-- `Vertex<const ATTR_COUNT: usize = 0>` (`src/vertex/mod.rs`): implemented by user vertex types; provides `pos()`, and optionally `attrs()` / `colors()`. Used by algorithms that need to interpret vertices (simplification, clusters, overdraw, spatial order). The attribute count is a compile-time constant.
-- `Stream` (`src/lib.rs`): untyped bytes with a stride and a per-element byte subset. Used by the `index::generator` functions that compare vertices bitwise; the `_multi` variants take several streams.
+- `VertexAttribSource<T>` (`src/vertex/source.rs`): random access to one attribute, with `vertex_count()` and `at()`. Implemented for slices, arrays and `Vec`s of `T`; `from_slice` picks a field of interleaved vertices, `from_fn` covers everything else. Each attribute (positions, normals, ...) is a separate parameter, as upstream. Name what is read (`from_slice(&triangles, Cone::pos)`) instead of relying on conversions.
+- `VertexAttribSourceMut<T>`: adds `set()`. `from_cells` allows several sources to update different fields of the same vertices.
+
+Required sources are generic (`positions: &P`), optional ones are `Option<&dyn VertexAttribSource<_>>`, so that `None` doesn't need a type annotation.
+
+Functions that compare vertices bitwise (`generate_vertex_remap`, `generate_shadow_index_buffer`, `filter_index_buffer`) take a source of `VertexKey`s (`src/vertex/key.rs`): numbers, arrays and tuples of them, or `&[u8]` for runtime layouts. Upstream's `Multi` variants aren't needed, as a tuple key can combine several attributes, even from separate buffers (`from_fn(n, |i| (positions[i], uvs[i]))`).
 
 Conventions shared by the public API:
 

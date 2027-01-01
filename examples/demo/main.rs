@@ -3,6 +3,7 @@
 mod clusterlod;
 mod nanite;
 
+use meshopt_rs::INVALID_INDEX;
 use meshopt_rs::cluster::*;
 use meshopt_rs::index::buffer::*;
 use meshopt_rs::index::generator::*;
@@ -23,8 +24,8 @@ use meshopt_rs::vertex::buffer::*;
 use meshopt_rs::vertex::cache::*;
 use meshopt_rs::vertex::fetch::*;
 use meshopt_rs::vertex::*;
-use meshopt_rs::{INVALID_INDEX, Stream};
 
+use std::cell::Cell;
 use std::env;
 use std::f64::consts::PI;
 use std::fmt::Debug;
@@ -39,46 +40,10 @@ struct DemoVertex {
     t: [f32; 2],
 }
 
-impl Vertex<3> for DemoVertex {
-    fn pos(&self) -> [f32; 3] {
-        self.p
-    }
-
-    fn attrs(&self) -> [f32; 3] {
-        self.n
-    }
-}
-
-impl VertexMut<3> for DemoVertex {
-    fn set_pos(&mut self, pos: [f32; 3]) {
-        self.p = pos;
-    }
-
-    fn set_attrs(&mut self, attrs: [f32; 3]) {
-        self.n = attrs;
-    }
-}
-
-// includes all attributes, for the clustered LOD demo
-impl Vertex<5> for DemoVertex {
-    fn pos(&self) -> [f32; 3] {
-        self.p
-    }
-
-    fn attrs(&self) -> [f32; 5] {
-        [self.n[0], self.n[1], self.n[2], self.t[0], self.t[1]]
-    }
-}
-
-impl Vertex<0> for DemoVertex {
-    fn pos(&self) -> [f32; 3] {
-        self.p
-    }
-}
-
-impl VertexMut for DemoVertex {
-    fn set_pos(&mut self, pos: [f32; 3]) {
-        self.p = pos;
+impl DemoVertex {
+    // all attributes, for comparing entire vertices
+    fn key(&self) -> ([f32; 3], [f32; 3], [f32; 2]) {
+        (self.p, self.n, self.t)
     }
 }
 
@@ -151,7 +116,7 @@ impl Mesh {
 
         let mut remap = vec![0; total_indices];
 
-        let total_vertices = generate_vertex_remap(&mut remap, None, &Stream::from_slice(&vertices));
+        let total_vertices = generate_vertex_remap(&mut remap, None, &from_slice(&vertices, DemoVertex::key));
 
         result.indices = remap;
 
@@ -264,7 +229,12 @@ fn optimize(mesh: &Mesh, fifo: bool) {
     // reorder indices for overdraw, balancing overdraw and vertex cache efficiency
     const THRESHOLD: f32 = 1.01; // allow up to 1% worse ACMR to get more reordering opportunities for overdraw
     let indices_copy = copy.indices.clone();
-    optimize_overdraw(&mut copy.indices, &indices_copy, &copy.vertices, THRESHOLD);
+    optimize_overdraw(
+        &mut copy.indices,
+        &indices_copy,
+        &from_slice(&copy.vertices, |v| v.p),
+        THRESHOLD,
+    );
 
     // vertex fetch optimization should go last as it depends on the final index order
     optimize_vertex_fetch(&mut copy.vertices, &mut copy.indices, &mesh.vertices);
@@ -273,7 +243,7 @@ fn optimize(mesh: &Mesh, fifo: bool) {
 
     let vcs = analyze_vertex_cache(&copy.indices, copy.vertices.len(), 16, 0, 0);
     let vfs = analyze_vertex_fetch(&copy.indices, copy.vertices.len(), std::mem::size_of::<DemoVertex>());
-    let os = analyze_overdraw(&copy.indices, &copy.vertices);
+    let os = analyze_overdraw(&copy.indices, &from_slice(&copy.vertices, |v| v.p));
 
     let vcs_nv = analyze_vertex_cache(&copy.indices, copy.vertices.len(), 32, 32, 32);
     let vcs_amd = analyze_vertex_cache(&copy.indices, copy.vertices.len(), 14, 64, 128);
@@ -442,7 +412,7 @@ fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reord
         &mut meshlet_vertices,
         &mut meshlet_triangles,
         &mesh.indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
         max_vertices,
         max_triangles,
         0.0,
@@ -579,8 +549,7 @@ fn encode_meshlets_dxr(mesh: &Mesh, max_triangles: usize, min_exp: i32, level: u
     let max_meshlets = build_meshlets_bound(mesh.indices.len(), max_vertices, min_triangles);
 
     let mut shadow_indices = vec![0u32; mesh.indices.len()];
-    let position_stream = Stream::from_slice_with_subset(&mesh.vertices, 0..std::mem::size_of::<f32>() * 3);
-    generate_shadow_index_buffer(&mut shadow_indices, &mesh.indices, &position_stream);
+    generate_shadow_index_buffer(&mut shadow_indices, &mesh.indices, &from_slice(&mesh.vertices, |v| v.p));
 
     let mut meshlets = vec![Meshlet::default(); max_meshlets];
     let mut meshlet_vertices = vec![0u32; mesh.indices.len()];
@@ -591,7 +560,7 @@ fn encode_meshlets_dxr(mesh: &Mesh, max_triangles: usize, min_exp: i32, level: u
         &mut meshlet_vertices,
         &mut meshlet_triangles,
         &shadow_indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
         max_vertices,
         min_triangles,
         max_triangles,
@@ -867,7 +836,7 @@ fn simplify_mesh(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     let size = simplify(
         &mut lod.indices,
         &mesh.indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
         target_index_count,
         target_error,
         options,
@@ -905,10 +874,11 @@ fn simplify_attr(mesh: &Mesh, threshold: f32, options: SimplificationOptions) {
     const ATTR_WEIGHTS: [f32; 3] = [NRM_WEIGHT, NRM_WEIGHT, NRM_WEIGHT];
 
     lod.indices.resize(mesh.indices.len(), 0); // note: simplify needs space for index_count elements in the destination array, not target_index_count
-    let size = simplify_with_attributes::<DemoVertex, 3>(
+    let size = simplify_with_attributes(
         &mut lod.indices,
         &mesh.indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
+        &from_slice(&mesh.vertices, |v| v.n),
         &ATTR_WEIGHTS,
         None,
         target_index_count,
@@ -946,9 +916,14 @@ fn simplify_update(mesh: &Mesh, threshold: f32, options: SimplificationOptions) 
     const ATTR_WEIGHTS: [f32; 3] = [NRM_WEIGHT, NRM_WEIGHT, NRM_WEIGHT];
 
     let mut lod = mesh.clone(); // start from the original mesh
-    let size = simplify_with_update::<DemoVertex, 3>(
+
+    // note: cells allow updating positions and normals of the same vertices
+    let cells = Cell::from_mut(&mut lod.vertices[..]).as_slice_of_cells();
+
+    let size = simplify_with_update(
         &mut lod.indices,
-        &mut lod.vertices,
+        &mut from_cells(cells, |v| v.p, |v, p| v.p = p),
+        &mut from_cells(cells, |v| v.n, |v, n| v.n = n),
         &ATTR_WEIGHTS,
         None,
         target_index_count,
@@ -998,7 +973,7 @@ fn simplify_mesh_sloppy(mesh: &Mesh, threshold: f32) {
     let size = simplify_sloppy(
         &mut lod.indices,
         &mesh.indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
         None,
         target_index_count,
         target_error,
@@ -1038,7 +1013,13 @@ fn simplify_mesh_points(mesh: &Mesh, threshold: f32) {
     }
 
     let mut indices = vec![0; target_vertex_count];
-    let size = simplify_points(&mut indices, &mesh.vertices, target_vertex_count, 0.0);
+    let size = simplify_points(
+        &mut indices,
+        &from_slice(&mesh.vertices, |v| v.p),
+        None,
+        target_vertex_count,
+        0.0,
+    );
     indices.resize(size, Default::default());
 
     let duration = start.elapsed();
@@ -1084,7 +1065,7 @@ fn simplify_mesh_complete(mesh: &Mesh) {
         let size = simplify(
             lod,
             source,
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
             target_index_count,
             target_error,
             SimplificationOptions::empty(),
@@ -1101,7 +1082,7 @@ fn simplify_mesh_complete(mesh: &Mesh) {
         let indices_copy = lod.clone();
         optimize_vertex_cache(lod, &indices_copy, mesh.vertices.len());
         let indices_copy = lod.clone();
-        optimize_overdraw(lod, &indices_copy, &mesh.vertices, 1.0);
+        optimize_overdraw(lod, &indices_copy, &from_slice(&mesh.vertices, |v| v.p), 1.0);
     }
 
     // concatenate all LODs into one IB
@@ -1219,7 +1200,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
         &mut meshlet_vertices,
         &mut meshlet_triangles,
         &mesh.indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
         MAX_VERTICES,
         MAX_TRIANGLES,
         0.0,
@@ -1230,7 +1211,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
 
     // generate position remap; we'll use that to partition clusters using position-only adjacency
     let mut remap = vec![0u32; mesh.vertices.len()];
-    generate_position_remap(&mut remap, &mesh.vertices);
+    generate_position_remap(&mut remap, &from_slice(&mesh.vertices, |v| v.p));
 
     // partition clusters in groups; each group will be simplified separately and the boundaries between groups will be preserved
     let mut cluster_indices = Vec::with_capacity(mesh.indices.len());
@@ -1253,7 +1234,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
         &mut partition,
         &cluster_indices,
         &cluster_sizes,
-        Some(&mesh.vertices),
+        Some(&from_slice(&mesh.vertices, |v| v.p)),
         mesh.vertices.len(),
         TARGET_GROUP_SIZE,
     );
@@ -1275,7 +1256,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
 
     let parttime = Instant::now();
 
-    let scale = simplify_scale(&mesh.vertices);
+    let scale = simplify_scale(&from_slice(&mesh.vertices, |v| v.p));
 
     let mut lod = Vec::with_capacity(mesh.indices.len());
 
@@ -1322,7 +1303,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
         let group_size = simplify(
             &mut dest,
             &lod[group_offset..],
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
             group_target,
             group_target_error,
             options,
@@ -1401,8 +1382,7 @@ fn shadow(mesh: &Mesh) {
     let start = Instant::now();
     // this index buffer can be used for position-only rendering using the same vertex data that the original index buffer uses
     let mut shadow_indices = vec![0; mesh.indices.len()];
-    let position_stream = Stream::from_slice_with_subset(&mesh.vertices, 0..std::mem::size_of::<f32>() * 3);
-    generate_shadow_index_buffer(&mut shadow_indices, &mesh.indices, &position_stream);
+    generate_shadow_index_buffer(&mut shadow_indices, &mesh.indices, &from_slice(&mesh.vertices, |v| v.p));
     let duration = start.elapsed();
 
     // while you can't optimize the vertex data after shadow IB was constructed, you can and should optimize the shadow IB for vertex cache
@@ -1481,7 +1461,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
             &mut meshlet_vertices,
             &mut meshlet_triangles,
             &mesh.indices,
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
             MAX_VERTICES,
             min_triangles,
             max_triangles,
@@ -1494,7 +1474,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
             &mut meshlet_vertices,
             &mut meshlet_triangles,
             &mesh.indices,
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
             MAX_VERTICES,
             min_triangles,
             max_triangles,
@@ -1507,7 +1487,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
             &mut meshlet_vertices,
             &mut meshlet_triangles,
             &mesh.indices,
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
             MAX_VERTICES,
             max_triangles,
             CONE_WEIGHT,
@@ -1623,7 +1603,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
         let bounds = compute_meshlet_bounds(
             m.vertices(&meshlet_vertices),
             m.triangles(&meshlet_triangles),
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
         );
 
         *radius = bounds.radius as f64;
@@ -1678,7 +1658,7 @@ fn spatial_sort_mesh(mesh: &Mesh) {
     let start = Instant::now();
 
     let mut remap = vec![0; mesh.vertices.len()];
-    spatial_sort_remap(&mut remap, &mesh.vertices);
+    spatial_sort_remap(&mut remap, &from_slice(&mesh.vertices, |v| v.p));
 
     let duration = start.elapsed();
 
@@ -1704,7 +1684,7 @@ fn spatial_sort_mesh_triangles(mesh: &Mesh) {
 
     let start = Instant::now();
 
-    spatial_sort_triangles(&mut copy.indices, &mesh.indices, &copy.vertices);
+    spatial_sort_triangles(&mut copy.indices, &mesh.indices, &from_slice(&copy.vertices, |v| v.p));
 
     let duration = start.elapsed();
 
@@ -1787,15 +1767,11 @@ where
 
     let start = Instant::now();
 
-    let streams = [
-        Stream::from_slice(&unindexed_pos),
-        Stream::from_slice(&unindexed_nrm),
-        Stream::from_slice(&unindexed_uv),
-    ];
+    let attributes = from_fn(total_indices, |i| (unindexed_pos[i], unindexed_nrm[i], unindexed_uv[i]));
 
     let mut remap = vec![0; total_indices];
 
-    let total_vertices = generate_vertex_remap_multi(&mut remap, None, &streams);
+    let total_vertices = generate_vertex_remap(&mut remap, None, &attributes);
 
     let mut indices = remap.clone();
 
@@ -1824,11 +1800,9 @@ where
     let optimize = start.elapsed();
     let start = Instant::now();
 
-    // note: since shadow index buffer is computed based on regular vertex/index buffer, the stream points at the indexed data - not `unindexed_pos`
-    let shadow_stream = Stream::from_slice(&pos);
-
+    // note: since shadow index buffer is computed based on regular vertex/index buffer, the positions are the indexed data - not `unindexed_pos`
     let mut shadow_indices = vec![0; total_indices];
-    generate_shadow_index_buffer_multi(&mut shadow_indices, &indices, &[shadow_stream]);
+    generate_shadow_index_buffer(&mut shadow_indices, &indices, &pos);
 
     let shadow_indices_copy = shadow_indices.clone();
     optimize_vertex_cache(&mut shadow_indices, &shadow_indices_copy, total_vertices);
@@ -1850,8 +1824,7 @@ fn filter_triangles(mesh: &Mesh) {
     let start = Instant::now();
 
     let mut newindices = vec![0u32; mesh.indices.len()];
-    let position_stream = Stream::from_slice_with_subset(&mesh.vertices, 0..std::mem::size_of::<f32>() * 3);
-    let size = filter_index_buffer(&mut newindices, &mesh.indices, &position_stream);
+    let size = filter_index_buffer(&mut newindices, &mesh.indices, &from_slice(&mesh.vertices, |v| v.p));
     newindices.truncate(size);
 
     let duration = start.elapsed();
@@ -1870,7 +1843,7 @@ fn tessellation_adjacency(mesh: &Mesh) {
 
     // 12 indices per input triangle
     let mut tessib = vec![0u32; mesh.indices.len() * 4];
-    generate_tessellation_index_buffer(&mut tessib, &mesh.indices, &Stream::from_slice(&mesh.vertices));
+    generate_tessellation_index_buffer(&mut tessib, &mesh.indices, &from_slice(&mesh.vertices, |v| v.p));
 
     let tess = start.elapsed();
 
@@ -1878,7 +1851,7 @@ fn tessellation_adjacency(mesh: &Mesh) {
 
     // 6 indices per input triangle
     let mut adjib = vec![0u32; mesh.indices.len() * 4];
-    generate_adjacency_index_buffer(&mut adjib, &mesh.indices, &Stream::from_slice(&mesh.vertices));
+    generate_adjacency_index_buffer(&mut adjib, &mesh.indices, &from_slice(&mesh.vertices, |v| v.p));
 
     let adj = start.elapsed();
 
@@ -1947,7 +1920,7 @@ fn spatial_cluster_mesh_points(mesh: &Mesh, cluster_size: usize) {
     let start = Instant::now();
 
     let mut index = vec![0u32; mesh.vertices.len()];
-    spatial_cluster_points(&mut index, &mesh.vertices, cluster_size);
+    spatial_cluster_points(&mut index, &from_slice(&mesh.vertices, |v| v.p), cluster_size);
 
     let duration = start.elapsed();
 
@@ -1991,13 +1964,16 @@ fn reindex_fuzzy(mesh: &Mesh) {
 
     let start = Instant::now();
 
-    let up = generate_vertex_remap(&mut remap, Some(&mesh.indices), &Stream::from_slice(&pv));
+    let up = generate_vertex_remap(&mut remap, Some(&mesh.indices), &from_slice(&pv, |v| (v.p, v.n, v.t)));
 
     let middle = Instant::now();
 
-    let uf = generate_vertex_remap_custom(&mut remap, Some(&mesh.indices), &mesh.vertices, |lhs, rhs| {
-        reindex_compare(&mesh.vertices, lhs, rhs)
-    });
+    let uf = generate_vertex_remap_custom(
+        &mut remap,
+        Some(&mesh.indices),
+        &from_slice(&mesh.vertices, |v| v.p),
+        |lhs, rhs| reindex_compare(&mesh.vertices, lhs, rhs),
+    );
 
     let end = Instant::now();
 
@@ -2018,7 +1994,7 @@ fn reindex_fuzzy(mesh: &Mesh) {
 fn coverage(mesh: &Mesh) {
     let start = Instant::now();
 
-    let cs = analyze_coverage(&mesh.indices, &mesh.vertices);
+    let cs = analyze_coverage(&mesh.indices, &from_slice(&mesh.vertices, |v| v.p));
 
     let duration = start.elapsed();
 
@@ -2052,7 +2028,9 @@ fn tangents(mesh: &Mesh) {
     generate_tangents(
         &mut tangents,
         Some(&mesh.indices),
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
+        &from_slice(&mesh.vertices, |v| v.n),
+        &from_slice(&mesh.vertices, |v| v.t),
         TangentOptions::empty(),
     );
 
@@ -2115,7 +2093,13 @@ fn normals(mesh: &Mesh, smoothing: f32) {
     let start = Instant::now();
 
     let crease = 1.0; // 1 rad ~= 60 deg
-    generate_normals(&mut normals, Some(&mesh.indices), &mesh.vertices, crease, smoothing);
+    generate_normals(
+        &mut normals,
+        Some(&mesh.indices),
+        &from_slice(&mesh.vertices, |v| v.p),
+        crease,
+        smoothing,
+    );
 
     let middle = Instant::now();
 
@@ -2130,7 +2114,7 @@ fn normals(mesh: &Mesh, smoothing: f32) {
         .collect();
 
     let mut remap = vec![0; mesh.indices.len()];
-    let vertex_count = generate_vertex_remap(&mut remap, None, &Stream::from_slice(&unindexed));
+    let vertex_count = generate_vertex_remap(&mut remap, None, &from_slice(&unindexed, DemoVertex::key));
 
     let mut newindices: Vec<u32> = (0..mesh.indices.len() as u32).collect();
     remap_index_buffer(&mut newindices, &remap);
@@ -2153,10 +2137,11 @@ fn normals(mesh: &Mesh, smoothing: f32) {
 #[cfg(feature = "experimental")]
 fn remesh_mesh(mesh: &Mesh, resolution: usize, options: RemeshOptions) {
     let start = Instant::now();
-    let capacity = remesh::<DemoVertex>(None, &mesh.indices, &mesh.vertices, resolution, options);
+    let positions = from_slice(&mesh.vertices, |v| v.p);
+    let capacity = remesh(None, &mesh.indices, &positions, resolution, options);
     let middle = Instant::now();
     let mut triangles = vec![[0.0; 3]; capacity * 3];
-    let count = remesh(Some(&mut triangles), &mesh.indices, &mesh.vertices, resolution, options);
+    let count = remesh(Some(&mut triangles), &mesh.indices, &positions, resolution, options);
     let end = Instant::now();
 
     assert!(count <= capacity);

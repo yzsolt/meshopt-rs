@@ -4,7 +4,7 @@
 // Takio Kurita. An efficient agglomerative clustering algorithm using a heap. 1991
 
 use crate::INVALID_INDEX;
-use crate::vertex::Vertex;
+use crate::vertex::VertexAttribSource;
 
 // To avoid excessive recursion for malformed inputs, we switch to bisection after some depth
 const MERGE_DEPTH_CUTOFF: i32 = 40;
@@ -54,15 +54,15 @@ fn filter_cluster_indices(
     offsets[cluster_index_counts.len()] = cluster_write as u32;
 }
 
-fn compute_cluster_bounds<V>(indices: &[u32], vertices: &[V], out_center: &mut [f32; 3]) -> f32
+fn compute_cluster_bounds<P>(indices: &[u32], positions: &P, out_center: &mut [f32; 3]) -> f32
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     let mut center = [0f32; 3];
 
     // approximate center of the cluster by averaging all vertex positions
     for v in indices {
-        let p = vertices[*v as usize].pos();
+        let p = positions.at(*v as usize);
 
         center[0] += p[0];
         center[1] += p[1];
@@ -80,7 +80,7 @@ where
     let mut radiussq = 0f32;
 
     for v in indices {
-        let p = vertices[*v as usize].pos();
+        let p = positions.at(*v as usize);
 
         let d2 = (p[0] - center[0]) * (p[0] - center[0])
             + (p[1] - center[1]) * (p[1] - center[1])
@@ -521,7 +521,7 @@ fn merge_spatial(
 }
 
 /// Partitions clusters into groups of similar size, prioritizing grouping clusters that share vertices or are close to each other.
-/// When vertices are not provided, only clusters that share vertices will be grouped together, which may result in small partitions for some inputs.
+/// When vertex positions are not provided, only clusters that share vertices will be grouped together, which may result in small partitions for some inputs.
 ///
 /// Returns the total number of partitions. `destination[i]` will contain the partition id for cluster `i`.
 ///
@@ -530,19 +530,16 @@ fn merge_spatial(
 /// * `destination`: must contain enough space for the resulting partition data (`cluster_index_counts.len()` elements)
 /// * `cluster_indices`: should have the vertex indices referenced by each cluster, stored sequentially
 /// * `cluster_index_counts`: should have the number of indices in each cluster; sum of all counts must be equal to `cluster_indices.len()`
-/// * `vertices`: can be `None`; when it's not `None`, their positions are used to group clusters that are close to each other
+/// * `positions`: can be `None`; when it's not `None`, positions are used to group clusters that are close to each other
 /// * `target_partition_size`: target size for each partition, in clusters; the resulting partitions may be smaller or larger (up to target + target/3)
-pub fn partition_clusters<V>(
+pub fn partition_clusters(
     destination: &mut [u32],
     cluster_indices: &[u32],
     cluster_index_counts: &[u32],
-    vertices: Option<&[V]>,
+    positions: Option<&dyn VertexAttribSource<[f32; 3]>>,
     vertex_count: usize,
     target_partition_size: usize,
-) -> usize
-where
-    V: Vertex,
-{
+) -> usize {
     assert!(target_partition_size > 0);
 
     let max_partition_size = target_partition_size + target_partition_size / 3;
@@ -584,10 +581,10 @@ where
         assert!(groups[i].vertices > 0);
 
         // compute bounding sphere for each cluster if positions are provided
-        if let Some(vertices) = vertices {
+        if let Some(positions) = positions {
             groups[i].radius = compute_cluster_bounds(
                 &cluster_indices[cluster_offsets[i] as usize..cluster_offsets[i + 1] as usize],
-                vertices,
+                positions,
                 &mut groups[i].center,
             );
         }
@@ -632,7 +629,7 @@ where
             id as i32,
             &adjacency,
             max_partition_size,
-            /* use_bounds= */ vertices.is_some(),
+            /* use_bounds= */ positions.is_some(),
             &mut shared_acc,
         );
 
@@ -664,7 +661,7 @@ where
         groups[best_group].vertices = 0;
 
         // merge bounding spheres if bounds are available
-        if vertices.is_some() {
+        if positions.is_some() {
             let source = groups[best_group].clone();
             merge_bounds(&mut groups[id], &source);
             groups[best_group].radius = 0.0;
@@ -684,7 +681,7 @@ where
     }
 
     // if vertex positions are provided, we do a final pass to see if we can merge small groups based on spatial locality alone
-    if vertices.is_some() {
+    if positions.is_some() {
         let mut merge_order: Vec<u32> = (0..cluster_count as u32)
             .filter(|i| groups[*i as usize].size > 0)
             .collect();
@@ -725,8 +722,6 @@ where
 mod test {
     use super::*;
 
-    const NO_VERTICES: Option<&[[f32; 3]]> = None;
-
     #[test]
     fn test_partition_basic() {
         // 0   1   2
@@ -745,13 +740,13 @@ mod test {
         let cc = [6; 4];
         let mut part = [0; 4];
 
-        assert_eq!(partition_clusters(&mut part, &ci, &cc, NO_VERTICES, 13, 1), 4);
+        assert_eq!(partition_clusters(&mut part, &ci, &cc, None, 13, 1), 4);
         assert_eq!(part, [0, 1, 2, 3]);
 
-        assert_eq!(partition_clusters(&mut part, &ci, &cc, NO_VERTICES, 13, 2), 2);
+        assert_eq!(partition_clusters(&mut part, &ci, &cc, None, 13, 2), 2);
         assert_eq!(part, [0, 0, 1, 1]);
 
-        assert_eq!(partition_clusters(&mut part, &ci, &cc, NO_VERTICES, 13, 4), 1);
+        assert_eq!(partition_clusters(&mut part, &ci, &cc, None, 13, 4), 1);
         assert_eq!(part, [0, 0, 0, 0]);
     }
 
@@ -777,7 +772,7 @@ mod test {
         let cc = [3; 3];
         let mut part = [0; 3];
 
-        assert_eq!(partition_clusters(&mut part, &ci, &cc, NO_VERTICES, 7, 2), 2);
+        assert_eq!(partition_clusters(&mut part, &ci, &cc, None, 7, 2), 2);
         assert_eq!(part, [0, 0, 1]);
 
         assert_eq!(partition_clusters(&mut part, &ci, &cc, Some(&vb), 7, 2), 2);
@@ -808,7 +803,7 @@ mod test {
         let cc = [3; 3];
         let mut part = [0; 3];
 
-        assert_eq!(partition_clusters(&mut part, &ci, &cc, NO_VERTICES, 9, 2), 3);
+        assert_eq!(partition_clusters(&mut part, &ci, &cc, None, 9, 2), 3);
         assert_eq!(part, [0, 1, 2]);
 
         assert_eq!(partition_clusters(&mut part, &ci, &cc, Some(&vb), 9, 2), 2);
@@ -822,12 +817,12 @@ mod test {
         let cc = [3; 8];
         let mut part = [!0; 8];
 
-        assert_eq!(partition_clusters(&mut part, &ci, &cc, NO_VERTICES, 3, 8), 1);
+        assert_eq!(partition_clusters(&mut part, &ci, &cc, None, 3, 8), 1);
         assert_eq!(part, [0; 8]);
     }
 
     #[test]
     fn test_partition_empty() {
-        assert_eq!(partition_clusters(&mut [], &[], &[], NO_VERTICES, 0, 8), 0);
+        assert_eq!(partition_clusters(&mut [], &[], &[], None, 0, 8), 0);
     }
 }

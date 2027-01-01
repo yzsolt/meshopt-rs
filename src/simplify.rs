@@ -15,7 +15,7 @@ use crate::INVALID_INDEX;
 use crate::Vector3;
 use crate::hash::BuildNoopHasher;
 use crate::util::zero_inverse;
-use crate::vertex::{Vertex, VertexMut, calc_pos_extents};
+use crate::vertex::{VertexAttribSource, VertexAttribSourceMut, calc_pos_extents, from_fn};
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::fmt::Debug;
@@ -144,25 +144,22 @@ mod hash {
     }
 }
 
-fn build_position_remap<V, const ATTR_COUNT: usize>(
+fn build_position_remap<P>(
     remap: &mut [u32],
     wedge: Option<&mut [u32]>,
-    vertices: &[V],
+    positions: &P,
     vertex_count: usize,
     sparse_remap: Option<&[u32]>,
 ) where
-    V: Vertex<ATTR_COUNT>,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
-    let mut table = HashMap::with_capacity_and_hasher(vertices.len(), BuildNoopHasher::default());
+    let mut table = HashMap::with_capacity_and_hasher(vertex_count, BuildNoopHasher::default());
 
     // build forward remap: for each vertex, which other (canonical) vertex does it map to?
     // we use position equivalence for this, and remap vertices to other existing vertices
-    for (index, vertex) in vertices[0..vertex_count].iter().enumerate() {
-        let vp = if let Some(remap) = sparse_remap {
-            vertices[remap[index] as usize].pos()
-        } else {
-            vertex.pos()
-        };
+    for index in 0..vertex_count {
+        let ri = sparse_remap.map_or(index, |remap| remap[index] as usize);
+        let vp = positions.at(ri);
 
         remap[index] = match table.entry(hash::VertexPosition(vp)) {
             Entry::Occupied(entry) => *entry.get(),
@@ -195,16 +192,13 @@ fn build_position_remap<V, const ATTR_COUNT: usize>(
     }
 }
 
-fn build_sparse_remap<V, const ATTR_COUNT: usize>(indices: &mut [u32], vertices: &[V]) -> Vec<u32>
-where
-    V: Vertex<ATTR_COUNT>,
-{
+fn build_sparse_remap(indices: &mut [u32], vertex_count: usize) -> Vec<u32> {
     // use a bit set to compute the precise number of unique vertices
-    let mut filter = vec![0u8; vertices.len().div_ceil(8)];
+    let mut filter = vec![0u8; vertex_count.div_ceil(8)];
 
     let mut unique = 0;
     for index in indices.iter().map(|i| *i as usize) {
-        assert!(index < vertices.len());
+        assert!(index < vertex_count);
 
         unique += ((filter[index / 8] & (1 << (index % 8))) == 0) as usize;
         filter[index / 8] |= 1 << (index % 8);
@@ -516,21 +510,17 @@ fn classify_vertices(
     }
 }
 
-fn rescale_positions<V, const ATTR_COUNT: usize>(
+fn rescale_positions<P>(
     result: &mut [Vector3],
-    vertices: &[V],
+    positions: &P,
     sparse_remap: Option<&[u32]>,
     out_offset: Option<&mut [f32; 3]>,
 ) -> f32
 where
-    V: Vertex<ATTR_COUNT>,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     let (minv, extent) = if let Some(remap) = sparse_remap {
-        for (v, r) in remap
-            .iter()
-            .map(|ri| vertices[*ri as usize].pos())
-            .zip(result.iter_mut())
-        {
+        for (v, r) in remap.iter().map(|ri| positions.at(*ri as usize)).zip(result.iter_mut()) {
             *r = Vector3 {
                 x: v[0],
                 y: v[1],
@@ -538,9 +528,11 @@ where
             };
         }
 
-        calc_pos_extents(remap.iter().map(|ri| vertices[*ri as usize].pos()))
+        calc_pos_extents(remap.iter().map(|ri| positions.at(*ri as usize)))
     } else {
-        for (v, r) in vertices.iter().map(|v| v.pos()).zip(result.iter_mut()) {
+        let vertex_count = positions.vertex_count();
+
+        for (v, r) in (0..vertex_count).map(|i| positions.at(i)).zip(result.iter_mut()) {
             *r = Vector3 {
                 x: v[0],
                 y: v[1],
@@ -548,7 +540,7 @@ where
             };
         }
 
-        calc_pos_extents(vertices.iter().map(|v| v.pos()))
+        calc_pos_extents((0..vertex_count).map(|i| positions.at(i)))
     };
 
     let scale = zero_inverse(extent);
@@ -566,32 +558,23 @@ where
     extent
 }
 
-fn rescale_attributes<V, const ATTR_COUNT: usize>(
-    vertices: &[V],
+fn rescale_attributes<A, const ATTR_COUNT: usize>(
+    attributes: &A,
     vertex_count: usize,
     attribute_weights: &[f32; ATTR_COUNT],
     sparse_remap: Option<&[u32]>,
 ) -> Vec<[f32; ATTR_COUNT]>
 where
-    V: Vertex<ATTR_COUNT>,
+    A: VertexAttribSource<[f32; ATTR_COUNT]> + ?Sized,
 {
     let mut vertex_weighted_attrs = vec![[0f32; ATTR_COUNT]; vertex_count];
 
-    for (weighted_attrs, (i, vertex)) in vertex_weighted_attrs.iter_mut().zip(vertices.iter().enumerate()) {
-        if let Some(remap) = sparse_remap {
-            for (weighted_attr, (attr, attr_weight)) in weighted_attrs
-                .iter_mut()
-                .zip(vertices[remap[i] as usize].attrs().iter().zip(attribute_weights.iter()))
-            {
-                *weighted_attr = attr * attr_weight;
-            }
-        } else {
-            for (weighted_attr, (attr, attr_weight)) in weighted_attrs
-                .iter_mut()
-                .zip(vertex.attrs().iter().zip(attribute_weights.iter()))
-            {
-                *weighted_attr = attr * attr_weight;
-            }
+    for (i, weighted_attrs) in vertex_weighted_attrs.iter_mut().enumerate() {
+        let ri = sparse_remap.map_or(i, |remap| remap[i] as usize);
+        let attrs = attributes.at(ri);
+
+        for k in 0..ATTR_COUNT {
+            weighted_attrs[k] = attrs[k] * attribute_weights[k];
         }
     }
 
@@ -610,13 +593,15 @@ struct VertexUpdate<const ATTR_COUNT: usize> {
     vertex_update: Vec<bool>,
 }
 
-fn finalize_vertices<V, const ATTR_COUNT: usize>(
-    vertices: &mut [V],
+fn finalize_vertices<P, A, const ATTR_COUNT: usize>(
+    positions: &mut P,
+    attributes: &mut A,
     attribute_weights: &[f32; ATTR_COUNT],
     update: &VertexUpdate<ATTR_COUNT>,
     vertex_lock: Option<&[SimplificationVertexFlags]>,
 ) where
-    V: VertexMut<ATTR_COUNT>,
+    P: VertexAttribSourceMut<[f32; 3]> + ?Sized,
+    A: VertexAttribSourceMut<[f32; ATTR_COUNT]> + ?Sized,
 {
     for (i, p) in update.vertex_positions.iter().enumerate() {
         if !update.vertex_update[i] {
@@ -624,7 +609,6 @@ fn finalize_vertices<V, const ATTR_COUNT: usize>(
         }
 
         let ri = update.sparse_remap.as_ref().map_or(i, |remap| remap[i] as usize);
-        let v = &mut vertices[ri];
 
         // updating externally locked vertices is not allowed
         if vertex_lock.is_some_and(|lock| lock[ri].contains(SimplificationVertexFlags::SimplifyVertexLock)) {
@@ -633,16 +617,19 @@ fn finalize_vertices<V, const ATTR_COUNT: usize>(
 
         // moving locked vertices may result in floating point drift
         if update.vertex_kind[i] != VertexKind::Locked {
-            v.set_pos([
-                p.x * update.vertex_scale + update.vertex_offset[0],
-                p.y * update.vertex_scale + update.vertex_offset[1],
-                p.z * update.vertex_scale + update.vertex_offset[2],
-            ]);
+            positions.set(
+                ri,
+                [
+                    p.x * update.vertex_scale + update.vertex_offset[0],
+                    p.y * update.vertex_scale + update.vertex_offset[1],
+                    p.z * update.vertex_scale + update.vertex_offset[2],
+                ],
+            );
         }
 
         if ATTR_COUNT > 0 {
             let sa = &update.vertex_attributes[i];
-            let mut va = v.attrs();
+            let mut va = attributes.at(ri);
 
             for k in 0..ATTR_COUNT {
                 // attributes with zero weights are not updated
@@ -651,7 +638,7 @@ fn finalize_vertices<V, const ATTR_COUNT: usize>(
                 }
             }
 
-            v.set_attrs(va);
+            attributes.set(ri, va);
         }
     }
 }
@@ -2484,18 +2471,16 @@ fn fill_cell_quadrics(
     }
 }
 
-fn fill_cell_reservoirs<V>(
+fn fill_cell_reservoirs(
     cell_reservoirs: &mut [Reservoir],
     vertex_positions: &[Vector3],
-    vertices: &[V],
+    vertex_colors: Option<&dyn VertexAttribSource<[f32; 3]>>,
     vertex_cells: &[u32],
-) where
-    V: Vertex,
-{
-    for (cell, (vp, v)) in vertex_cells.iter().zip(vertex_positions.iter().zip(vertices.iter())) {
+) {
+    for ((i, cell), vp) in vertex_cells.iter().enumerate().zip(vertex_positions.iter()) {
         let r = &mut cell_reservoirs[*cell as usize];
 
-        let color = if V::HAS_COLORS { v.colors() } else { [0f32; 3] };
+        let color = vertex_colors.map_or([0f32; 3], |colors| colors.at(i));
 
         r.x += vp.x;
         r.y += vp.y;
@@ -2536,26 +2521,20 @@ fn fill_cell_remap(
     }
 }
 
-fn fill_cell_remap2<V>(
+fn fill_cell_remap2(
     cell_remap: &mut [u32],
     cell_errors: &mut [f32],
     vertex_cells: &[u32],
     cell_reservoirs: &[Reservoir],
     vertex_positions: &[Vector3],
-    vertices: &[V],
+    vertex_colors: Option<&dyn VertexAttribSource<[f32; 3]>>,
     color_weight: f32,
-) where
-    V: Vertex,
-{
-    for ((i, c), (vp, v)) in vertex_cells
-        .iter()
-        .enumerate()
-        .zip(vertex_positions.iter().zip(vertices.iter()))
-    {
+) {
+    for ((i, c), vp) in vertex_cells.iter().enumerate().zip(vertex_positions.iter()) {
         let cell = *c as usize;
         let r = &cell_reservoirs[cell];
 
-        let color = if V::HAS_COLORS { v.colors() } else { [0f32; 3] };
+        let color = vertex_colors.map_or([0f32; 3], |colors| colors.at(i));
 
         let pos_error = (vp.x - r.x) * (vp.x - r.x) + (vp.y - r.y) * (vp.y - r.y) + (vp.z - r.z) * (vp.z - r.z);
         let col_error = (color[0] - r.r) * (color[0] - r.r)
@@ -2686,22 +2665,23 @@ bitflags! {
 /// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements (**not** `target_index_count`)!
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation (unless absolute error option is used)
 /// * `result_error`: can be None; when it's not None, it will contain the resulting (relative/absolute) error after simplification
-pub fn simplify<V>(
+pub fn simplify<P>(
     destination: &mut [u32],
     indices: &[u32],
-    vertices: &[V],
+    positions: &P,
     target_index_count: usize,
     target_error: f32,
     options: SimplificationOptions,
     result_error: Option<&mut f32>,
 ) -> usize
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
-    simplify_edge::<V, 0>(
+    simplify_edge(
         destination,
         indices,
-        vertices,
+        positions,
+        &from_fn(positions.vertex_count(), |_| []),
         &[],
         None,
         target_index_count,
@@ -2728,15 +2708,17 @@ where
 ///
 /// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements (**not** `target_index_count`)!
 /// * `ATTR_COUNT`: must be <= 32
+/// * `attributes`: should have the same number of vertices as `positions`
 /// * `attribute_weights`: the weights determine relative priority of attributes between each other and wrt position
 /// * `vertex_lock`: when `Some`, it should have a value for each vertex composed of [`SimplificationVertexFlags`]
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation (unless absolute error option is used)
 /// * `result_error`: can be None; when it's not None, it will contain the resulting (relative/absolute) error after simplification
 #[allow(clippy::too_many_arguments)]
-pub fn simplify_with_attributes<V, const ATTR_COUNT: usize>(
+pub fn simplify_with_attributes<P, A, const ATTR_COUNT: usize>(
     destination: &mut [u32],
     indices: &[u32],
-    vertices: &[V],
+    positions: &P,
+    attributes: &A,
     attribute_weights: &[f32; ATTR_COUNT],
     vertex_lock: Option<&[SimplificationVertexFlags]>,
     target_index_count: usize,
@@ -2745,12 +2727,14 @@ pub fn simplify_with_attributes<V, const ATTR_COUNT: usize>(
     result_error: Option<&mut f32>,
 ) -> usize
 where
-    V: Vertex<ATTR_COUNT>,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+    A: VertexAttribSource<[f32; ATTR_COUNT]> + ?Sized,
 {
     simplify_edge(
         destination,
         indices,
-        vertices,
+        positions,
+        attributes,
         attribute_weights,
         vertex_lock,
         target_index_count,
@@ -2777,14 +2761,16 @@ where
 /// # Arguments
 ///
 /// * `ATTR_COUNT`: must be <= 32
+/// * `attributes`: should have the same number of vertices as `positions`
 /// * `attribute_weights`: the weights determine relative priority of attributes between each other and wrt position
 /// * `vertex_lock`: when `Some`, it should have a value for each vertex composed of [`SimplificationVertexFlags`]
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation (unless absolute error option is used)
 /// * `result_error`: can be None; when it's not None, it will contain the resulting (relative/absolute) error after simplification
 #[allow(clippy::too_many_arguments)]
-pub fn simplify_with_update<V, const ATTR_COUNT: usize>(
+pub fn simplify_with_update<P, A, const ATTR_COUNT: usize>(
     indices: &mut [u32],
-    vertices: &mut [V],
+    positions: &mut P,
+    attributes: &mut A,
     attribute_weights: &[f32; ATTR_COUNT],
     vertex_lock: Option<&[SimplificationVertexFlags]>,
     target_index_count: usize,
@@ -2793,7 +2779,8 @@ pub fn simplify_with_update<V, const ATTR_COUNT: usize>(
     result_error: Option<&mut f32>,
 ) -> usize
 where
-    V: VertexMut<ATTR_COUNT>,
+    P: VertexAttribSourceMut<[f32; 3]> + ?Sized,
+    A: VertexAttribSourceMut<[f32; ATTR_COUNT]> + ?Sized,
 {
     let indices_copy = indices.to_vec();
     let mut update = VertexUpdate::default();
@@ -2801,7 +2788,8 @@ where
     let result_count = simplify_edge(
         indices,
         &indices_copy,
-        vertices,
+        positions,
+        attributes,
         attribute_weights,
         vertex_lock,
         target_index_count,
@@ -2811,16 +2799,17 @@ where
         Some(&mut update),
     );
 
-    finalize_vertices(vertices, attribute_weights, &update, vertex_lock);
+    finalize_vertices(positions, attributes, attribute_weights, &update, vertex_lock);
 
     result_count
 }
 
 #[allow(clippy::too_many_arguments)]
-fn simplify_edge<V, const ATTR_COUNT: usize>(
+fn simplify_edge<P, A, const ATTR_COUNT: usize>(
     destination: &mut [u32],
     indices: &[u32],
-    vertices: &[V],
+    positions: &P,
+    attributes: &A,
     attribute_weights: &[f32; ATTR_COUNT],
     vertex_lock: Option<&[SimplificationVertexFlags]>,
     target_index_count: usize,
@@ -2830,7 +2819,8 @@ fn simplify_edge<V, const ATTR_COUNT: usize>(
     update: Option<&mut VertexUpdate<ATTR_COUNT>>,
 ) -> usize
 where
-    V: Vertex<ATTR_COUNT>,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+    A: VertexAttribSource<[f32; ATTR_COUNT]> + ?Sized,
 {
     const {
         assert!(ATTR_COUNT < MAX_ATTRIBUTES);
@@ -2839,6 +2829,7 @@ where
     assert!(indices.len().is_multiple_of(3));
     assert!(target_index_count <= indices.len());
     assert!(target_error >= 0.0);
+    assert!(attributes.vertex_count() == positions.vertex_count());
     assert!(attribute_weights.iter().all(|w| *w >= 0.0));
 
     let result = &mut destination[0..indices.len()];
@@ -2847,10 +2838,10 @@ where
     // build an index remap and update indices/vertex_count to minimize the subsequent work
     // note: as a consequence, errors will be computed relative to the subset extent
     let (vertex_count, sparse_remap) = if options.contains(SimplificationOptions::SimplifySparse) {
-        let remap = build_sparse_remap(result, vertices);
+        let remap = build_sparse_remap(result, positions.vertex_count());
         (remap.len(), Some(remap))
     } else {
-        (vertices.len(), None)
+        (positions.vertex_count(), None)
     };
     let sparse_remap = sparse_remap.as_deref();
 
@@ -2863,7 +2854,7 @@ where
     // wedge table stores next vertex with identical position for each vertex
     let mut remap = vec![0u32; vertex_count];
     let mut wedge = vec![0u32; vertex_count];
-    build_position_remap(&mut remap, Some(&mut wedge), vertices, vertex_count, sparse_remap);
+    build_position_remap(&mut remap, Some(&mut wedge), positions, vertex_count, sparse_remap);
 
     // classify vertices; vertex kind determines collapse rules, see `CAN_COLLAPSE`
     let mut vertex_kind = vec![VertexKind::Manifold; vertex_count];
@@ -2912,10 +2903,10 @@ where
 
     let mut vertex_positions = vec![Vector3::default(); vertex_count]; // TODO: spare init?
     let mut vertex_offset = [0.0; 3];
-    let vertex_scale = rescale_positions(&mut vertex_positions, vertices, sparse_remap, Some(&mut vertex_offset));
+    let vertex_scale = rescale_positions(&mut vertex_positions, positions, sparse_remap, Some(&mut vertex_offset));
 
     let mut vertex_attributes = if ATTR_COUNT > 0 {
-        rescale_attributes(vertices, vertex_count, attribute_weights, sparse_remap)
+        rescale_attributes(attributes, vertex_count, attribute_weights, sparse_remap)
     } else {
         Vec::new()
     };
@@ -3250,39 +3241,41 @@ where
 /// * `vertex_lock`: when `Some`, it should have a value for each vertex; vertices that can't be moved should set [`SimplificationVertexFlags::SimplifyVertexLock`] consistently for all indices with the same position
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
 /// * `result_error`: can be None; when it's not None, it will contain the resulting (relative) error after simplification
-pub fn simplify_sloppy<V>(
+pub fn simplify_sloppy<P>(
     destination: &mut [u32],
     indices: &[u32],
-    vertices: &[V],
+    positions: &P,
     vertex_lock: Option<&[SimplificationVertexFlags]>,
     target_index_count: usize,
     target_error: f32,
     result_error: Option<&mut f32>,
 ) -> usize
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
     assert!(target_index_count <= indices.len());
     assert!(target_error >= 0.0);
 
+    let vertex_count = positions.vertex_count();
+
     // we expect to get ~2 triangles/vertex in the output
     let target_cell_count = target_index_count / 6;
 
-    let mut vertex_positions = vec![Vector3::default(); vertices.len()];
-    rescale_positions(&mut vertex_positions, vertices, None, None);
+    let mut vertex_positions = vec![Vector3::default(); vertex_count];
+    rescale_positions(&mut vertex_positions, positions, None, None);
 
     // find the optimal grid size using guided binary search
     #[cfg(feature = "trace")]
     {
-        println!("source: {} vertices, {} triangles", vertices.len(), indices.len() / 3,);
+        println!("source: {} vertices, {} triangles", vertex_count, indices.len() / 3,);
         println!(
             "target: {target_cell_count} cells, {} triangles",
             target_index_count / 3,
         );
     }
 
-    let mut vertex_ids = vec![VertexId::default(); vertices.len()];
+    let mut vertex_ids = vec![VertexId::default(); vertex_count];
 
     const INTERPOLATION_PASSES: i32 = 5;
 
@@ -3370,9 +3363,9 @@ where
     }
 
     // build vertex->cell association by mapping all vertices with the same quantized position to the same cell
-    let mut table = HashMap::with_capacity_and_hasher(vertices.len(), BuildNoopHasher::default());
+    let mut table = HashMap::with_capacity_and_hasher(vertex_count, BuildNoopHasher::default());
 
-    let mut vertex_cells = vec![0; vertices.len()];
+    let mut vertex_cells = vec![0; vertex_count];
 
     compute_vertex_ids(&mut vertex_ids, &vertex_positions, vertex_lock, min_grid);
     let cell_count = fill_vertex_cells(&mut table, &mut vertex_cells, &vertex_ids);
@@ -3426,25 +3419,27 @@ where
 ///
 /// * `destination`: must contain enough space for the target index buffer, worst case is `indices.len()` elements
 /// * `target_error`: represents the error relative to mesh extents that can be tolerated, e.g. 0.01 = 1% deformation; value range [0..1]
-pub fn simplify_prune<V>(destination: &mut [u32], indices: &[u32], vertices: &[V], target_error: f32) -> usize
+pub fn simplify_prune<P>(destination: &mut [u32], indices: &[u32], positions: &P, target_error: f32) -> usize
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
     assert!(target_error >= 0.0);
+
+    let vertex_count = positions.vertex_count();
 
     let result = &mut destination[..indices.len()];
     result.copy_from_slice(indices);
 
     // build position remap that maps each vertex to the one with identical position
-    let mut remap = vec![0u32; vertices.len()];
-    build_position_remap(&mut remap, None, vertices, vertices.len(), None);
+    let mut remap = vec![0u32; vertex_count];
+    build_position_remap(&mut remap, None, positions, vertex_count, None);
 
-    let mut vertex_positions = vec![Vector3::default(); vertices.len()];
-    rescale_positions(&mut vertex_positions, vertices, None, None);
+    let mut vertex_positions = vec![Vector3::default(); vertex_count];
+    rescale_positions(&mut vertex_positions, positions, None, None);
 
-    let mut components = vec![0u32; vertices.len()];
-    let component_count = build_components(&mut components, vertices.len(), indices, &remap);
+    let mut components = vec![0u32; vertex_count];
+    let component_count = build_components(&mut components, vertex_count, indices, &remap);
 
     let mut component_errors = vec![0f32; component_count * 4]; // overallocate for temporary use inside measure_components
     measure_components(&mut component_errors, component_count, &components, &vertex_positions);
@@ -3469,17 +3464,22 @@ where
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the target index buffer (`target_vertex_count` elements)
+/// * `colors`: can be `None`; when it's not `None`, it should have a value for each vertex
 /// * `color_weight`: determines relative priority of color wrt position; 1.0 is a safe default
-pub fn simplify_points<V>(
+pub fn simplify_points<P>(
     destination: &mut [u32],
-    vertices: &[V],
+    positions: &P,
+    colors: Option<&dyn VertexAttribSource<[f32; 3]>>,
     target_vertex_count: usize,
     color_weight: f32,
 ) -> usize
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
-    assert!(target_vertex_count <= vertices.len());
+    let vertex_count = positions.vertex_count();
+
+    assert!(target_vertex_count <= vertex_count);
+    assert!(colors.is_none_or(|colors| colors.vertex_count() == vertex_count));
 
     let target_cell_count = target_vertex_count;
 
@@ -3487,19 +3487,19 @@ where
         return 0;
     }
 
-    let mut vertex_positions = vec![Vector3::default(); vertices.len()];
-    rescale_positions(&mut vertex_positions, vertices, None, None);
+    let mut vertex_positions = vec![Vector3::default(); vertex_count];
+    rescale_positions(&mut vertex_positions, positions, None, None);
 
     // find the optimal grid size using guided binary search
     #[cfg(feature = "trace")]
     {
-        println!("source: {} vertices", vertices.len());
+        println!("source: {} vertices", vertex_count);
         println!("target: {target_cell_count} cells");
     }
 
-    let mut vertex_ids = vec![VertexId::default(); vertices.len()];
+    let mut vertex_ids = vec![VertexId::default(); vertex_count];
 
-    let mut table = HashMap::with_capacity_and_hasher(vertices.len(), BuildNoopHasher::default());
+    let mut table = HashMap::with_capacity_and_hasher(vertex_count, BuildNoopHasher::default());
 
     const INTERPOLATION_PASSES: i32 = 5;
 
@@ -3507,7 +3507,7 @@ where
     let mut min_grid: i32 = 0;
     let mut max_grid: i32 = 1025;
     let mut min_vertices = 0;
-    let mut max_vertices = vertices.len();
+    let mut max_vertices = vertex_count;
 
     // instead of starting in the middle, let's guess as to what the answer might be! surface point count usually grows as a square of grid size...
     let mut next_grid_size = ((target_cell_count as f32).sqrt() + 0.5) as i32;
@@ -3580,7 +3580,7 @@ where
     }
 
     // build vertex->cell association by mapping all vertices with the same quantized position to the same cell
-    let mut vertex_cells = vec![0; vertices.len()];
+    let mut vertex_cells = vec![0; vertex_count];
 
     compute_vertex_ids(&mut vertex_ids, &vertex_positions, None, min_grid);
     table.clear();
@@ -3589,11 +3589,19 @@ where
     // accumulate points into a reservoir for each target cell
     let mut cell_reservoirs = vec![Reservoir::default(); cell_count];
 
-    fill_cell_reservoirs(&mut cell_reservoirs, &vertex_positions, vertices, &vertex_cells);
+    fill_cell_reservoirs(&mut cell_reservoirs, &vertex_positions, colors, &vertex_cells);
 
     // for each target cell, find the vertex with the minimal error
     let mut cell_remap = vec![INVALID_INDEX; cell_count];
     let mut cell_errors = vec![0.0; cell_count];
+
+    // we scale the color weight to bring it to the same scale as position so that error addition makes sense
+    let color_weight_scaled = color_weight
+        * if min_grid == 1 {
+            1.0
+        } else {
+            1.0 / (min_grid - 1) as f32
+        };
 
     fill_cell_remap2(
         &mut cell_remap,
@@ -3601,8 +3609,8 @@ where
         &vertex_cells,
         &cell_reservoirs,
         &vertex_positions,
-        vertices,
-        color_weight,
+        colors,
+        color_weight_scaled * color_weight_scaled,
     );
 
     // copy results to the output
@@ -3628,11 +3636,11 @@ where
 ///
 /// Absolute error must be **divided** by the scaling factor before passing it to [simplify] as `target_error`.
 /// Relative error returned by [simplify] via `result_error` must be **multiplied** by the scaling factor to get absolute error.
-pub fn simplify_scale<V>(vertices: &[V]) -> f32
+pub fn simplify_scale<P>(positions: &P) -> f32
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
-    let (_minv, extent) = calc_pos_extents(vertices.iter().map(|v| v.pos()));
+    let (_minv, extent) = calc_pos_extents((0..positions.vertex_count()).map(|i| positions.at(i)));
 
     extent
 }
@@ -3640,6 +3648,10 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+
+    use crate::vertex::{from_cells, from_slice};
+
+    use std::cell::Cell;
 
     #[test]
     fn test_position_remap_negative_zero() {
@@ -3658,27 +3670,8 @@ mod test {
         assert_eq!(wedge, [1, 0, 3, 2]);
     }
 
-    struct TestVertex {
-        x: f32,
-        y: f32,
-        z: f32,
-    }
-
-    impl Vertex for TestVertex {
-        fn pos(&self) -> [f32; 3] {
-            [self.x, self.y, self.z]
-        }
-    }
-
-    fn vb_from_slice(slice: &[f32]) -> Vec<TestVertex> {
-        slice
-            .chunks_exact(3)
-            .map(|v| TestVertex {
-                x: v[0],
-                y: v[1],
-                z: v[2],
-            })
-            .collect()
+    fn vb_from_slice(slice: &[f32]) -> &[[f32; 3]] {
+        slice.as_chunks().0
     }
 
     fn vl_from_slice(slice: &[bool]) -> Vec<SimplificationVertexFlags> {
@@ -3688,30 +3681,8 @@ mod test {
             .collect()
     }
 
-    #[derive(Default, Clone, Copy)]
-    struct TestVertexWith1Attribute(([f32; 3], f32));
-
-    impl Vertex<1> for TestVertexWith1Attribute {
-        fn pos(&self) -> [f32; 3] {
-            self.0.0
-        }
-
-        fn attrs(&self) -> [f32; 1] {
-            [self.0.1]
-        }
-    }
-
-    impl Vertex for TestVertexWith1Attribute {
-        fn pos(&self) -> [f32; 3] {
-            self.0.0
-        }
-    }
-
-    fn vba_from_slice(slice: &[f32]) -> Vec<TestVertexWith1Attribute> {
-        slice
-            .chunks_exact(4)
-            .map(|v| TestVertexWith1Attribute(([v[0], v[1], v[2]], v[3])))
-            .collect()
+    fn vba_from_slice(slice: &[f32]) -> Vec<([f32; 3], f32)> {
+        slice.chunks_exact(4).map(|v| ([v[0], v[1], v[2]], v[3])).collect()
     }
 
     #[test]
@@ -3871,7 +3842,40 @@ mod test {
         let vb = vb_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
 
         // simplifying down to 0 points results in 0 immediately
-        assert_eq!(simplify_points(&mut dst, &vb, 0, 0.0), 0);
+        assert_eq!(simplify_points(&mut dst, &vb, None, 0, 0.0), 0);
+    }
+
+    #[test]
+    fn test_simplify_points_colors() {
+        // the middle point is closest to the average position, but the last one is closest to the average color
+        let vb = vb_from_slice(&[0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let colors = [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.4, 0.0, 0.0]];
+
+        let mut dst = [0; 1];
+
+        assert_eq!(simplify_points(&mut dst, &vb, None, 1, 100.0), 1);
+        assert_eq!(dst, [1]);
+
+        assert_eq!(simplify_points(&mut dst, &vb, Some(&colors), 1, 100.0), 1);
+        assert_eq!(dst, [2]);
+    }
+
+    #[test]
+    fn test_simplify_points_color_weight() {
+        // first three points end up in the same cell; the color of the middle one is the furthest from the average, but
+        // the weight is scaled by the cell size
+        let vb = vb_from_slice(&[0.0, 0.0, 0.0, 0.05, 0.0, 0.0, 0.1, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let colors = [
+            [0.0, 0.0, 0.0],
+            [0.15, 0.0, 0.0],
+            [0.075, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+
+        let mut dst = [0; 2];
+
+        assert_eq!(simplify_points(&mut dst, &vb, Some(&colors), 2, 1.0), 2);
+        assert_eq!(dst, [1, 3]);
     }
 
     // performs collapses (v0, v1, error) between disconnected manifold vertices
@@ -4113,20 +4117,7 @@ mod test {
 
     #[test]
     fn test_simplify_attr() {
-        #[derive(Default, Clone, Copy)]
-        struct TestVertexWithAttributes([[f32; 3]; 2]);
-
-        impl Vertex<3> for TestVertexWithAttributes {
-            fn pos(&self) -> [f32; 3] {
-                self.0[0]
-            }
-
-            fn attrs(&self) -> [f32; 3] {
-                self.0[1]
-            }
-        }
-
-        let mut vb = [TestVertexWithAttributes::default(); 8 * 3];
+        let mut vb = [[[0f32; 3]; 2]; 8 * 3];
 
         for y in 0..8 {
             // first four rows are a blue gradient, next four rows are a yellow gradient
@@ -4135,7 +4126,7 @@ mod test {
             let b = if y < 4 { 0.0 } else { 0.8 + (7 - y) as f32 * 0.05 };
 
             for x in 0..3 {
-                let v = &mut vb[y * 3 + x].0;
+                let v = &mut vb[y * 3 + x];
                 v[0][0] = x as f32;
                 v[0][1] = y as f32;
                 v[0][2] = 0.03 * x as f32 + 0.03 * (y % 2) as f32 + (x == 2 && y == 7) as u32 as f32 * 0.03;
@@ -4179,10 +4170,11 @@ mod test {
         let mut actual = vec![0u32; ib.len()];
 
         assert_eq!(
-            simplify_with_attributes::<TestVertexWithAttributes, 3>(
+            simplify_with_attributes(
                 &mut actual,
                 &ib,
-                &vb,
+                &from_slice(&vb, |v| v[0]),
+                &from_slice(&vb, |v| v[1]),
                 &attr_weights,
                 None,
                 6 * 3,
@@ -4246,10 +4238,11 @@ mod test {
         let mut actual = vec![0u32; ib.len()];
 
         assert_eq!(
-            simplify_with_attributes::<_, 0>(
+            simplify_with_attributes(
                 &mut actual,
                 &ib,
                 &vb,
+                &from_fn(vb.len(), |_| []),
                 &[],
                 Some(&vl_from_slice(&lock)),
                 3,
@@ -4328,10 +4321,11 @@ mod test {
 
         // with no locks, we should be able to collapse the entire mesh (vertices 1-2 and 9-10 are locked but others can move towards them)
         assert_eq!(
-            simplify_with_attributes::<_, 0>(
+            simplify_with_attributes(
                 &mut res,
                 &ib,
                 &vb,
+                &from_fn(vb.len(), |_| []),
                 &[],
                 None,
                 0,
@@ -4344,10 +4338,11 @@ mod test {
 
         // with corners locked, we should get two quads
         assert_eq!(
-            simplify_with_attributes::<_, 0>(
+            simplify_with_attributes(
                 &mut res,
                 &ib,
                 &vb,
+                &from_fn(vb.len(), |_| []),
                 &[],
                 Some(&vl_from_slice(&lock0)),
                 0,
@@ -4360,10 +4355,11 @@ mod test {
 
         // with both sides locked, we can only collapse the seam spine
         assert_eq!(
-            simplify_with_attributes::<_, 0>(
+            simplify_with_attributes(
                 &mut res,
                 &ib,
                 &vb,
+                &from_fn(vb.len(), |_| []),
                 &[],
                 Some(&vl_from_slice(&lock1)),
                 0,
@@ -4377,10 +4373,11 @@ mod test {
         // with seam spine locked, we can collapse nothing; note that we intentionally test two different lock configurations
         // they each lock only one side of the seam spine, which should be equivalent
         assert_eq!(
-            simplify_with_attributes::<_, 0>(
+            simplify_with_attributes(
                 &mut res,
                 &ib,
                 &vb,
+                &from_fn(vb.len(), |_| []),
                 &[],
                 Some(&vl_from_slice(&lock2)),
                 0,
@@ -4391,10 +4388,11 @@ mod test {
             24
         );
         assert_eq!(
-            simplify_with_attributes::<_, 0>(
+            simplify_with_attributes(
                 &mut res,
                 &ib,
                 &vb,
+                &from_fn(vb.len(), |_| []),
                 &[],
                 Some(&vl_from_slice(&lock3)),
                 0,
@@ -4452,10 +4450,10 @@ mod test {
         let mut actual = vec![0u32; ib.len()];
 
         assert_eq!(
-            simplify::<_>(
+            simplify(
                 &mut actual,
                 &ib,
-                &vb,
+                &from_slice(&vb, |v| v.0),
                 6,
                 1e-3,
                 SimplificationOptions::SimplifySparse,
@@ -4473,10 +4471,11 @@ mod test {
         ];
 
         assert_eq!(
-            simplify_with_attributes::<_, 1>(
+            simplify_with_attributes(
                 &mut actual,
                 &ib,
-                &vb,
+                &from_slice(&vb, |v| v.0),
+                &from_slice(&vb, |v| [v.1]),
                 &aw,
                 Some(&vl_from_slice(&lock)),
                 6,
@@ -4524,7 +4523,7 @@ mod test {
         let mut actual = vec![0u32; ib.len()];
 
         assert_eq!(
-            simplify::<_>(
+            simplify(
                 &mut actual,
                 &ib,
                 &vb,
@@ -4599,10 +4598,10 @@ mod test {
         let mut actual = vec![0u32; ib.len()];
 
         assert_eq!(
-            simplify::<_>(
+            simplify(
                 &mut actual,
                 &ib,
-                &vb,
+                &from_slice(&vb, |v| v.0),
                 12,
                 1.0,
                 SimplificationOptions::empty(),
@@ -4615,10 +4614,11 @@ mod test {
 
         let aw = [1.0];
         assert_eq!(
-            simplify_with_attributes::<_, _>(
+            simplify_with_attributes(
                 &mut actual,
                 &ib,
-                &vb,
+                &from_slice(&vb, |v| v.0),
+                &from_slice(&vb, |v| [v.1]),
                 &aw,
                 None,
                 12,
@@ -4651,7 +4651,15 @@ mod test {
         let mut dest = ib;
 
         assert_eq!(
-            simplify(&mut dest, &ib, &vb, 0, 1.0, SimplificationOptions::empty(), None),
+            simplify(
+                &mut dest,
+                &ib,
+                &from_slice(&vb, |v| v.0),
+                0,
+                1.0,
+                SimplificationOptions::empty(),
+                None
+            ),
             6
         );
     }
@@ -4710,10 +4718,11 @@ mod test {
 
         let aw = [1.0];
         assert_eq!(
-            simplify_with_attributes::<_, _>(
+            simplify_with_attributes(
                 &mut actual,
                 &ib,
-                &vb,
+                &from_slice(&vb, |v| v.0),
+                &from_slice(&vb, |v| [v.1]),
                 &aw,
                 None,
                 12,
@@ -4839,16 +4848,6 @@ mod test {
         assert_eq!(dst[..3], [6, 7, 8]);
     }
 
-    impl VertexMut<1> for TestVertexWith1Attribute {
-        fn set_pos(&mut self, pos: [f32; 3]) {
-            self.0.0 = pos;
-        }
-
-        fn set_attrs(&mut self, attrs: [f32; 1]) {
-            self.0.1 = attrs[0];
-        }
-    }
-
     const UPDATE_VB: [([f32; 3], f32); 5] = [
         ([0.0, 0.0, 0.0], 0.0),
         ([1.0, 1.0, 0.0], 0.0),
@@ -4871,13 +4870,16 @@ mod test {
 
     #[test]
     fn test_simplify_update() {
-        let mut vb = UPDATE_VB.map(TestVertexWith1Attribute);
+        let mut vb = UPDATE_VB;
         let mut ib = UPDATE_IB;
+
+        let cells = Cell::from_mut(&mut vb[..]).as_slice_of_cells();
 
         assert_eq!(
             simplify_with_update(
                 &mut ib,
-                &mut vb,
+                &mut from_cells(cells, |v| v.0, |v, p| v.0 = p),
+                &mut from_cells(cells, |v| [v.1], |v, [a]| v.1 = a),
                 &[1.0],
                 None,
                 9,
@@ -4891,14 +4893,14 @@ mod test {
 
         // border vertices haven't moved but may have small floating point drift
         for v in &vb[..3] {
-            assert!(v.0.1.abs() < 1e-6);
+            assert!(v.1.abs() < 1e-6);
         }
 
         // center vertex got updated
-        assert!((vb[3].0.0[0] - 0.88).abs() < 1e-2);
-        assert!((vb[3].0.0[1] - 0.19).abs() < 1e-2);
-        assert!((vb[3].0.0[2] - 0.11).abs() < 1e-2);
-        assert!((vb[3].0.1 - 0.18).abs() < 1e-2);
+        assert!((vb[3].0[0] - 0.88).abs() < 1e-2);
+        assert!((vb[3].0[1] - 0.19).abs() < 1e-2);
+        assert!((vb[3].0[2] - 0.11).abs() < 1e-2);
+        assert!((vb[3].1 - 0.18).abs() < 1e-2);
     }
 
     #[test]
@@ -4907,24 +4909,36 @@ mod test {
             SimplificationOptions::empty(),
             SimplificationOptions::SimplifySparse,
         ] {
-            let mut vb = UPDATE_VB.map(TestVertexWith1Attribute);
+            let mut vb = UPDATE_VB;
             let mut ib = UPDATE_IB;
+
+            let cells = Cell::from_mut(&mut vb[..]).as_slice_of_cells();
 
             let mut vertex_lock = [SimplificationVertexFlags::empty(); 5];
             vertex_lock[3] = SimplificationVertexFlags::SimplifyVertexLock;
 
             assert_eq!(
-                simplify_with_update(&mut ib, &mut vb, &[1.0], Some(&vertex_lock), 9, 1.0, options, None),
+                simplify_with_update(
+                    &mut ib,
+                    &mut from_cells(cells, |v| v.0, |v, p| v.0 = p),
+                    &mut from_cells(cells, |v| [v.1], |v, [a]| v.1 = a),
+                    &[1.0],
+                    Some(&vertex_lock),
+                    9,
+                    1.0,
+                    options,
+                    None
+                ),
                 9
             );
             assert_eq!(ib[..9], [0, 1, 3, 3, 1, 2, 0, 3, 2]);
 
             for v in &vb[..3] {
-                assert!(v.0.1.abs() < 1e-6);
+                assert!(v.1.abs() < 1e-6);
             }
 
             // locking guarantees exact result
-            assert_eq!(vb[3].0, UPDATE_VB[3]);
+            assert_eq!(vb[3], UPDATE_VB[3]);
         }
     }
 

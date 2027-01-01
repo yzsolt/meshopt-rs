@@ -2,7 +2,6 @@
 
 use meshopt_rs::index::IndexEncodingVersion;
 use meshopt_rs::index::buffer::{decode_index_buffer, encode_index_buffer, encode_index_buffer_bound};
-use meshopt_rs::vertex::Vertex;
 use meshopt_rs::vertex::VertexEncodingVersion;
 use meshopt_rs::vertex::buffer::{decode_vertex_buffer, encode_vertex_buffer, encode_vertex_buffer_bound};
 use meshopt_rs::vertex::cache::{optimize_vertex_cache, optimize_vertex_cache_strip};
@@ -14,18 +13,6 @@ use std::time::Instant;
 #[repr(C)]
 struct BenchVertex {
     data: [u16; 16],
-}
-
-impl Vertex for BenchVertex {
-    fn pos(&self) -> [f32; 3] {
-        let get_f32 = |start: usize| {
-            let a = self.data[start].to_le_bytes();
-            let b = self.data[start + 1].to_le_bytes();
-            f32::from_le_bytes([a[0], a[1], b[0], b[1]])
-        };
-
-        [get_f32(0), get_f32(2), get_f32(4)]
-    }
 }
 
 fn murmur3(mut h: u32) -> u32 {

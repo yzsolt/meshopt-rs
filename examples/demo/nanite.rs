@@ -8,7 +8,7 @@ use crate::clusterlod::{
     clod_default_config, clod_default_config_rt,
 };
 
-use meshopt_rs::{index::generator::generate_position_remap, vertex::Vertex};
+use meshopt_rs::{index::generator::generate_position_remap, vertex::from_slice};
 
 // computes approximate (perspective) projection error of a cluster in screen space (0..1; multiply by screen height to get pixels)
 // camera_proj is projection[1][1], or cot(fovy/2); camera_znear is *positive* near plane distance
@@ -114,9 +114,12 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
         config.cluster_fill_weight = clrt.parse().unwrap_or(0.0);
     }
 
-    let mesh = ClodMesh::<_, 5> {
+    let positions = from_slice(vertices, |v| v.p);
+
+    let mesh = ClodMesh {
         indices,
-        vertices,
+        positions: &positions,
+        attributes: &from_slice(vertices, |v| [v.n[0], v.n[1], v.n[2], v.t[0], v.t[1]]),
         vertex_lock: None,
         attribute_weights: [0.5, 0.5, 0.5, 0.0, 0.0],
         attribute_protect_mask: (1 << 3) | (1 << 4), // protect UV seams, maps to DemoVertex::t
@@ -208,7 +211,7 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
 
     // for cluster connectivity analysis and boundary statistics, we need a position-only remap that maps vertices with the same position to the same index
     let mut remap = vec![0u32; vertices.len()];
-    generate_position_remap(&mut remap, vertices);
+    generate_position_remap(&mut remap, &positions);
 
     let mut used = vec![0i32; vertices.len()];
 
@@ -554,7 +557,7 @@ fn sah_cost(boxes: &[BoundingBox]) -> f32 {
     sah_cost_inner(boxes, &mut order, &mut temp)
 }
 
-fn sah_overhead(clusters: &[Vec<u32>], vertices: &[impl Vertex]) -> f32 {
+fn sah_overhead(clusters: &[Vec<u32>], vertices: &[DemoVertex]) -> f32 {
     let clusters = clusters.iter().filter(|c| !c.is_empty());
 
     let mut all_tris = Vec::new();
@@ -572,7 +575,7 @@ fn sah_overhead(clusters: &[Vec<u32>], vertices: &[impl Vertex]) -> f32 {
             let mut box_ = DUMMY_BOX;
 
             for index in abc {
-                let p = vertices[*index as usize].pos();
+                let p = vertices[*index as usize].p;
                 merge_box(&mut box_, &BoundingBox { min: p, max: p });
             }
 

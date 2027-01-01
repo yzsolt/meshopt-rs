@@ -7,7 +7,7 @@
 
 use crate::hash::BuildNoopHasher;
 use crate::util::zero_inverse;
-use crate::vertex::Vertex;
+use crate::vertex::{VertexAttribSource, from_fn};
 
 use bitflags::bitflags;
 
@@ -22,15 +22,6 @@ struct Tangent {
     w: f32,
 }
 
-// position is in `pos`, normal and texture coordinates are in `attrs`
-fn normal(attrs: &[f32]) -> [f32; 3] {
-    [attrs[0], attrs[1], attrs[2]]
-}
-
-fn uv(attrs: &[f32]) -> [f32; 2] {
-    [attrs[3], attrs[4]]
-}
-
 // unindexed inputs use consecutive vertices
 #[inline(always)]
 fn corner_vertex(indices: Option<&[u32]>, corner: usize) -> usize {
@@ -40,22 +31,23 @@ fn corner_vertex(indices: Option<&[u32]>, corner: usize) -> usize {
     }
 }
 
-fn compute_face_tangents<V>(result: &mut [Tangent], indices: Option<&[u32]>, vertices: &[V])
+fn compute_face_tangents<P, U>(result: &mut [Tangent], indices: Option<&[u32]>, positions: &P, uvs: &U)
 where
-    V: Vertex<5>,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+    U: VertexAttribSource<[f32; 2]> + ?Sized,
 {
     for (i, result) in result.iter_mut().enumerate() {
-        let a = &vertices[corner_vertex(indices, i * 3 + 0)];
-        let b = &vertices[corner_vertex(indices, i * 3 + 1)];
-        let c = &vertices[corner_vertex(indices, i * 3 + 2)];
+        let a = corner_vertex(indices, i * 3 + 0);
+        let b = corner_vertex(indices, i * 3 + 1);
+        let c = corner_vertex(indices, i * 3 + 2);
 
-        let pa = a.pos();
-        let pb = b.pos();
-        let pc = c.pos();
+        let pa = positions.at(a);
+        let pb = positions.at(b);
+        let pc = positions.at(c);
 
-        let ta = uv(&a.attrs());
-        let tb = uv(&b.attrs());
-        let tc = uv(&c.attrs());
+        let ta = uvs.at(a);
+        let tb = uvs.at(b);
+        let tc = uvs.at(c);
 
         // compute face tangents using chain rule, see eq. 42
         let dp1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
@@ -102,14 +94,14 @@ struct Normal {
 }
 
 #[cfg(feature = "experimental")]
-fn compute_face_normals<V>(result: &mut [Normal], indices: Option<&[u32]>, vertices: &[V])
+fn compute_face_normals<P>(result: &mut [Normal], indices: Option<&[u32]>, positions: &P)
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     for (i, result) in result.iter_mut().enumerate() {
-        let pa = vertices[corner_vertex(indices, i * 3 + 0)].pos();
-        let pb = vertices[corner_vertex(indices, i * 3 + 1)].pos();
-        let pc = vertices[corner_vertex(indices, i * 3 + 2)].pos();
+        let pa = positions.at(corner_vertex(indices, i * 3 + 0));
+        let pb = positions.at(corner_vertex(indices, i * 3 + 1));
+        let pc = positions.at(corner_vertex(indices, i * 3 + 2));
 
         let dp1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
         let dp2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
@@ -128,7 +120,7 @@ where
     }
 }
 
-// note: only the position is used when ATTR_COUNT is 0
+// note: attributes are the normal and texture coordinates; only the position is used when ATTR_COUNT is 0
 struct VertexKey<const ATTR_COUNT: usize> {
     pos: [f32; 3],
     attrs: [f32; ATTR_COUNT],
@@ -162,8 +154,8 @@ impl<const ATTR_COUNT: usize> Hash for VertexKey<ATTR_COUNT> {
             return;
         }
 
-        let n = normal(&self.attrs).map(f32::to_bits);
-        let t = uv(&self.attrs).map(f32::to_bits);
+        let attrs = self.attrs.map(f32::to_bits);
+        let (n, t) = attrs.split_at(3);
 
         // mix in normal bits
         x ^= if n[0] == 0x80000000 { 0 } else { n[0] >> 15 };
@@ -181,19 +173,14 @@ impl<const ATTR_COUNT: usize> Hash for VertexKey<ATTR_COUNT> {
     }
 }
 
-fn build_vertex_remap<V, const ATTR_COUNT: usize>(remap: &mut [u32], vertices: &[V])
+fn build_vertex_remap<V, const ATTR_COUNT: usize>(remap: &mut [u32], vertices: &V)
 where
-    V: Vertex<ATTR_COUNT>,
+    V: VertexAttribSource<VertexKey<ATTR_COUNT>>,
 {
-    let mut vertex_table = HashMap::with_capacity_and_hasher(vertices.len(), BuildNoopHasher::default());
+    let mut vertex_table = HashMap::with_capacity_and_hasher(vertices.vertex_count(), BuildNoopHasher::default());
 
-    for (i, (vertex, remap)) in vertices.iter().zip(remap).enumerate() {
-        let key = VertexKey {
-            pos: vertex.pos(),
-            attrs: vertex.attrs(),
-        };
-
-        *remap = *vertex_table.entry(key).or_insert(i as u32);
+    for (i, remap) in remap.iter_mut().enumerate() {
+        *remap = *vertex_table.entry(vertices.at(i)).or_insert(i as u32);
     }
 }
 
@@ -375,15 +362,17 @@ fn optacos(x: f32) -> f32 {
     if x < 0.0 { 3.1415926 - r } else { r }
 }
 
-fn accumulate_tangents<V>(
+fn accumulate_tangents<P, N>(
     result: &mut [[f32; 4]],
     groups: &[u32],
     indices: Option<&[u32]>,
     face_tangents: &[Tangent],
-    vertices: &[V],
+    positions: &P,
+    normals: &N,
     options: TangentOptions,
 ) where
-    V: Vertex<5>,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+    N: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     const NEXT: [usize; 4] = [1, 2, 0, 1];
 
@@ -399,11 +388,11 @@ fn accumulate_tangents<V>(
             let b = corner_vertex(indices, i * 3 + NEXT[k]);
             let c = corner_vertex(indices, i * 3 + NEXT[k + 1]);
 
-            let pa = vertices[a].pos();
-            let pb = vertices[b].pos();
-            let pc = vertices[c].pos();
+            let pa = positions.at(a);
+            let pb = positions.at(b);
+            let pc = positions.at(c);
 
-            let n = normal(&vertices[a].attrs());
+            let n = normals.at(a);
 
             // reproject tangent vector onto vertex normal
             let sd = t.x * n[0] + t.y * n[1] + t.z * n[2];
@@ -448,14 +437,14 @@ fn accumulate_tangents<V>(
 }
 
 #[cfg(feature = "experimental")]
-fn accumulate_normals<V>(
+fn accumulate_normals<P>(
     result: &mut [[f32; 3]],
     groups: &[u32],
     indices: Option<&[u32]>,
     face_normals: &[Normal],
-    vertices: &[V],
+    positions: &P,
 ) where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     const NEXT: [usize; 4] = [1, 2, 0, 1];
 
@@ -467,9 +456,9 @@ fn accumulate_normals<V>(
             let b = corner_vertex(indices, i * 3 + NEXT[k]);
             let c = corner_vertex(indices, i * 3 + NEXT[k + 1]);
 
-            let pa = vertices[a].pos();
-            let pb = vertices[b].pos();
-            let pc = vertices[c].pos();
+            let pa = positions.at(a);
+            let pb = positions.at(b);
+            let pc = positions.at(c);
 
             // compute incident angle for weighting
             let dp1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
@@ -574,14 +563,24 @@ bitflags! {
 ///
 /// * `result`: must contain enough space for the output tangent data (one element per index, or per vertex if the input is unindexed)
 /// * `indices`: can be `None` if the input is unindexed
-/// * `vertices`: [Vertex::attrs] should return the unit normal, followed by the texture coordinates (`[nx, ny, nz, u, v]`)
-pub fn generate_tangents<V>(result: &mut [[f32; 4]], indices: Option<&[u32]>, vertices: &[V], options: TangentOptions)
-where
-    V: Vertex<5>,
+/// * `positions`, `normals` and `uvs`: must have the same number of vertices; normals should be unit length
+pub fn generate_tangents<P, N, U>(
+    result: &mut [[f32; 4]],
+    indices: Option<&[u32]>,
+    positions: &P,
+    normals: &N,
+    uvs: &U,
+    options: TangentOptions,
+) where
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+    N: VertexAttribSource<[f32; 3]> + ?Sized,
+    U: VertexAttribSource<[f32; 2]> + ?Sized,
 {
-    let index_count = indices.map_or(vertices.len(), |indices| indices.len());
+    let vertex_count = positions.vertex_count();
+    let index_count = indices.map_or(vertex_count, |indices| indices.len());
 
     assert!(index_count.is_multiple_of(3));
+    assert!(normals.vertex_count() == vertex_count && uvs.vertex_count() == vertex_count);
     assert!(result.len() >= index_count);
 
     let result = &mut result[..index_count];
@@ -589,15 +588,24 @@ where
     let face_count = index_count / 3;
 
     // compute vertex remap to unique vertex index
-    let mut remap = vec![0u32; vertices.len()];
-    build_vertex_remap(&mut remap, vertices);
+    let mut remap = vec![0u32; vertex_count];
+    let keys = from_fn(vertex_count, |i| {
+        let [nx, ny, nz] = normals.at(i);
+        let [u, v] = uvs.at(i);
+
+        VertexKey {
+            pos: positions.at(i),
+            attrs: [nx, ny, nz, u, v],
+        }
+    });
+    build_vertex_remap(&mut remap, &keys);
 
     // build adjacency information
-    let adjacency = build_corner_adjacency(indices, index_count, &remap, vertices.len());
+    let adjacency = build_corner_adjacency(indices, index_count, &remap, vertex_count);
 
     // compute per-triangle tangents
     let mut face_tangents = vec![Tangent::default(); face_count];
-    compute_face_tangents(&mut face_tangents, indices, vertices);
+    compute_face_tangents(&mut face_tangents, indices, positions, uvs);
 
     // compute per-corner tangent groups: triangles adjacent to the same vertex with the same orientation are merged in strips
     let mut groups: Vec<u32> = (0..index_count as u32).collect();
@@ -628,7 +636,7 @@ where
 
     // accumulate tangents into their own respective groups
     result.fill([0.0; 4]);
-    accumulate_tangents(result, &groups, indices, &face_tangents, vertices, options);
+    accumulate_tangents(result, &groups, indices, &face_tangents, positions, normals, options);
 
     // finalize tangent signs for each face using facegroups
     for (i, result) in result.as_chunks_mut::<3>().0.iter_mut().enumerate() {
@@ -685,16 +693,17 @@ where
 /// * `smoothing`: specifies the amount of smoothing to apply to resulting normals as a post-process; larger smoothing values take longer, with the recommended range being `0.0..=5.0`
 #[cfg(feature = "experimental")]
 #[allow(clippy::approx_constant)]
-pub fn generate_normals<V>(
+pub fn generate_normals<P>(
     result: &mut [[f32; 3]],
     indices: Option<&[u32]>,
-    vertices: &[V],
+    positions: &P,
     crease_angle: f32,
     smoothing: f32,
 ) where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
-    let index_count = indices.map_or(vertices.len(), |indices| indices.len());
+    let vertex_count = positions.vertex_count();
+    let index_count = indices.map_or(vertex_count, |indices| indices.len());
 
     assert!(index_count.is_multiple_of(3));
     assert!(result.len() >= index_count);
@@ -707,15 +716,19 @@ pub fn generate_normals<V>(
     let crease_cutoff = crease_angle.cos();
 
     // compute vertex remap to unique vertex index
-    let mut remap = vec![0u32; vertices.len()];
-    build_vertex_remap(&mut remap, vertices);
+    let mut remap = vec![0u32; vertex_count];
+    let keys = from_fn(vertex_count, |i| VertexKey {
+        pos: positions.at(i),
+        attrs: [],
+    });
+    build_vertex_remap(&mut remap, &keys);
 
     // build adjacency information
-    let adjacency = build_corner_adjacency(indices, index_count, &remap, vertices.len());
+    let adjacency = build_corner_adjacency(indices, index_count, &remap, vertex_count);
 
     // compute per-triangle normals
     let mut face_normals = vec![Normal::default(); face_count];
-    compute_face_normals(&mut face_normals, indices, vertices);
+    compute_face_normals(&mut face_normals, indices, positions);
 
     // compute per-corner normal groups: triangles adjacent to the same vertex with similar normals are merged in strips
     let mut groups: Vec<u32> = (0..index_count as u32).collect();
@@ -739,7 +752,7 @@ pub fn generate_normals<V>(
 
     // accumulate normals into their own respective groups
     result.fill([0.0; 3]);
-    accumulate_normals(result, &groups, indices, &face_normals, vertices);
+    accumulate_normals(result, &groups, indices, &face_normals, positions);
 
     // normalize accumulated normals; we need to do this before smoothing as smoothing expects normalized inputs
     for (i, r) in result.iter_mut().enumerate() {
@@ -778,6 +791,8 @@ pub fn generate_normals<V>(
 mod test {
     use super::*;
 
+    use crate::vertex::from_slice;
+
     #[cfg(feature = "experimental")]
     use std::f32::consts::PI;
 
@@ -785,16 +800,6 @@ mod test {
         p: [f32; 3],
         n: [f32; 3],
         t: [f32; 2],
-    }
-
-    impl Vertex<5> for TestVertex {
-        fn pos(&self) -> [f32; 3] {
-            self.p
-        }
-
-        fn attrs(&self) -> [f32; 5] {
-            [self.n[0], self.n[1], self.n[2], self.t[0], self.t[1]]
-        }
     }
 
     fn vertex(p: [f32; 3], n: [f32; 3], t: [f32; 2]) -> TestVertex {
@@ -818,7 +823,14 @@ mod test {
 
         // unindexed input
         let mut tangents = [[0.0; 4]; 6];
-        generate_tangents(&mut tangents, None, &vertices, TangentOptions::empty());
+        generate_tangents(
+            &mut tangents,
+            None,
+            &from_slice(&vertices, |v| v.p),
+            &from_slice(&vertices, |v| v.n),
+            &from_slice(&vertices, |v| v.t),
+            TangentOptions::empty(),
+        );
 
         // (1, 0, 0) reprojected onto tilted normals
         const LEFT: [f32; 4] = [0.96, 0.0, 0.28, 1.0];
@@ -862,7 +874,9 @@ mod test {
         generate_tangents(
             &mut tangents,
             Some(&indices),
-            &vertices,
+            &from_slice(&vertices, |v| v.p),
+            &from_slice(&vertices, |v| v.n),
+            &from_slice(&vertices, |v| v.t),
             TangentOptions::TangentCompatible,
         );
 

@@ -1,7 +1,7 @@
 //! Spatial sorting
 
 use crate::Vector3;
-use crate::vertex::{Vertex, calc_pos_extents};
+use crate::vertex::{VertexAttribSource, calc_pos_extents, from_slice};
 
 // "Insert" two 0 bits after each of the 20 low bits of x
 #[inline(always)]
@@ -16,18 +16,20 @@ fn part_1_by_2(mut x: u64) -> u64 {
     x
 }
 
-fn compute_order<V>(result: &mut [u64], vertices: &[V], morton: bool)
+fn compute_order<P>(result: &mut [u64], positions: &P, morton: bool)
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
-    let (minv, extent) = calc_pos_extents(vertices.iter().map(|v| v.pos()));
+    let vertex_count = positions.vertex_count();
+
+    let (minv, extent) = calc_pos_extents((0..vertex_count).map(|i| positions.at(i)));
 
     // rescale each axis to 16 bits to get 48-bit Morton codes
     let scale = if extent == 0.0 { 0.0 } else { 65535.0 / extent };
 
     // generate Morton order based on the position inside a unit cube
-    for (i, vertex) in vertices.iter().enumerate() {
-        let v = vertex.pos();
+    for i in 0..vertex_count {
+        let v = positions.at(i);
 
         let x = ((v[0] - minv[0]) * scale + 0.5) as i32;
         let y = ((v[1] - minv[1]) * scale + 0.5) as i32;
@@ -206,18 +208,20 @@ fn split_points(
 ///
 /// # Arguments
 ///
-/// * `destination`: must contain enough space for the resulting remap table (`vertices.len()` elements)
-pub fn spatial_sort_remap<V>(destination: &mut [u32], vertices: &[V])
+/// * `destination`: must contain enough space for the resulting remap table (`positions.vertex_count()` elements)
+pub fn spatial_sort_remap<P>(destination: &mut [u32], positions: &P)
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
-    let mut keys = vec![0; vertices.len()];
-    compute_order(&mut keys, vertices, /* morton= */ true);
+    let vertex_count = positions.vertex_count();
 
-    let mut scratch = vec![0u32; vertices.len()];
-    let mut keyk = vec![0u16; vertices.len()];
+    let mut keys = vec![0; vertex_count];
+    compute_order(&mut keys, positions, /* morton= */ true);
 
-    for (i, d) in destination[0..vertices.len()].iter_mut().enumerate() {
+    let mut scratch = vec![0u32; vertex_count];
+    let mut keyk = vec![0u16; vertex_count];
+
+    for (i, d) in destination[0..vertex_count].iter_mut().enumerate() {
         *d = i as u32;
     }
 
@@ -229,7 +233,7 @@ where
         }
 
         if k % 2 == 0 {
-            radix_sort_10(&mut scratch, &destination[0..vertices.len()], &keyk);
+            radix_sort_10(&mut scratch, &destination[0..vertex_count], &keyk);
         } else {
             radix_sort_10(destination, &scratch, &keyk);
         }
@@ -248,11 +252,13 @@ where
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the resulting index buffer (`indices.len()` elements)
-pub fn spatial_sort_triangles<V>(destination: &mut [u32], indices: &[u32], vertices: &[V])
+pub fn spatial_sort_triangles<P>(destination: &mut [u32], indices: &[u32], positions: &P)
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
+
+    let vertex_count = positions.vertex_count();
 
     let face_count = indices.len() / 3;
 
@@ -263,11 +269,11 @@ where
         let b = indices[i * 3 + 1] as usize;
         let c = indices[i * 3 + 2] as usize;
 
-        assert!(a < vertices.len() && b < vertices.len() && c < vertices.len());
+        assert!(a < vertex_count && b < vertex_count && c < vertex_count);
 
-        let va = vertices[a].pos();
-        let vb = vertices[b].pos();
-        let vc = vertices[c].pos();
+        let va = positions.at(a);
+        let vb = positions.at(b);
+        let vc = positions.at(c);
 
         centroids[i].x = (va[0] + vb[0] + vc[0]) / 3.0;
         centroids[i].y = (va[1] + vb[1] + vc[1]) / 3.0;
@@ -276,7 +282,7 @@ where
 
     let mut remap = vec![0; face_count];
 
-    spatial_sort_remap(&mut remap, &centroids);
+    spatial_sort_remap(&mut remap, &from_slice(&centroids, Vector3::pos));
 
     for i in 0..face_count {
         let abc = &indices[i * 3..i * 3 + 3];
@@ -292,18 +298,20 @@ where
 ///
 /// # Arguments
 ///
-/// * `destination`: must contain enough space for the resulting index buffer (`vertices.len()` elements)
-pub fn spatial_cluster_points<V>(destination: &mut [u32], vertices: &[V], cluster_size: usize)
+/// * `destination`: must contain enough space for the resulting index buffer (`positions.vertex_count()` elements)
+pub fn spatial_cluster_points<P>(destination: &mut [u32], positions: &P, cluster_size: usize)
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(cluster_size > 0);
 
-    let mut keys = vec![0; vertices.len()];
-    compute_order(&mut keys, vertices, /* morton= */ false);
+    let vertex_count = positions.vertex_count();
 
-    let mut scratch = vec![0u32; vertices.len()];
-    let mut keyk = vec![0u16; vertices.len()];
+    let mut keys = vec![0; vertex_count];
+    compute_order(&mut keys, positions, /* morton= */ false);
+
+    let mut scratch = vec![0u32; vertex_count];
+    let mut keyk = vec![0u16; vertex_count];
 
     let mut order: [Vec<u32>; 3] = std::array::from_fn(|k| {
         // copy 16-bit key segments into keyk to reduce cache pressure during radix pass
@@ -314,7 +322,7 @@ where
         let mut hist = [[0u32; 2]; 256];
         compute_histogram(&mut hist, &keyk);
 
-        let mut order: Vec<u32> = (0..vertices.len() as u32).collect();
+        let mut order: Vec<u32> = (0..vertex_count as u32).collect();
 
         radix_pass(&mut scratch, &order, &keyk, &mut hist, 0);
         radix_pass(&mut order, &scratch, &keyk, &mut hist, 1);
@@ -322,7 +330,7 @@ where
         order
     });
 
-    let mut sides = vec![0u8; vertices.len()];
+    let mut sides = vec![0u8; vertex_count];
 
     split_points(
         destination,
@@ -351,6 +359,6 @@ mod test {
         spatial_cluster_points(&mut index, &vb, 4);
         assert_eq!(index, [0, 2, 4, 6, 8, 1, 3, 5, 7, 9]);
 
-        spatial_cluster_points::<[f32; 3]>(&mut [], &[], 4);
+        spatial_cluster_points::<[[f32; 3]; 0]>(&mut [], &[], 4);
     }
 }
