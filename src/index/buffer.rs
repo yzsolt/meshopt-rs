@@ -391,6 +391,7 @@ where
     let fecmax = if version >= 1 { 13 } else { 15 };
 
     // since we store 16-byte codeaux table at the end, triangle data has to begin before data_safe_end
+    // each triangle reads at most 16 bytes of data: 1b for codeaux and 5b for each free index
     let (mut code, mut data, codeaux_table, data_safe_end) = {
         let (code, data) = buffer[1..].split_at(destination.len() / 3);
         let data_safe_end = data.len() - 16;
@@ -399,13 +400,6 @@ where
     };
 
     for dst in destination.chunks_exact_mut(3) {
-        // make sure we have enough data to read for a triangle
-        // each triangle reads at most 16 bytes of data: 1b for codeaux and 5b for each free index
-        // after this we can be sure we can read without extra bounds checks
-        if data.position() > data_safe_end as u64 {
-            return Err(DecodeError::UnexpectedEof);
-        }
-
         let codetri = read_byte(&mut code) as usize;
 
         if codetri < 0xf0 {
@@ -432,10 +426,15 @@ where
 
                 c
             } else {
-                // fec - (fec ^ 3) decodes 13, 14 into -1, 1
+                // make sure we have enough data to read for a triangle; this check covers worst case advance
+                if data.position() > data_safe_end as u64 {
+                    return Err(DecodeError::UnexpectedEof);
+                }
+
+                // fec * 2 - 27 decodes 13, 14 into -1, 1
                 // note that we need to update the last index since free indices are delta-encoded
                 let c = if fec != 15 {
-                    last.wrapping_add((fec.wrapping_sub(fec ^ 3)) as u32)
+                    last.wrapping_add((fec * 2).wrapping_sub(27) as u32)
                 } else {
                     decode_index(&mut data, last)
                 };
@@ -491,6 +490,11 @@ where
                 push_edge_fifo(&mut edgefifo, c, b, &mut edgefifooffset);
                 push_edge_fifo(&mut edgefifo, a, c, &mut edgefifooffset);
             } else {
+                // make sure we have enough data to read for a triangle; this check covers worst case advance
+                if data.position() > data_safe_end as u64 {
+                    return Err(DecodeError::UnexpectedEof);
+                }
+
                 // slow path: read a full byte for codeaux instead of using a table lookup
                 let codeaux = read_byte(&mut data);
 
