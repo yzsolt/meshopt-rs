@@ -4,6 +4,7 @@
 // William Lorensen, Harvey Cline. Marching Cubes: A High Resolution 3D Surface Construction Algorithm. 1987
 // Michael Garland and Paul S. Heckbert. Surface simplification using quadric error metrics. 1997
 
+use crate::INVALID_INDEX;
 use crate::vertex::Vertex;
 
 use bitflags::bitflags;
@@ -28,7 +29,7 @@ const BASE_CASES: &[Case] = &[
     Case { code: 0x03, altmode: 0, triangles: &[], alternate: &[] },
     Case { code: 0x06, altmode: 0, triangles: &[], alternate: &[] },
     Case { code: 0x07, altmode: 0, triangles: &[0x120], alternate: &[] },
-    Case { code: 0x0f, altmode: 0, triangles: &[0x130, 0x320], alternate: &[] },
+    Case { code: 0x0f, altmode: 2, triangles: &[0x130, 0x032], alternate: &[0x321, 0x120] },
     Case { code: 0x16, altmode: 1, triangles: &[0x124, 0x142], alternate: &[] },
     Case { code: 0x17, altmode: 0, triangles: &[0x124], alternate: &[] },
     Case { code: 0x18, altmode: 0, triangles: &[], alternate: &[] },
@@ -39,13 +40,13 @@ const BASE_CASES: &[Case] = &[
     Case { code: 0x1f, altmode: 2, triangles: &[0x412, 0x213], alternate: &[0x134, 0x432] },
     Case { code: 0x3c, altmode: 1, triangles: &[0x345, 0x324, 0x543, 0x423], alternate: &[] },
     Case { code: 0x3d, altmode: 1, triangles: &[0x253, 0x524, 0x350], alternate: &[0x240, 0x504, 0x320] },
-    Case { code: 0x3f, altmode: 0, triangles: &[0x253, 0x452], alternate: &[] },
+    Case { code: 0x3f, altmode: 2, triangles: &[0x325, 0x524], alternate: &[0x243, 0x345] },
     Case { code: 0x69, altmode: 1, triangles: &[0x035, 0x560, 0x306, 0x536], alternate: &[] },
     Case { code: 0x6b, altmode: 1, triangles: &[0x063, 0x605, 0x365], alternate: &[0x305] },
     Case { code: 0x6f, altmode: 1, triangles: &[0x365, 0x560], alternate: &[0x530, 0x036] },
     Case { code: 0x7e, altmode: 0, triangles: &[0x142, 0x536], alternate: &[] },
     Case { code: 0x7f, altmode: 0, triangles: &[0x365], alternate: &[] },
-    Case { code: 0xf0, altmode: 0, triangles: &[0x547, 0x746], alternate: &[] },
+    Case { code: 0xf0, altmode: 2, triangles: &[0x547, 0x746], alternate: &[0x465, 0x567] },
     Case { code: 0xff, altmode: 0, triangles: &[], alternate: &[] },
 ];
 
@@ -305,7 +306,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn voxelize<V>(
     grid: &mut [u8],
-    mut voxels: Option<(&mut [Voxel], &[u32])>,
+    mut voxels: Option<(&[u32], &mut [Voxel])>,
     indices: &[u32],
     vertices: &[V],
     resolution: usize,
@@ -325,13 +326,13 @@ fn voxelize<V>(
         let (gx, gy, gz) = (vc[0] - vb[0], vc[1] - vb[1], vc[2] - vb[2]);
 
         // use maximum edge length to establish sampling rate
-        // TODO: this is wasteful for thin triangles
-        let el = (ex * ex + ey * ey + ez * ez).sqrt();
-        let fl = (fx * fx + fy * fy + fz * fz).sqrt();
-        let gl = (gx * gx + gy * gy + gz * gz).sqrt();
+        let el2 = ex * ex + ey * ey + ez * ez;
+        let fl2 = fx * fx + fy * fy + fz * fz;
+        let gl2 = gx * gx + gy * gy + gz * gz;
 
-        let mut max_edge = if el > fl { el } else { fl };
-        max_edge = if max_edge > gl { max_edge } else { gl };
+        let mut max_edge = if el2 > fl2 { el2 } else { fl2 };
+        max_edge = if max_edge > gl2 { max_edge } else { gl2 };
+        max_edge = max_edge.sqrt();
 
         // we target 2 samples per voxel edge which should be enough to hit all voxels at any rotation
         let samples = ((max_edge * scale * 2.0) as i32).clamp(1, resolution as i32 * 2);
@@ -340,18 +341,23 @@ fn voxelize<V>(
         let (mut nx, mut ny, mut nz) = (ey * fz - ez * fy, ez * fx - ex * fz, ex * fy - ey * fx);
         let area = (nx * nx + ny * ny + nz * nz).sqrt();
 
-        let ns = if area == 0.0 { 0.0 } else { 1.0 / area };
+        // skip degenerate triangles; they don't contribute to voxelization and may result in NaN when computing voxel centroid
+        if area == 0.0 {
+            continue;
+        }
+
+        let ns = 1.0 / area;
         nx *= ns;
         ny *= ns;
         nz *= ns;
 
         let (sx, sy, sz) = (va[0] - offset[0], va[1] - offset[1], va[2] - offset[2]);
-        let sr = 1.0 / samples as f32;
+        let mut sr = 1.0;
         let weight = area / ((samples + 1) * (samples + 2)) as f32;
 
-        // skip degenerate triangles; they don't contribute to voxelization and may result in NaN when computing voxel centroid
-        if weight == 0.0 {
-            continue;
+        // this division is on a critical path, and for dense input meshes the branch is almost never taken so it's worth skipping it
+        if samples > 1 {
+            sr = 1.0 / samples as f32;
         }
 
         for u in 0..=samples {
@@ -377,9 +383,9 @@ fn voxelize<V>(
                 let row = (y + 1) + resolution * (z + 1);
                 let idx = (x + 1) + resolution * row;
 
-                if let Some((voxels, voxel_rows)) = &mut voxels {
+                if let Some((rowmap, voxels)) = &mut voxels {
                     debug_assert!(grid[idx] != 0 && grid[idx] != 0xff);
-                    let vox = &mut voxels[voxel_rows[row] as usize + (grid[idx] - 1) as usize];
+                    let vox = &mut voxels[rowmap[row] as usize + (grid[idx] - 1) as usize];
 
                     vox.coord = ((x as u32) << 20) | ((y as u32) << 10) | z as u32;
                     vox.octants |= 1 << ((hx & 1) | ((hy & 1) << 1) | ((hz & 1) << 2));
@@ -398,10 +404,16 @@ fn voxelize<V>(
     }
 }
 
-fn rowpack(grid: &mut [u8], voxel_rows: &mut [u32], resolution: usize) -> usize {
+fn rowpack(grid: &mut [u8], rowmap: &mut [u32], resolution: usize) -> usize {
     let mut result = 0;
 
-    for (data, voxel_row) in grid.chunks_exact_mut(resolution).zip(voxel_rows) {
+    for (data, rowmap_entry) in grid.chunks_exact_mut(resolution).zip(rowmap) {
+        if data.iter().all(|v| *v == 0) {
+            // mark empty rows with a sentinel to accelerate further processing
+            *rowmap_entry = INVALID_INDEX;
+            continue;
+        }
+
         let mut count = 0;
 
         for v in data {
@@ -413,7 +425,7 @@ fn rowpack(grid: &mut [u8], voxel_rows: &mut [u32], resolution: usize) -> usize 
 
         assert!(count < 255); // we store offsets in a single byte, with 0 reserved for empty voxels and 0xff reserved for interior voxels
 
-        *voxel_row = result as u32;
+        *rowmap_entry = result as u32;
         result += count as usize;
     }
 
@@ -430,12 +442,17 @@ fn solidify_queue(row: usize, worklist: &mut [u32], queued: &mut [bool], pending
     *pending += 1;
 }
 
-fn solidify(grid: &mut [u8], worklist: &mut [u32], queued: &mut [bool], resolution: usize) {
+fn solidify(grid: &mut [u8], rowmap: &[u32], worklist: &mut [u32], queued: &mut [bool], resolution: usize) {
     let mut pending = 0;
 
     // mark the interior empty voxels as 'inside'; we will propagate 'empty' state from the boundary
     for z in 1..resolution - 1 {
         for y in 1..resolution - 1 {
+            // rows without occupied voxels shortcircuit the interior propagation and are kept as 'empty'
+            if rowmap[y + resolution * z] == INVALID_INDEX {
+                continue;
+            }
+
             let data = &mut grid[resolution * (y + resolution * z)..][..resolution];
 
             for v in &mut data[1..resolution - 1] {
@@ -459,21 +476,23 @@ fn solidify(grid: &mut [u8], worklist: &mut [u32], queued: &mut [bool], resoluti
 
         let data = &mut grid[resolution * row..][..resolution];
 
-        // propagate outside state to the interior within row
-        for x in 1..resolution - 1 {
-            data[x] = if data[x] == 0xff && data[x - 1] == 0 {
-                0
-            } else {
-                data[x]
-            };
-        }
+        // propagate outside state to the interior within row; rows without occupied voxels have no 'inside' voxels
+        if rowmap[row] != INVALID_INDEX {
+            for x in 1..resolution - 1 {
+                data[x] = if data[x] == 0xff && data[x - 1] == 0 {
+                    0
+                } else {
+                    data[x]
+                };
+            }
 
-        for x in (1..=resolution - 2).rev() {
-            data[x] = if data[x] == 0xff && data[x + 1] == 0 {
-                0
-            } else {
-                data[x]
-            };
+            for x in (1..=resolution - 2).rev() {
+                data[x] = if data[x] == 0xff && data[x + 1] == 0 {
+                    0
+                } else {
+                    data[x]
+                };
+            }
         }
 
         // propagate outside state to the interior into neighboring rows
@@ -489,6 +508,12 @@ fn solidify(grid: &mut [u8], worklist: &mut [u32], queued: &mut [bool], resoluti
             }
 
             let rown = yn + resolution * zn;
+
+            // neighboring rows without occupied voxels have no 'inside' voxels and can be skipped
+            if rowmap[rown] == INVALID_INDEX {
+                continue;
+            }
+
             let (data, datan) = row_pair(grid, row, rown, resolution);
             let mut changed = 0;
 
@@ -572,8 +597,8 @@ fn emit_vertex(
     z: usize,
     corner: usize,
     grid: &[u8],
+    rowmap: &[u32],
     voxels: &[Voxel],
-    voxel_rows: &[u32],
     resolution: usize,
     offset: [f32; 3],
 ) -> [f32; 3] {
@@ -583,7 +608,7 @@ fn emit_vertex(
     let idx = (x + ox) + resolution * row;
 
     debug_assert!(grid[idx] != 0 && grid[idx] != 0xff);
-    let vox = &voxels[voxel_rows[row] as usize + (grid[idx] - 1) as usize];
+    let vox = &voxels[rowmap[row] as usize + (grid[idx] - 1) as usize];
 
     [vox.px + offset[0], vox.py + offset[1], vox.pz + offset[2]]
 }
@@ -595,8 +620,8 @@ fn octant_decider(
     z: usize,
     cube: usize,
     grid: &[u8],
+    rowmap: &[u32],
     voxels: &[Voxel],
-    voxel_rows: &[u32],
     resolution: usize,
 ) -> bool {
     for c in 0..8 {
@@ -613,7 +638,7 @@ fn octant_decider(
                 continue;
             }
 
-            let vox = &voxels[voxel_rows[row] as usize + (grid[idx] - 1) as usize];
+            let vox = &voxels[rowmap[row] as usize + (grid[idx] - 1) as usize];
 
             // test octant contained within the cell (opposite of the corner index)
             if (vox.octants & (1 << (7 - c))) != 0 {
@@ -633,59 +658,78 @@ fn quadric_decider(
     z: usize,
     tris: &[u16; 5],
     grid: &[u8],
+    rowmap: &[u32],
     voxels: &[Voxel],
-    voxel_rows: &[u32],
     resolution: usize,
+    rscale: f32,
 ) -> bool {
     // quads are encoded implicitly as 0xabc 0xcbd
     let quad = ((tris[0] as usize) << 4) | (tris[1] as usize & 0xf);
 
-    let corner: [&Voxel; 4] = std::array::from_fn(|i| {
+    let [va, vb, vc, vd]: [&Voxel; 4] = std::array::from_fn(|i| {
         let c = (quad >> (12 - i * 4)) & 0xf;
         let row = (y + ((c >> 1) & 1)) + resolution * (z + ((c >> 2) & 1));
         let idx = (x + (c & 1)) + resolution * row;
 
         debug_assert!(grid[idx] != 0 && grid[idx] != 0xff);
-        &voxels[voxel_rows[row] as usize + (grid[idx] - 1) as usize]
+        &voxels[rowmap[row] as usize + (grid[idx] - 1) as usize]
     });
 
+    // accumulate the quadrics of all four corners; we sum (a+d)+(b+c) to get the same results on both sides of thin sheets
+    let add = |f: fn(&Voxel) -> f32| (f(va) + f(vd)) + (f(vb) + f(vc));
+
+    let sum = Voxel {
+        a00: add(|v| v.a00),
+        a11: add(|v| v.a11),
+        a22: add(|v| v.a22),
+        a10: add(|v| v.a10),
+        a20: add(|v| v.a20),
+        a21: add(|v| v.a21),
+        b0: add(|v| v.b0),
+        b1: add(|v| v.b1),
+        b2: add(|v| v.b2),
+        c: add(|v| v.c),
+        w: add(|v| v.w),
+        ..Default::default()
+    };
+
     // evaluate error for midpoints of primary (bc) and alternate (ad) diagonal
-    let mx = (corner[1].px + corner[2].px) * 0.5;
-    let my = (corner[1].py + corner[2].py) * 0.5;
-    let mz = (corner[1].pz + corner[2].pz) * 0.5;
-    let nx = (corner[0].px + corner[3].px) * 0.5;
-    let ny = (corner[0].py + corner[3].py) * 0.5;
-    let nz = (corner[0].pz + corner[3].pz) * 0.5;
-    let mut error0 = 0.0;
-    let mut error1 = 0.0;
+    let error0 = sum.error((vb.px + vc.px) * 0.5, (vb.py + vc.py) * 0.5, (vb.pz + vc.pz) * 0.5);
+    let error1 = sum.error((va.px + vd.px) * 0.5, (va.py + vd.py) * 0.5, (va.pz + vd.pz) * 0.5);
 
-    for vox in corner {
-        error0 += vox.error(mx, my, mz);
-        error1 += vox.error(nx, ny, nz);
-    }
-
-    // select alternate configuration if it is clearly better
-    error1 < error0 * 0.9
+    // select alternate configuration if it is clearly better and if the primary error is not too small, to avoid excessive flips
+    error0 > sum.w * (0.1 * 0.1 * rscale * rscale) && error1 < error0 * (0.85 * 0.85)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn polygonize(
     mut destination: Option<&mut [[f32; 3]]>,
     grid: &[u8],
+    rowmap: &[u32],
     voxels: &[Voxel],
-    voxel_rows: &[u32],
     resolution: usize,
+    scale: f32,
     offset: [f32; 3],
     options: RemeshOptions,
 ) -> usize {
     let mut result = 0;
     let slice = resolution * resolution;
+    let rscale = 1.0 / scale;
 
     let tables = &*REMESH_TABLES;
 
     for z in 0..resolution - 1 {
         for y in 0..resolution - 1 {
-            let data = &grid[resolution * (y + resolution * z)..];
+            let row = y + resolution * z;
+
+            // skip processing if all four rows are entirely empty as that guarantees empty output (even three out of four would be enough but that's more expensive to check)
+            if (rowmap[row] & rowmap[row + 1] & rowmap[row + resolution] & rowmap[row + resolution + 1])
+                == INVALID_INDEX
+            {
+                continue;
+            }
+
+            let data = &grid[resolution * row..];
 
             // we track each slice as a 8-bit code (matching cube indexing) as we iterate through the row to avoid extra lookups
             let code = |x: usize| {
@@ -718,9 +762,9 @@ fn polygonize(
 
                 // deciders are only evaluated for cells with an alternate configuration to reduce overhead
                 let alt = if tables.alt[cube] == 1 {
-                    octant_decider(x, y, z, cube, grid, voxels, voxel_rows, resolution)
+                    octant_decider(x, y, z, cube, grid, rowmap, voxels, resolution)
                 } else if tables.alt[cube] == 2 && options.contains(RemeshOptions::RemeshSolve) {
-                    quadric_decider(x, y, z, primary, grid, voxels, voxel_rows, resolution)
+                    quadric_decider(x, y, z, primary, grid, rowmap, voxels, resolution, rscale)
                 } else {
                     false
                 };
@@ -733,7 +777,7 @@ fn polygonize(
                         for (target, shift) in target.iter_mut().zip([8, 4, 0]) {
                             let corner = ((tri >> shift) & 0xf) as usize;
 
-                            *target = emit_vertex(x, y, z, corner, grid, voxels, voxel_rows, resolution, offset);
+                            *target = emit_vertex(x, y, z, corner, grid, rowmap, voxels, resolution, offset);
                         }
                     }
 
@@ -750,14 +794,11 @@ bitflags! {
     /// Experimental: Remeshing flags
     #[derive(Clone, Copy)]
     pub struct RemeshOptions: u32 {
-        /// Thicken thin geometry sheets, producing unique vertex positions for each side of thin geometry. Currently non-functional.
-        const RemeshThicken = 1 << 0;
-
         /// Produce a two-sided shell that wraps around surfaces of the original mesh, instead of a solid mesh.
-        const RemeshShell = 1 << 1;
+        const RemeshShell = 1 << 0;
 
         /// Compute optimal output positions that approximate the original surface as closely as possible.
-        const RemeshSolve = 1 << 2;
+        const RemeshSolve = 1 << 1;
     }
 }
 
@@ -794,19 +835,19 @@ where
 
     voxelize(&mut grid, None, indices, vertices, resolution, scale, offset, options);
 
+    // compute row offsets for occupied voxels; also stores INVALID_INDEX for empty rows to accelerate further processing
+    let mut rowmap = vec![0u32; resolution * resolution];
+    let voxel_count = rowpack(&mut grid, &mut rowmap, resolution);
+
+    #[cfg(feature = "trace")]
+    println!("remesher: {} voxels occupied", voxel_count);
+
     // allocate additional voxel data for each occupied voxel; this can be filled in the second pass to compute positions
     // note that we only do this if we need to compute output triangles; counting runs skip it for performance
     let mut voxels = Vec::new();
-    let mut voxel_rows = Vec::new();
 
     if destination.is_some() {
-        voxel_rows = vec![0u32; resolution * resolution];
-        let voxel_count = rowpack(&mut grid, &mut voxel_rows, resolution);
-
         voxels = vec![Voxel::default(); voxel_count];
-
-        #[cfg(feature = "trace")]
-        println!("remesher: {} voxels occupied", voxel_count);
     }
 
     // fill in empty voxels that are not reachable from the grid boundary; the inside empty voxels are marked with 0xff
@@ -815,7 +856,7 @@ where
         let mut worklist = vec![0u32; resolution * resolution];
         let mut queued = vec![false; resolution * resolution];
 
-        solidify(&mut grid, &mut worklist, &mut queued, resolution);
+        solidify(&mut grid, &rowmap, &mut worklist, &mut queued, resolution);
 
         #[cfg(feature = "trace")]
         {
@@ -833,7 +874,7 @@ where
         // accumulate voxel positions: in the second pass, this computes enough data in each voxel to calculate positions
         voxelize(
             &mut grid,
-            Some((&mut voxels, &voxel_rows)),
+            Some((&rowmap, &mut voxels)),
             indices,
             vertices,
             resolution,
@@ -850,7 +891,7 @@ where
     let capacity = destination.as_ref().map_or(0, |destination| destination.len() / 3);
 
     // output triangles from the voxel grid; if destination is `None`, this still counts the number of triangles that would be generated
-    let result = polygonize(destination, &grid, &voxels, &voxel_rows, resolution, offset, options);
+    let result = polygonize(destination, &grid, &rowmap, &voxels, resolution, scale, offset, options);
 
     #[cfg(feature = "trace")]
     println!("remesher: {} triangles ({} capacity)", result, capacity);
