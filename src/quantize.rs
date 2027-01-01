@@ -102,7 +102,6 @@ pub fn dequantize_half(h: u16) -> f32 {
 }
 
 /// Splits a finite value into a mantissa in `[0.5, 1)` and an exponent, equivalent to C `frexpf`
-#[cfg(feature = "experimental")]
 fn frexp(v: f32) -> (f32, i32) {
     let ui = v.to_bits();
     let e = (ui >> 23) & 0xff;
@@ -119,7 +118,6 @@ fn frexp(v: f32) -> (f32, i32) {
 }
 
 /// Returns `2^e`, equivalent to C `ldexpf(1.f, e)`
-#[cfg(feature = "experimental")]
 fn exp2(e: i32) -> f32 {
     if e > 127 {
         f32::INFINITY
@@ -132,7 +130,7 @@ fn exp2(e: i32) -> f32 {
     }
 }
 
-/// Experimental: Computes shared exponent suitable for mesh/cluster position quantization.
+/// Computes shared exponent suitable for mesh/cluster position quantization.
 ///
 /// Given mesh or cluster bounds, computes a shared exponent that can be used to quantize any position inside the bounds to a 24-bit integer grid.
 /// The resulting output can be stored as a compact bit-stream to be decoded directly in shaders, or to be used as an input to RT BVH builders,
@@ -148,9 +146,8 @@ fn exp2(e: i32) -> f32 {
 /// # Arguments
 ///
 /// * `minv`/`maxv`: specify the axis-aligned bounding box of the mesh or cluster
-/// * `min_exp`: specifies the minimum value for the returned exponent, limiting precision to reduce size; e.g. `min_exp` = -10 will produce minimum error of 1mm given metric units
+/// * `min_exp`: specifies the minimum value for the returned exponent, limiting precision to reduce size; e.g. `min_exp` = -10 limits precision to 1mm given metric units
 /// * `max_bits`: specifies the maximum allowed number of bits for the quantized integer range (offset from anchor is an unsigned integer up to `2^max_bits-1`)
-#[cfg(feature = "experimental")]
 pub fn compute_position_exponent(minv: &[f32; 3], maxv: &[f32; 3], min_exp: i32, max_bits: i32) -> i32 {
     assert!(min_exp >= -126);
     assert!((2..=24).contains(&max_bits));
@@ -290,7 +287,6 @@ mod test {
         assert!(nanf.is_nan());
     }
 
-    #[cfg(feature = "experimental")]
     fn validate_position_exponent(minv: &[f32; 3], maxv: &[f32; 3], min_exponent: i32, max_bits: i32) -> i32 {
         let exponent = compute_position_exponent(minv, maxv, min_exponent, max_bits);
 
@@ -325,7 +321,6 @@ mod test {
         exponent
     }
 
-    #[cfg(feature = "experimental")]
     #[test]
     #[allow(clippy::approx_constant)]
     #[allow(clippy::excessive_precision)]
@@ -398,7 +393,6 @@ mod test {
         assert_eq!(validate_position_exponent(&ANCHOR_HALF, &ANCHOR_HALF, 0, 16), 1);
     }
 
-    #[cfg(feature = "experimental")]
     #[test]
     fn test_frexp_exp2() {
         assert_eq!(frexp(0.0), (0.0, 0));

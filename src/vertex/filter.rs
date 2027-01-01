@@ -49,7 +49,7 @@ fn decode_filter_quat_scalar<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
     let scale = 32767.0 / 2.0f32.sqrt();
 
     for q in data {
-        // recover scale from the high byte of the component
+        // recover scale from the high byte/word of the component
         let sf = q[3] as i16 as i32 | 3;
         let s = sf as f32;
 
@@ -369,8 +369,12 @@ pub fn encode_filter_exp<'a, const N: usize>(
 
             // compute renormalized rounded mantissa for each component
             let mmask = (1 << 24) - 1;
+            let mmax = mmask >> 1;
 
             let m = (vc * optexp2(-exp) + if *vc >= 0.0 { 0.5 } else { -0.5 }) as i32;
+
+            // clamp mantissa so that rounding away from zero doesn't overflow
+            let m = m.min(mmax);
 
             *dc = ((m & mmask) as u32) | ((exp as u32) << 24);
         }
@@ -704,6 +708,36 @@ mod test {
         decode_filter_exp(decoded.iter_mut().flatten());
 
         assert!(decoded.iter().flatten().all(|d| f32::from_bits(*d) == 0.0));
+    }
+
+    #[test]
+    fn test_encode_filter_exp_overflow() {
+        // at bits=24, values with an all-ones mantissa round up to 2^23 which must be clamped
+        const DATA: [[f32; 1]; 4] = [
+            [0.99999994], // largest float below 1.0
+            [-0.99999994],
+            [255.99998], // largest float below 256.0
+            [1.0],
+        ];
+        const EXPECTED: [[u32; 1]; 4] = [
+            [0xe97fffff],
+            [0xe9800000], // -2^23 is representable as is
+            [0xf17fffff],
+            [0xea400000],
+        ];
+
+        let mut encoded = [[0u32; 1]; 4];
+        encode_filter_exp::<1>(encoded.iter_mut(), 24, DATA.iter(), EncodeExpMode::Separate);
+
+        assert_eq!(encoded, EXPECTED);
+
+        let mut decoded = encoded;
+        decode_filter_exp(decoded.iter_mut().flatten());
+
+        assert_eq!(
+            decoded.map(|v| v.map(f32::from_bits)),
+            [[0.9999999], [-1.0], [255.99997], [1.0]]
+        );
     }
 
     #[test]

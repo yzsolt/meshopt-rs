@@ -10,12 +10,12 @@ If you want to use the original C++ implementation from Rust, check out the [mes
 
 ## Features
 
-All core `meshoptimizer` v1.2 features are supported, except:
+All core `meshoptimizer` v1.3 features are supported, except:
 - [SIMD support](https://github.com/yzsolt/meshopt-rs/issues/1)
 - [WASM support](https://github.com/yzsolt/meshopt-rs/issues/2)
 - `gltfpack`: support is not planned currently
 
-Experimental features (hidden behind `MESHOPTIMIZER_EXPERIMENTAL` in the original implementation) can be enabled with the `experimental` Cargo feature. These are currently the opacity micromap generator (`opacity_map`), the tangent space generator (`tangent_space`), `index::generator::filter_index_buffer` (and its `_multi` variant) and `quantize::compute_position_exponent`. Experimental flags, like `SimplifyPermissive`, are always available and marked in their documentation.
+Experimental features (hidden behind `MESHOPTIMIZER_EXPERIMENTAL` in the original implementation) can be enabled with the `experimental` Cargo feature. These are currently the voxel remesher (`remesh`) and the normal generator (`tangent_space::generate_normals`). Experimental flags, like `SimplifyPreserveFolds`, are always available and marked in their documentation.
 
 ## Performance
 

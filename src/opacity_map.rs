@@ -358,7 +358,7 @@ fn is_texture_size_valid(width: u32, height: u32) -> bool {
     (1..=16384).contains(&width) && (1..=16384).contains(&height)
 }
 
-/// Experimental: Computes a subdivision level for each input triangle, as well as deduplicating the triangles that reference the same UVs to reduce rasterization requests of opacity micromaps (OMMs).
+/// Computes a subdivision level for each input triangle, as well as deduplicating the triangles that reference the same UVs to reduce rasterization requests of opacity micromaps (OMMs).
 ///
 /// Returns the number of OMM entries.
 ///
@@ -435,7 +435,7 @@ pub fn opacity_map_measure(
     result
 }
 
-/// Experimental: Returns the size of the opacity data of a single micromap in bytes.
+/// Returns the size of the opacity data of a single micromap in bytes.
 pub fn opacity_map_entry_size(level: u8, states: u32) -> usize {
     assert!(level <= 12);
     assert!(states == 2 || states == 4);
@@ -443,7 +443,7 @@ pub fn opacity_map_entry_size(level: u8, states: u32) -> usize {
     get_level_size(level, states)
 }
 
-/// Experimental: Rasterizes opacity state for a single triangle entry by sampling the alpha texture, using bilinear filtering and 0.5 alpha cutoff.
+/// Rasterizes opacity state for a single triangle entry by sampling the alpha texture, using bilinear filtering and 0.5 alpha cutoff.
 ///
 /// # Arguments
 ///
@@ -510,7 +510,7 @@ pub fn opacity_map_rasterize(
     }
 }
 
-/// Experimental: Compacts and deduplicates opacity data, merging identical micromap entries and replacing micromap states with special indices (-4..=-1) when possible.
+/// Compacts and deduplicates opacity data, merging identical micromap entries and replacing micromap states with special indices (-4..=-1) when possible.
 ///
 /// Returns the number of OMM entries after compaction; `data` should be trimmed using the last offset/size.
 ///

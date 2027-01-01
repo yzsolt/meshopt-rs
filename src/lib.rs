@@ -11,15 +11,15 @@ pub mod cluster;
 mod hash;
 pub mod index;
 pub mod meshlet;
-#[cfg(feature = "experimental")]
 pub mod opacity_map;
 pub mod overdraw;
 pub mod partition;
 pub mod quantize;
+#[cfg(feature = "experimental")]
+pub mod remesh;
 pub mod simplify;
 pub mod spatial_order;
 pub mod stripify;
-#[cfg(feature = "experimental")]
 pub mod tangent_space;
 pub mod util;
 pub mod vertex;

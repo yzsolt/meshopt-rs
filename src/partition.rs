@@ -3,6 +3,7 @@
 // This work is based on:
 // Takio Kurita. An efficient agglomerative clustering algorithm using a heap. 1991
 
+use crate::INVALID_INDEX;
 use crate::vertex::Vertex;
 
 // To avoid excessive recursion for malformed inputs, we switch to bisection after some depth
@@ -154,6 +155,8 @@ fn build_cluster_adjacency(
     ref_offsets.copy_within(0..vertex_count, 1);
     ref_offsets[0] = 0;
 
+    let mut slots = vec![INVALID_INDEX; cluster_count];
+
     // fill cluster adjacency for each cluster...
     adjacency.offsets[0] = 0;
 
@@ -177,17 +180,13 @@ fn build_cluster_adjacency(
                 }
 
                 // if the cluster is already in the list, increment the shared count
-                let mut found = false;
-                for l in 0..count {
-                    if adj[l] == c {
-                        found = true;
-                        shd[l] += 1;
-                        break;
-                    }
-                }
+                // we do not need to clear slots across clusters due to adj[slot] confirmation check
+                let slot = slots[c as usize] as usize;
 
-                // .. or append a new cluster
-                if !found {
+                if slot < count && adj[slot] == c {
+                    shd[slot] += 1;
+                } else {
+                    slots[c as usize] = count as u32;
                     adj[count] = c;
                     shd[count] = 1;
                     count += 1;

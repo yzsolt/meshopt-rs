@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v1.2 is covered except SIMD and WASM support, and later versions are ported in incremental steps.
+`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v1.3 is covered except SIMD and WASM support, and later versions are ported in incremental steps.
 
 **Follow the original implementation as closely as possible**: similar naming, code structure, comments and doc comments, so that upstream changes stay easy to port. Don't restructure an algorithm just to make it more idiomatic. The port proceeds manually, commit by commit in upstream order (a merged upstream PR can be one step), preserving the original logic and naming. Porting commits use the same `area: Message` subject style (`vertexcodec:`, `simplifier:`, `demo:`).
 
@@ -42,7 +42,7 @@ After porting an upstream commit, compare the demo output with the C++ one built
 
 ## Cargo features
 
-- `experimental` mirrors upstream's `MESHOPTIMIZER_EXPERIMENTAL`. New experimental functions should be gated together with their tests and demo code, so code has to build with and without it. Experimental flags (e.g. `SimplifyPermissive`) aren't gated, only marked with "Experimental:" in their doc comments, as upstream does.
+- `experimental` mirrors upstream's `MESHOPTIMIZER_EXPERIMENTAL`. New experimental functions should be gated together with their tests and demo code, so code has to build with and without it. Experimental flags (e.g. `SimplifyPreserveFolds`) aren't gated, only marked with "Experimental:" in their doc comments, as upstream does.
 - `trace` prints simplifier diagnostics.
 
 ## Architecture
@@ -59,6 +59,7 @@ Upstream's C++ files map to modules here, with functions losing the `meshopt_` p
 | `meshletcodec`, `meshletutils` | `meshlet::codec`, `meshlet::utils` (functions that used to be in `clusterizer` are re-exported from `cluster`) |
 | `opacitymap` | `opacity_map` |
 | `tangentspace` | `tangent_space` |
+| `remesher` | `remesh` |
 | `clusterizer`, `partition`, `simplifier`, `spatialorder`, `stripifier`, `quantization` | `cluster`, `partition`, `simplify`, `spatial_order`, `stripify`, `quantize` |
 
 Upstream's raw pointer + stride parameters are replaced by two abstractions:

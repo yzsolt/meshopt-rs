@@ -13,10 +13,11 @@ use meshopt_rs::meshlet::utils::*;
 use meshopt_rs::overdraw::*;
 use meshopt_rs::partition::*;
 use meshopt_rs::quantize::*;
+#[cfg(feature = "experimental")]
+use meshopt_rs::remesh::*;
 use meshopt_rs::simplify::*;
 use meshopt_rs::spatial_order::*;
 use meshopt_rs::stripify::*;
-#[cfg(feature = "experimental")]
 use meshopt_rs::tangent_space::*;
 use meshopt_rs::vertex::buffer::*;
 use meshopt_rs::vertex::cache::*;
@@ -72,6 +73,12 @@ impl Vertex<5> for DemoVertex {
 impl Vertex<0> for DemoVertex {
     fn pos(&self) -> [f32; 3] {
         self.p
+    }
+}
+
+impl VertexMut for DemoVertex {
+    fn set_pos(&mut self, pos: [f32; 3]) {
+        self.p = pos;
     }
 }
 
@@ -550,7 +557,6 @@ fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reord
     );
 }
 
-#[cfg(feature = "experimental")]
 fn write_bits(data: &mut Vec<u8>, acc: &mut u32, acc_bits: &mut u32, value: u32, bits: u32) {
     assert!(value < (1 << bits));
     assert!(*acc_bits + bits <= 32);
@@ -565,7 +571,6 @@ fn write_bits(data: &mut Vec<u8>, acc: &mut u32, acc_bits: &mut u32, value: u32,
     }
 }
 
-#[cfg(feature = "experimental")]
 fn encode_meshlets_dxr(mesh: &Mesh, max_triangles: usize, min_exp: i32, level: u32) {
     // split mesh into clusters, optimized for RT
     let min_triangles = max_triangles / 4;
@@ -1841,7 +1846,6 @@ where
     Ok(())
 }
 
-#[cfg(feature = "experimental")]
 fn filter_triangles(mesh: &Mesh) {
     let start = Instant::now();
 
@@ -2027,7 +2031,6 @@ fn coverage(mesh: &Mesh) {
     );
 }
 
-#[cfg(feature = "experimental")]
 #[derive(Clone, Copy, Default)]
 #[allow(dead_code)]
 struct VertexTangent {
@@ -2037,7 +2040,6 @@ struct VertexTangent {
     tangent: [f32; 4],
 }
 
-#[cfg(feature = "experimental")]
 fn tangents(mesh: &Mesh) {
     let start = Instant::now();
 
@@ -2104,6 +2106,72 @@ fn tangents(mesh: &Mesh) {
     );
 }
 
+#[cfg(feature = "experimental")]
+fn normals(mesh: &Mesh, smoothing: f32) {
+    // note: normal generation produces a normal vector per *corner* (3 per triangle), even for indexed inputs
+    // you could split the existing vertices on the fly (see tangents()), here we demonstrate an alternative approach with full reindexing
+    let mut normals = vec![[0.0f32; 3]; mesh.indices.len()];
+
+    let start = Instant::now();
+
+    let crease = 1.0; // 1 rad ~= 60 deg
+    generate_normals(&mut normals, Some(&mesh.indices), &mesh.vertices, crease, smoothing);
+
+    let middle = Instant::now();
+
+    let unindexed: Vec<DemoVertex> = mesh
+        .indices
+        .iter()
+        .zip(&normals)
+        .map(|(index, normal)| DemoVertex {
+            n: *normal,
+            ..mesh.vertices[*index as usize]
+        })
+        .collect();
+
+    let mut remap = vec![0; mesh.indices.len()];
+    let vertex_count = generate_vertex_remap(&mut remap, None, &Stream::from_slice(&unindexed));
+
+    let mut newindices: Vec<u32> = (0..mesh.indices.len() as u32).collect();
+    remap_index_buffer(&mut newindices, &remap);
+
+    let mut newvertices = vec![DemoVertex::default(); vertex_count];
+    remap_vertex_buffer(&mut newvertices, &unindexed, &remap);
+
+    let end = Instant::now();
+
+    println!(
+        "Normals {}: {} corners, {} vertices in {:.2} msec; reindexed in {:.2} msec",
+        smoothing.ceil() as i32,
+        mesh.indices.len(),
+        vertex_count,
+        (middle - start).as_micros() as f64 / 1000.0,
+        (end - middle).as_micros() as f64 / 1000.0
+    );
+}
+
+#[cfg(feature = "experimental")]
+fn remesh_mesh(mesh: &Mesh, resolution: usize, options: RemeshOptions) {
+    let start = Instant::now();
+    let capacity = remesh::<DemoVertex>(None, &mesh.indices, &mesh.vertices, resolution, options);
+    let middle = Instant::now();
+    let mut triangles = vec![[0.0; 3]; capacity * 3];
+    let count = remesh(Some(&mut triangles), &mesh.indices, &mesh.vertices, resolution, options);
+    let end = Instant::now();
+
+    assert!(count <= capacity);
+
+    println!(
+        "Remesh{:3}: {} triangles => {} triangles in {:.2} msec (count {:.2} msec, compute {:.2} msec)",
+        resolution,
+        mesh.indices.len() / 3,
+        count,
+        (end - start).as_micros() as f64 / 1000.0,
+        (middle - start).as_micros() as f64 / 1000.0,
+        (end - middle).as_micros() as f64 / 1000.0
+    );
+}
+
 fn process(mesh: &Mesh) {
     optimize(mesh, false);
     optimize(mesh, /* fifo= */ true);
@@ -2133,7 +2201,6 @@ fn process(mesh: &Mesh) {
     );
 
     shadow(&copy);
-    #[cfg(feature = "experimental")]
     filter_triangles(&copy);
     tessellation_adjacency(&copy);
     provoking(&copy);
@@ -2152,7 +2219,6 @@ fn process(mesh: &Mesh) {
     encode_vertex_oct(&copy, VertexEncodingVersion::default(), 'O', 2);
 
     encode_meshlets(mesh, 64, 96, /* reorder= */ true, /* level= */ 3);
-    #[cfg(feature = "experimental")]
     encode_meshlets_dxr(mesh, 128, /* min_exp= */ -14, /* level= */ 3);
 
     simplify_mesh(mesh, 0.2, SimplificationOptions::empty());
@@ -2176,18 +2242,25 @@ fn process(mesh: &Mesh) {
     reindex_fuzzy(mesh);
     coverage(mesh);
 
-    #[cfg(feature = "experimental")]
     tangents(mesh);
+
+    #[cfg(feature = "experimental")]
+    {
+        normals(mesh, 1.5);
+
+        remesh_mesh(mesh, 128, RemeshOptions::empty());
+        remesh_mesh(mesh, 128, RemeshOptions::RemeshSolve);
+    }
 }
 
 #[cfg(feature = "experimental")]
 fn process_dev(mesh: &Mesh) {
-    encode_meshlets_dxr(mesh, 128, /* min_exp= */ -14, /* level= */ 3);
+    remesh_mesh(mesh, 160, RemeshOptions::RemeshSolve);
 }
 
 #[cfg(not(feature = "experimental"))]
 fn process_dev(_mesh: &Mesh) {
-    println!("Position exponent computation needs the `experimental` feature");
+    println!("Remeshing needs the `experimental` feature");
 }
 
 fn process_nanite(mesh: &Mesh) {
