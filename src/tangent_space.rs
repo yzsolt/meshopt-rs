@@ -1,4 +1,4 @@
-//! **Experimental** tangent space and normal generation
+//! Tangent space and normal generation
 
 // This work is based on:
 // Morten Mikkelsen. Simulation of wrinkled surfaces revisited. 2008
@@ -92,6 +92,7 @@ where
     }
 }
 
+#[cfg(feature = "experimental")]
 #[derive(Clone, Copy, Default)]
 struct Normal {
     x: f32,
@@ -100,6 +101,7 @@ struct Normal {
     id: i32,
 }
 
+#[cfg(feature = "experimental")]
 fn compute_face_normals<V>(result: &mut [Normal], indices: Option<&[u32]>, vertices: &[V])
 where
     V: Vertex,
@@ -316,6 +318,7 @@ fn merge_tangent_groups(
     }
 }
 
+#[cfg(feature = "experimental")]
 fn merge_normal_groups(
     groups: &mut [u32],
     data: &[u32],
@@ -444,6 +447,7 @@ fn accumulate_tangents<V>(
     }
 }
 
+#[cfg(feature = "experimental")]
 fn accumulate_normals<V>(
     result: &mut [[f32; 3]],
     groups: &[u32],
@@ -488,6 +492,7 @@ fn accumulate_normals<V>(
     }
 }
 
+#[cfg(feature = "experimental")]
 fn smooth_normals(result: &mut [[f32; 3]], scratch: &mut [[f32; 4]], groups: &[u32], alpha: f32) {
     const NEXT: [usize; 3] = [1, 2, 0];
 
@@ -550,12 +555,12 @@ bitflags! {
         /// Produce tangents compatible with MikkTSpace (same weighting and fallbacks) at the cost of reduced quality. Not recommended unless normal maps are baked.
         const TangentCompatible = 1 << 0;
 
-        /// Experimental: For vertices only connected to degenerate triangles, output zero tangents instead of an arbitrary fallback.
+        /// For vertices only connected to degenerate triangles, output zero tangents instead of an arbitrary fallback.
         const TangentZeroFallback = 1 << 1;
     }
 }
 
-/// Experimental: Generates tangent space.
+/// Generates tangent space.
 ///
 /// Computes per-corner tangent vectors; for each corner, computes normalized tangent vector (xyz) and orientation (w, +/-1).
 /// Bitangent can be reconstructed via `cross(normal, tangent.xyz) * tangent.w`.
@@ -678,6 +683,7 @@ where
 /// * `indices`: can be `None` if the input is unindexed
 /// * `crease_angle`: specifies the angle in radians below which normals are averaged across edges
 /// * `smoothing`: specifies the amount of smoothing to apply to resulting normals as a post-process; larger smoothing values take longer, with the recommended range being `0.0..=5.0`
+#[cfg(feature = "experimental")]
 #[allow(clippy::approx_constant)]
 pub fn generate_normals<V>(
     result: &mut [[f32; 3]],
@@ -772,6 +778,7 @@ pub fn generate_normals<V>(
 mod test {
     use super::*;
 
+    #[cfg(feature = "experimental")]
     use std::f32::consts::PI;
 
     struct TestVertex {
@@ -887,6 +894,7 @@ mod test {
         }
     }
 
+    #[cfg(feature = "experimental")]
     #[test]
     fn test_normals_basic() {
         const VERTICES: [[f32; 3]; 4] = [
@@ -926,6 +934,7 @@ mod test {
         assert_eq!(normals[5], normals[11]); // apex
     }
 
+    #[cfg(feature = "experimental")]
     #[test]
     fn test_normals_degenerate() {
         const VERTICES: [[f32; 3]; 5] = [

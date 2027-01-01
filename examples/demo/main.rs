@@ -18,7 +18,6 @@ use meshopt_rs::remesh::*;
 use meshopt_rs::simplify::*;
 use meshopt_rs::spatial_order::*;
 use meshopt_rs::stripify::*;
-#[cfg(feature = "experimental")]
 use meshopt_rs::tangent_space::*;
 use meshopt_rs::vertex::buffer::*;
 use meshopt_rs::vertex::cache::*;
@@ -552,7 +551,6 @@ fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reord
     );
 }
 
-#[cfg(feature = "experimental")]
 fn write_bits(data: &mut Vec<u8>, acc: &mut u32, acc_bits: &mut u32, value: u32, bits: u32) {
     assert!(value < (1 << bits));
     assert!(*acc_bits + bits <= 32);
@@ -567,7 +565,6 @@ fn write_bits(data: &mut Vec<u8>, acc: &mut u32, acc_bits: &mut u32, value: u32,
     }
 }
 
-#[cfg(feature = "experimental")]
 fn encode_meshlets_dxr(mesh: &Mesh, max_triangles: usize, min_exp: i32, level: u32) {
     // split mesh into clusters, optimized for RT
     let min_triangles = max_triangles / 4;
@@ -1843,7 +1840,6 @@ where
     Ok(())
 }
 
-#[cfg(feature = "experimental")]
 fn filter_triangles(mesh: &Mesh) {
     let start = Instant::now();
 
@@ -2029,7 +2025,6 @@ fn coverage(mesh: &Mesh) {
     );
 }
 
-#[cfg(feature = "experimental")]
 #[derive(Clone, Copy, Default)]
 #[allow(dead_code)]
 struct VertexTangent {
@@ -2039,7 +2034,6 @@ struct VertexTangent {
     tangent: [f32; 4],
 }
 
-#[cfg(feature = "experimental")]
 fn tangents(mesh: &Mesh) {
     let start = Instant::now();
 
@@ -2201,7 +2195,6 @@ fn process(mesh: &Mesh) {
     );
 
     shadow(&copy);
-    #[cfg(feature = "experimental")]
     filter_triangles(&copy);
     tessellation_adjacency(&copy);
     provoking(&copy);
@@ -2220,7 +2213,6 @@ fn process(mesh: &Mesh) {
     encode_vertex_oct(&copy, VertexEncodingVersion::default(), 'O', 2);
 
     encode_meshlets(mesh, 64, 96, /* reorder= */ true, /* level= */ 3);
-    #[cfg(feature = "experimental")]
     encode_meshlets_dxr(mesh, 128, /* min_exp= */ -14, /* level= */ 3);
 
     simplify_mesh(mesh, 0.2, SimplificationOptions::empty());
@@ -2244,9 +2236,10 @@ fn process(mesh: &Mesh) {
     reindex_fuzzy(mesh);
     coverage(mesh);
 
+    tangents(mesh);
+
     #[cfg(feature = "experimental")]
     {
-        tangents(mesh);
         normals(mesh, 1.5);
 
         remesh_mesh(mesh, 128, RemeshOptions::empty());

@@ -10,7 +10,6 @@ use crate::vertex::Vertex;
 use crate::{INVALID_INDEX, Stream};
 
 use std::collections::HashMap;
-#[cfg(feature = "experimental")]
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -291,7 +290,6 @@ pub fn remap_index_buffer(indices: &mut [u32], remap: &[u32]) {
     }
 }
 
-#[cfg(feature = "experimental")]
 #[derive(PartialEq, Eq)]
 struct TriangleKey {
     a: u32,
@@ -299,7 +297,6 @@ struct TriangleKey {
     c: u32,
 }
 
-#[cfg(feature = "experimental")]
 impl Hash for TriangleKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // Optimized Spatial Hashing for Collision Detection of Deformable Objects
@@ -307,7 +304,6 @@ impl Hash for TriangleKey {
     }
 }
 
-#[cfg(feature = "experimental")]
 fn filter_index_buffer_inner(destination: &mut [u32], indices: &[u32], remap: &[u32]) -> usize {
     let face_count = indices.len() / 3;
 
@@ -344,7 +340,7 @@ fn filter_index_buffer_inner(destination: &mut [u32], indices: &[u32], remap: &[
     write
 }
 
-/// Experimental: Filters out redundant triangles from the index buffer and returns the number of remaining indices.
+/// Filters out redundant triangles from the index buffer and returns the number of remaining indices.
 ///
 /// Triangles are considered redundant if they are degenerate (two vertices have the same vertex key) or duplicate (matching triangle was present earlier).
 /// All `Stream::subset` bytes of every vertex are compared for equality; typically the subset should cover the position attribute.
@@ -354,7 +350,6 @@ fn filter_index_buffer_inner(destination: &mut [u32], indices: &[u32], remap: &[
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the resulting index buffer (`indices.len()` elements)
-#[cfg(feature = "experimental")]
 pub fn filter_index_buffer(destination: &mut [u32], indices: &[u32], vertices: &Stream) -> usize {
     assert!(indices.len().is_multiple_of(3));
 
@@ -364,7 +359,7 @@ pub fn filter_index_buffer(destination: &mut [u32], indices: &[u32], vertices: &
     filter_index_buffer_inner(destination, indices, &remap)
 }
 
-/// Experimental: Filters out redundant triangles from the index buffer and returns the number of remaining indices.
+/// Filters out redundant triangles from the index buffer and returns the number of remaining indices.
 ///
 /// Triangles are considered redundant if they are degenerate (two vertices have the same vertex key) or duplicate (matching triangle was present earlier).
 /// All `Stream::subset` bytes in specified streams are compared for equality; streams should include attributes relevant for position transform (e.g. bone influences).
@@ -374,7 +369,6 @@ pub fn filter_index_buffer(destination: &mut [u32], indices: &[u32], vertices: &
 /// # Arguments
 ///
 /// * `destination`: must contain enough space for the resulting index buffer (`indices.len()` elements)
-#[cfg(feature = "experimental")]
 pub fn filter_index_buffer_multi(destination: &mut [u32], indices: &[u32], streams: &[Stream]) -> usize {
     assert!(indices.len().is_multiple_of(3));
 
@@ -793,7 +787,6 @@ mod test {
         assert_eq!(tessib, expected);
     }
 
-    #[cfg(feature = "experimental")]
     #[test]
     fn test_filter_triangles() {
         // v0/v3 match fully; v0/v4 match on prefix only
