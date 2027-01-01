@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v1.2 is covered except SIMD and WASM support, and later versions are ported in incremental steps.
+`meshopt-rs` is a pure Rust port of the C++ [meshoptimizer](https://github.com/zeux/meshoptimizer) library (not bindings; those are the separate `meshopt` crate). Upstream v1.3 is covered except SIMD and WASM support, and later versions are ported in incremental steps.
 
 **Follow the original implementation as closely as possible**: similar naming, code structure, comments and doc comments, so that upstream changes stay easy to port. Don't restructure an algorithm just to make it more idiomatic. The port proceeds manually, commit by commit in upstream order (a merged upstream PR can be one step), preserving the original logic and naming. Porting commits use the same `area: Message` subject style (`vertexcodec:`, `simplifier:`, `demo:`).
 

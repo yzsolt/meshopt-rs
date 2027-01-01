@@ -10,7 +10,7 @@ If you want to use the original C++ implementation from Rust, check out the [mes
 
 ## Features
 
-All core `meshoptimizer` v1.2 features are supported, except:
+All core `meshoptimizer` v1.3 features are supported, except:
 - [SIMD support](https://github.com/yzsolt/meshopt-rs/issues/1)
 - [WASM support](https://github.com/yzsolt/meshopt-rs/issues/2)
 - `gltfpack`: support is not planned currently
