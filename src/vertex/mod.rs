@@ -4,7 +4,7 @@ pub mod fetch;
 pub mod filter;
 mod source;
 
-pub use source::{VertexSource, from_fn, from_slice};
+pub use source::{VertexAttribSource, from_fn, from_slice};
 
 #[derive(Debug)]
 pub enum DecodeError {

@@ -7,7 +7,7 @@
 
 use crate::hash::BuildNoopHasher;
 use crate::util::zero_inverse;
-use crate::vertex::{VertexSource, from_fn};
+use crate::vertex::{VertexAttribSource, from_fn};
 
 use bitflags::bitflags;
 
@@ -33,21 +33,21 @@ fn corner_vertex(indices: Option<&[u32]>, corner: usize) -> usize {
 
 fn compute_face_tangents<P, U>(result: &mut [Tangent], indices: Option<&[u32]>, positions: &P, uvs: &U)
 where
-    P: VertexSource<[f32; 3]> + ?Sized,
-    U: VertexSource<[f32; 2]> + ?Sized,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+    U: VertexAttribSource<[f32; 2]> + ?Sized,
 {
     for (i, result) in result.iter_mut().enumerate() {
         let a = corner_vertex(indices, i * 3 + 0);
         let b = corner_vertex(indices, i * 3 + 1);
         let c = corner_vertex(indices, i * 3 + 2);
 
-        let pa = positions.vertex(a);
-        let pb = positions.vertex(b);
-        let pc = positions.vertex(c);
+        let pa = positions.at(a);
+        let pb = positions.at(b);
+        let pc = positions.at(c);
 
-        let ta = uvs.vertex(a);
-        let tb = uvs.vertex(b);
-        let tc = uvs.vertex(c);
+        let ta = uvs.at(a);
+        let tb = uvs.at(b);
+        let tc = uvs.at(c);
 
         // compute face tangents using chain rule, see eq. 42
         let dp1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
@@ -96,12 +96,12 @@ struct Normal {
 #[cfg(feature = "experimental")]
 fn compute_face_normals<P>(result: &mut [Normal], indices: Option<&[u32]>, positions: &P)
 where
-    P: VertexSource<[f32; 3]> + ?Sized,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     for (i, result) in result.iter_mut().enumerate() {
-        let pa = positions.vertex(corner_vertex(indices, i * 3 + 0));
-        let pb = positions.vertex(corner_vertex(indices, i * 3 + 1));
-        let pc = positions.vertex(corner_vertex(indices, i * 3 + 2));
+        let pa = positions.at(corner_vertex(indices, i * 3 + 0));
+        let pb = positions.at(corner_vertex(indices, i * 3 + 1));
+        let pc = positions.at(corner_vertex(indices, i * 3 + 2));
 
         let dp1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
         let dp2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
@@ -175,12 +175,12 @@ impl<const ATTR_COUNT: usize> Hash for VertexKey<ATTR_COUNT> {
 
 fn build_vertex_remap<V, const ATTR_COUNT: usize>(remap: &mut [u32], vertices: &V)
 where
-    V: VertexSource<VertexKey<ATTR_COUNT>>,
+    V: VertexAttribSource<VertexKey<ATTR_COUNT>>,
 {
     let mut vertex_table = HashMap::with_capacity_and_hasher(vertices.vertex_count(), BuildNoopHasher::default());
 
     for (i, remap) in remap.iter_mut().enumerate() {
-        *remap = *vertex_table.entry(vertices.vertex(i)).or_insert(i as u32);
+        *remap = *vertex_table.entry(vertices.at(i)).or_insert(i as u32);
     }
 }
 
@@ -371,8 +371,8 @@ fn accumulate_tangents<P, N>(
     normals: &N,
     options: TangentOptions,
 ) where
-    P: VertexSource<[f32; 3]> + ?Sized,
-    N: VertexSource<[f32; 3]> + ?Sized,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+    N: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     const NEXT: [usize; 4] = [1, 2, 0, 1];
 
@@ -388,11 +388,11 @@ fn accumulate_tangents<P, N>(
             let b = corner_vertex(indices, i * 3 + NEXT[k]);
             let c = corner_vertex(indices, i * 3 + NEXT[k + 1]);
 
-            let pa = positions.vertex(a);
-            let pb = positions.vertex(b);
-            let pc = positions.vertex(c);
+            let pa = positions.at(a);
+            let pb = positions.at(b);
+            let pc = positions.at(c);
 
-            let n = normals.vertex(a);
+            let n = normals.at(a);
 
             // reproject tangent vector onto vertex normal
             let sd = t.x * n[0] + t.y * n[1] + t.z * n[2];
@@ -444,7 +444,7 @@ fn accumulate_normals<P>(
     face_normals: &[Normal],
     positions: &P,
 ) where
-    P: VertexSource<[f32; 3]> + ?Sized,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     const NEXT: [usize; 4] = [1, 2, 0, 1];
 
@@ -456,9 +456,9 @@ fn accumulate_normals<P>(
             let b = corner_vertex(indices, i * 3 + NEXT[k]);
             let c = corner_vertex(indices, i * 3 + NEXT[k + 1]);
 
-            let pa = positions.vertex(a);
-            let pb = positions.vertex(b);
-            let pc = positions.vertex(c);
+            let pa = positions.at(a);
+            let pb = positions.at(b);
+            let pc = positions.at(c);
 
             // compute incident angle for weighting
             let dp1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
@@ -572,9 +572,9 @@ pub fn generate_tangents<P, N, U>(
     uvs: &U,
     options: TangentOptions,
 ) where
-    P: VertexSource<[f32; 3]> + ?Sized,
-    N: VertexSource<[f32; 3]> + ?Sized,
-    U: VertexSource<[f32; 2]> + ?Sized,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+    N: VertexAttribSource<[f32; 3]> + ?Sized,
+    U: VertexAttribSource<[f32; 2]> + ?Sized,
 {
     let vertex_count = positions.vertex_count();
     let index_count = indices.map_or(vertex_count, |indices| indices.len());
@@ -590,11 +590,11 @@ pub fn generate_tangents<P, N, U>(
     // compute vertex remap to unique vertex index
     let mut remap = vec![0u32; vertex_count];
     let keys = from_fn(vertex_count, |i| {
-        let [nx, ny, nz] = normals.vertex(i);
-        let [u, v] = uvs.vertex(i);
+        let [nx, ny, nz] = normals.at(i);
+        let [u, v] = uvs.at(i);
 
         VertexKey {
-            pos: positions.vertex(i),
+            pos: positions.at(i),
             attrs: [nx, ny, nz, u, v],
         }
     });
@@ -700,7 +700,7 @@ pub fn generate_normals<P>(
     crease_angle: f32,
     smoothing: f32,
 ) where
-    P: VertexSource<[f32; 3]> + ?Sized,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     let vertex_count = positions.vertex_count();
     let index_count = indices.map_or(vertex_count, |indices| indices.len());
@@ -718,7 +718,7 @@ pub fn generate_normals<P>(
     // compute vertex remap to unique vertex index
     let mut remap = vec![0u32; vertex_count];
     let keys = from_fn(vertex_count, |i| VertexKey {
-        pos: positions.vertex(i),
+        pos: positions.at(i),
         attrs: [],
     });
     build_vertex_remap(&mut remap, &keys);

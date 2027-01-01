@@ -11,7 +11,7 @@ pub use crate::meshlet::utils::{
     Bounds, compute_cluster_bounds, compute_meshlet_bounds, compute_sphere_bounds, optimize_meshlet,
 };
 use crate::util::zero_inverse;
-use crate::vertex::{TriangleAdjacency, VertexSource, build_triangle_adjacency};
+use crate::vertex::{TriangleAdjacency, VertexAttribSource, build_triangle_adjacency, from_slice};
 
 const UNUSED: i16 = -1;
 
@@ -136,7 +136,7 @@ fn clear_used(used: &mut [i16], vertex_count: usize, indices: &[u32]) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Cone {
     px: f32,
     py: f32,
@@ -146,9 +146,9 @@ struct Cone {
     nz: f32,
 }
 
-impl From<Cone> for [f32; 3] {
-    fn from(cone: Cone) -> Self {
-        [cone.px, cone.py, cone.pz]
+impl Cone {
+    fn pos(&self) -> [f32; 3] {
+        [self.px, self.py, self.pz]
     }
 }
 
@@ -160,7 +160,7 @@ fn get_meshlet_score(distance: f32, spread: f32, cone_weight: f32, expected_radi
 }
 
 fn get_meshlet_cone(acc: &Cone, triangle_count: u32) -> Cone {
-    let mut result = *acc;
+    let mut result = acc.clone();
 
     let center_scale = zero_inverse(triangle_count as f32);
 
@@ -184,7 +184,7 @@ fn get_meshlet_cone(acc: &Cone, triangle_count: u32) -> Cone {
 
 fn compute_triangle_cones<P>(triangles: &mut [Cone], indices: &[u32], positions: &P) -> f32
 where
-    P: VertexSource<[f32; 3]> + ?Sized,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     let face_count = indices.len() / 3;
 
@@ -195,9 +195,9 @@ where
         let b = indices[i * 3 + 1];
         let c = indices[i * 3 + 2];
 
-        let p0 = positions.vertex(a as usize);
-        let p1 = positions.vertex(b as usize);
-        let p2 = positions.vertex(c as usize);
+        let p0 = positions.at(a as usize);
+        let p1 = positions.at(b as usize);
+        let p2 = positions.at(c as usize);
 
         let p10 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let p20 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
@@ -316,13 +316,13 @@ impl Default for KdNodeType {
 
 fn kd_tree_partition<Point>(indices: &mut [u32], points: &Point, axis: u32, pivot: f32) -> usize
 where
-    Point: VertexSource<[f32; 3]> + ?Sized,
+    Point: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     let mut m = 0;
 
     // invariant: elements in range [0, m) are < pivot, elements in range [m, i) are >= pivot
     for i in 0..indices.len() {
-        let v = points.vertex(indices[i] as usize)[axis as usize];
+        let v = points.at(indices[i] as usize)[axis as usize];
 
         // swap(m, i) unconditionally
         indices.swap(m, i);
@@ -364,7 +364,7 @@ fn kd_tree_build<Point>(
     depth: i32,
 ) -> usize
 where
-    Point: VertexSource<[f32; 3]> + ?Sized,
+    Point: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(!indices.is_empty());
 
@@ -379,7 +379,7 @@ where
 
     // gather statistics on the points in the subtree using Welford's algorithm
     for i in 0..indices.len() {
-        let point = points.vertex(indices[i] as usize);
+        let point = points.at(indices[i] as usize);
 
         for k in 0..3 {
             let delta = point[k] - mean[k];
@@ -440,7 +440,7 @@ fn kd_tree_nearest<Point>(
     result: &mut u32,
     limit: &mut f32,
 ) where
-    Point: VertexSource<[f32; 3]> + ?Sized,
+    Point: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     let KdNode { node_type, children } = nodes[root as usize];
 
@@ -461,7 +461,7 @@ fn kd_tree_nearest<Point>(
 
                         inactive = false;
 
-                        let point: [f32; 3] = points.vertex(index as usize);
+                        let point: [f32; 3] = points.at(index as usize);
 
                         let dx = point[0] - position[0];
                         let dy = point[1] - position[1];
@@ -579,7 +579,7 @@ fn radix_pass(destination: &mut [u32], source: &[u32], keys: &[f32], hist: &mut 
 
 fn bvh_prepare<P>(boxes: &mut [BvhBox], centroids: &mut [f32], indices: &[u32], face_count: usize, positions: &P)
 where
-    P: VertexSource<[f32; 3]> + ?Sized,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     let vertex_count = positions.vertex_count();
 
@@ -589,9 +589,9 @@ where
         let c = indices[i * 3 + 2] as usize;
         assert!(a < vertex_count && b < vertex_count && c < vertex_count);
 
-        let va = positions.vertex(a);
-        let vb = positions.vertex(b);
-        let vc = positions.vertex(c);
+        let va = positions.at(a);
+        let vb = positions.at(b);
+        let vc = positions.at(c);
 
         let box_ = &mut boxes[i];
 
@@ -1247,7 +1247,7 @@ pub fn build_meshlets_flex<P>(
     split_factor: f32,
 ) -> usize
 where
-    P: VertexSource<[f32; 3]> + ?Sized,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
 
@@ -1289,8 +1289,10 @@ where
     // build a kd-tree for nearest neighbor lookup
     let mut kdindices: Vec<u32> = (0..face_count).map(|c| c as u32).collect();
 
+    let centroids = from_slice(&triangles, Cone::pos);
+
     let mut nodes = vec![KdNode::default(); face_count * 2];
-    kd_tree_build(0, &mut nodes, &triangles, &mut kdindices, /* leaf_size= */ 8, 0);
+    kd_tree_build(0, &mut nodes, &centroids, &mut kdindices, /* leaf_size= */ 8, 0);
 
     // find a specific corner of the mesh to use as a starting point for meshlet flow
     let mut corner = [f32::MAX; 3];
@@ -1362,7 +1364,7 @@ where
             kd_tree_nearest(
                 &mut nodes,
                 0,
-                &triangles,
+                &centroids,
                 &emitted_flags,
                 &position,
                 &mut index,
@@ -1502,7 +1504,7 @@ pub fn build_meshlets<P>(
     cone_weight: f32,
 ) -> usize
 where
-    P: VertexSource<[f32; 3]> + ?Sized,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     build_meshlets_flex(
         meshlets,
@@ -1542,7 +1544,7 @@ pub fn build_meshlets_spatial<P>(
     fill_weight: f32,
 ) -> usize
 where
-    P: VertexSource<[f32; 3]> + ?Sized,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
 
