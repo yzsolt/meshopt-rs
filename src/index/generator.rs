@@ -6,7 +6,7 @@
 // John Hable. Variable Rate Shading with Visibility Buffer Rendering. 2024
 
 use crate::hash::BuildNoopHasher;
-use crate::vertex::Vertex;
+use crate::vertex::VertexAttribSource;
 use crate::{INVALID_INDEX, Stream};
 
 use std::collections::HashMap;
@@ -192,20 +192,20 @@ pub fn generate_vertex_remap_multi(destination: &mut [u32], indices: Option<&[u3
     })
 }
 
-struct CustomVertex<'a, V, F> {
-    vertices: &'a [V],
+struct CustomVertex<'a, P: ?Sized, F> {
+    positions: &'a P,
     callback: &'a F,
     index: usize,
 }
 
-impl<'a, V, F> PartialEq for CustomVertex<'a, V, F>
+impl<'a, P, F> PartialEq for CustomVertex<'a, P, F>
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
     F: Fn(usize, usize) -> bool,
 {
     fn eq(&self, other: &Self) -> bool {
-        let lp = self.vertices[self.index].pos();
-        let rp = other.vertices[other.index].pos();
+        let lp = self.positions.at(self.index);
+        let rp = other.positions.at(other.index);
 
         if lp != rp {
             return false;
@@ -215,19 +215,19 @@ where
     }
 }
 
-impl<'a, V, F> Eq for CustomVertex<'a, V, F>
+impl<'a, P, F> Eq for CustomVertex<'a, P, F>
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
     F: Fn(usize, usize) -> bool,
 {
 }
 
-impl<'a, V, F> std::hash::Hash for CustomVertex<'a, V, F>
+impl<'a, P, F> std::hash::Hash for CustomVertex<'a, P, F>
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let [x, y, z] = self.vertices[self.index].pos().map(f32::to_bits);
+        let [x, y, z] = self.positions.at(self.index).map(f32::to_bits);
 
         // replace negative zero with zero
         let x = if x == 0x80000000 { 0 } else { x };
@@ -252,21 +252,21 @@ where
 ///
 /// # Arguments
 ///
-/// * `destination`: must contain enough space for the resulting remap table (`vertices.len()` elements)
+/// * `destination`: must contain enough space for the resulting remap table (`positions.vertex_count()` elements)
 /// * `indices`: can be `None` if the input is unindexed
 /// * `callback`: should return `true` if vertices with specified indices are equivalent; use `|_, _| true` if no additional equality check is needed
-pub fn generate_vertex_remap_custom<V, F>(
+pub fn generate_vertex_remap_custom<P, F>(
     destination: &mut [u32],
     indices: Option<&[u32]>,
-    vertices: &[V],
+    positions: &P,
     callback: F,
 ) -> usize
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
     F: Fn(usize, usize) -> bool,
 {
-    generate_vertex_remap_inner(destination, indices, vertices.len(), |index| CustomVertex {
-        vertices,
+    generate_vertex_remap_inner(destination, indices, positions.vertex_count(), |index| CustomVertex {
+        positions,
         callback: &callback,
         index,
     })
@@ -675,18 +675,20 @@ pub fn generate_provoking_index_buffer(
 ///
 /// # Arguments
 ///
-/// * `destination`: must contain enough space for the resulting remap table (`vertices.len()` elements)
-pub fn generate_position_remap<V>(destination: &mut [u32], vertices: &[V])
+/// * `destination`: must contain enough space for the resulting remap table (`positions.vertex_count()` elements)
+pub fn generate_position_remap<P>(destination: &mut [u32], positions: &P)
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
+    let vertex_count = positions.vertex_count();
+
     let callback = |_, _| true;
 
-    let mut table = HashMap::with_capacity_and_hasher(vertices.len(), BuildNoopHasher::default());
+    let mut table = HashMap::with_capacity_and_hasher(vertex_count, BuildNoopHasher::default());
 
-    for index in 0..vertices.len() {
+    for index in 0..vertex_count {
         let vertex = CustomVertex {
-            vertices,
+            positions,
             callback: &callback,
             index,
         };

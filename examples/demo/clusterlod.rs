@@ -19,10 +19,8 @@ use meshopt_rs::{
         SimplificationOptions, SimplificationVertexFlags, simplify_scale, simplify_sloppy, simplify_with_attributes,
     },
     spatial_order::{spatial_cluster_points, spatial_sort_remap},
-    vertex::{Vertex, from_slice},
+    vertex::{VertexAttribSource, from_slice},
 };
-
-use std::borrow::Cow;
 
 #[derive(Clone, Default)]
 pub struct ClodConfig {
@@ -74,7 +72,7 @@ pub struct ClodConfig {
     pub simplify_preserve_folds: bool,
 
     // dilate open borders for each cluster to try to mitigate area loss; most useful for foliage, should not be enabled everywhere
-    // note: ClodMesh::vertices isn't changed; the output callback gets the dilated vertices, and should copy positions for each cluster as they will be overwritten by simplified clusters
+    // note: ClodMesh::positions isn't changed; the output callback gets the dilated positions, and should copy positions for each cluster as they will be overwritten by simplified clusters
     pub simplify_dilate_borders: bool,
 
     // should ClodCluster::bounds be computed based on the geometry of each cluster
@@ -85,17 +83,15 @@ pub struct ClodConfig {
     pub optimize_clusters_level: u32,
 }
 
-// vertex with a position that can be updated, for border dilation
-pub trait VertexMut: Vertex {
-    fn set_pos(&mut self, pos: [f32; 3]);
-}
-
-pub struct ClodMesh<'a, V, const ATTR_COUNT: usize> {
+pub struct ClodMesh<'a, P: ?Sized, A: ?Sized, const ATTR_COUNT: usize> {
     // input triangle indices
     pub indices: &'a [u32],
 
-    // input vertices; attributes are used for attribute-aware simplification and permissive simplification
-    pub vertices: &'a [V],
+    // input vertex positions
+    pub positions: &'a P,
+
+    // input vertex attributes; used for attribute-aware simplification and permissive simplification
+    pub attributes: &'a A,
 
     // input vertex locks; allows to preserve additional seams (when not using attribute_protect_mask) or lock vertices via SimplificationVertexFlags
     pub vertex_lock: Option<&'a [SimplificationVertexFlags]>,
@@ -163,12 +159,6 @@ pub struct ClodNode {
     pub child_count: u32,
 }
 
-impl Vertex for ClodNode {
-    fn pos(&self) -> [f32; 3] {
-        self.bounds.center
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 struct Cluster {
     vertices: usize,
@@ -188,8 +178,8 @@ impl Cluster {
     }
 }
 
-fn bounds_compute(vertices: &[impl Vertex], indices: &[u32], error: f32) -> ClodBounds {
-    let bounds = compute_cluster_bounds(indices, &from_slice(vertices, |v| v.pos()));
+fn bounds_compute(positions: &[[f32; 3]], indices: &[u32], error: f32) -> ClodBounds {
+    let bounds = compute_cluster_bounds(indices, positions);
 
     ClodBounds {
         center: bounds.center,
@@ -218,7 +208,7 @@ fn clusterize(
     clusters: &mut Vec<Cluster>,
     cluster_indices: &mut Vec<u32>,
     config: &ClodConfig,
-    vertices: &[impl Vertex],
+    positions: &[[f32; 3]],
     indices: &[u32],
     refined: i32,
 ) {
@@ -234,7 +224,7 @@ fn clusterize(
             &mut meshlet_vertices,
             &mut meshlet_triangles,
             indices,
-            &from_slice(vertices, |v| v.pos()),
+            positions,
             config.max_vertices,
             config.min_triangles,
             config.max_triangles,
@@ -246,7 +236,7 @@ fn clusterize(
             &mut meshlet_vertices,
             &mut meshlet_triangles,
             indices,
-            &from_slice(vertices, |v| v.pos()),
+            positions,
             config.max_vertices,
             config.min_triangles,
             config.max_triangles,
@@ -288,7 +278,7 @@ fn clusterize(
 fn partition(
     clusters: &mut Vec<Cluster>,
     config: &ClodConfig,
-    vertices: &[impl Vertex],
+    positions: &[[f32; 3]],
     indices: &[u32],
     remap: &[u32],
 ) -> Vec<u32> {
@@ -312,7 +302,9 @@ fn partition(
         &mut cluster_part,
         &cluster_indices,
         &cluster_counts,
-        config.partition_spatial.then_some(vertices),
+        config
+            .partition_spatial
+            .then_some(&positions as &dyn VertexAttribSource<[f32; 3]>),
         remap.len(),
         config.partition_size,
     );
@@ -415,7 +407,7 @@ struct SloppyVertex {
 }
 
 fn simplify_fallback(
-    vertices: &[impl Vertex],
+    positions: &[[f32; 3]],
     indices: &[u32],
     locks: &[SimplificationVertexFlags],
     target_count: usize,
@@ -425,7 +417,7 @@ fn simplify_fallback(
     let subset: Vec<_> = indices
         .iter()
         .map(|v| SloppyVertex {
-            p: vertices[*v as usize].pos(),
+            p: positions[*v as usize],
             id: *v,
         })
         .collect();
@@ -455,17 +447,17 @@ fn simplify_fallback(
     lod
 }
 
-fn simplify<V, const ATTR_COUNT: usize>(
+fn simplify<P: ?Sized, A, const ATTR_COUNT: usize>(
     lod: &mut Vec<u32>,
     config: &ClodConfig,
-    mesh: &ClodMesh<V, ATTR_COUNT>,
-    vertices: &[V],
+    mesh: &ClodMesh<P, A, ATTR_COUNT>,
+    positions: &[[f32; 3]],
     indices: &[u32],
     locks: &[SimplificationVertexFlags],
     target_count: usize,
     error: &mut f32,
 ) where
-    V: Vertex + Vertex<ATTR_COUNT>,
+    A: VertexAttribSource<[f32; ATTR_COUNT]> + ?Sized,
 {
     assert!(target_count <= indices.len());
     lod.resize(indices.len(), 0);
@@ -482,14 +474,11 @@ fn simplify<V, const ATTR_COUNT: usize>(
         config.simplify_preserve_folds,
     );
 
-    let positions = from_slice(vertices, Vertex::<0>::pos);
-    let attributes = from_slice(vertices, Vertex::<ATTR_COUNT>::attrs);
-
     let size = simplify_with_attributes(
         lod,
         indices,
-        &positions,
-        &attributes,
+        positions,
+        mesh.attributes,
         &mesh.attribute_weights,
         Some(locks),
         target_count,
@@ -504,8 +493,8 @@ fn simplify<V, const ATTR_COUNT: usize>(
         let size = simplify_with_attributes(
             lod,
             indices,
-            &positions,
-            &attributes,
+            positions,
+            mesh.attributes,
             &mesh.attribute_weights,
             Some(locks),
             target_count,
@@ -518,7 +507,7 @@ fn simplify<V, const ATTR_COUNT: usize>(
 
     // while it's possible to call simplify_sloppy directly, it doesn't support sparsity or absolute error, so we need to do some extra work
     if lod.len() > target_count && config.simplify_fallback_sloppy {
-        *lod = simplify_fallback(vertices, indices, locks, target_count, error);
+        *lod = simplify_fallback(positions, indices, locks, target_count, error);
         *error *= config.simplify_error_factor_sloppy; // scale error up to account for appearance degradation
     }
 
@@ -532,9 +521,9 @@ fn simplify<V, const ATTR_COUNT: usize>(
         let mut max_edge_sq = 0f32;
 
         for abc in indices.chunks_exact(3) {
-            let va = Vertex::<0>::pos(&vertices[abc[0] as usize]);
-            let vb = Vertex::<0>::pos(&vertices[abc[1] as usize]);
-            let vc = Vertex::<0>::pos(&vertices[abc[2] as usize]);
+            let va = positions[abc[0] as usize];
+            let vb = positions[abc[1] as usize];
+            let vc = positions[abc[2] as usize];
 
             // compute squared edge lengths
             let eab = (va[0] - vb[0]) * (va[0] - vb[0])
@@ -559,18 +548,15 @@ fn simplify<V, const ATTR_COUNT: usize>(
     }
 }
 
-fn output_group<V>(
+fn output_group(
     config: &ClodConfig,
-    vertices: &[V],
+    positions: &[[f32; 3]],
     group: &[Cluster],
     cluster_indices: &[u32],
     simplified: ClodBounds,
     depth: usize,
-    output_callback: &mut impl FnMut(ClodGroup, &[ClodCluster], &[V]) -> i32,
-) -> i32
-where
-    V: Vertex,
-{
+    output_callback: &mut impl FnMut(ClodGroup, &[ClodCluster], &[[f32; 3]]) -> i32,
+) -> i32 {
     let group_clusters: Vec<_> = group
         .iter()
         .map(|cluster| {
@@ -579,7 +565,7 @@ where
             ClodCluster {
                 refined: cluster.refined,
                 bounds: if config.optimize_bounds && cluster.refined != -1 {
-                    bounds_compute(vertices, indices, cluster.bounds.error)
+                    bounds_compute(positions, indices, cluster.bounds.error)
                 } else {
                     cluster.bounds
                 },
@@ -589,7 +575,7 @@ where
         })
         .collect();
 
-    output_callback(ClodGroup { depth, simplified }, &group_clusters, vertices)
+    output_callback(ClodGroup { depth, simplified }, &group_clusters, positions)
 }
 
 fn edge_lookup(table: &[u64], key: u64) -> usize {
@@ -604,7 +590,7 @@ fn edge_lookup(table: &[u64], key: u64) -> usize {
 }
 
 fn boundary_area(
-    vertices: &[impl Vertex],
+    positions: &[[f32; 3]],
     indices: &[u32],
     locks: &[SimplificationVertexFlags],
     remap: &[u32],
@@ -641,7 +627,7 @@ fn boundary_area(
             continue;
         }
 
-        let [va, vb, vc] = abc.map(|i| vertices[i as usize].pos());
+        let [va, vb, vc] = abc.map(|i| positions[i as usize]);
 
         let ab = [vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]];
         let ac = [vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]];
@@ -659,7 +645,7 @@ fn boundary_area(
 
 #[allow(clippy::too_many_arguments)]
 fn dilate_borders(
-    vertices: &mut [impl VertexMut],
+    positions: &mut [[f32; 3]],
     merged: &[u32],
     simplified: &[u32],
     locks: &[SimplificationVertexFlags],
@@ -676,13 +662,13 @@ fn dilate_borders(
 
     edge_table.resize(table_size, 0);
 
-    let old_area = boundary_area(vertices, merged, locks, remap, edge_table);
+    let old_area = boundary_area(positions, merged, locks, remap, edge_table);
     if old_area == 0.0 {
         return;
     }
 
     // limit expansion to cases of moderate area shrinkage; it may be unsafe to dilate otherwise
-    let new_area = boundary_area(vertices, simplified, locks, remap, edge_table);
+    let new_area = boundary_area(positions, simplified, locks, remap, edge_table);
     if new_area >= old_area || new_area < old_area / 4.0 {
         return;
     }
@@ -702,9 +688,9 @@ fn dilate_borders(
                 continue;
             }
 
-            let va = vertices[abc[e] as usize].pos();
-            let vb = vertices[abc[(e + 1) % 3] as usize].pos();
-            let vc = vertices[abc[(e + 2) % 3] as usize].pos();
+            let va = positions[abc[e] as usize];
+            let vb = positions[abc[(e + 1) % 3] as usize];
+            let vc = positions[abc[(e + 2) % 3] as usize];
 
             let ev = [vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]];
             let el = (ev[0] * ev[0] + ev[1] * ev[1] + ev[2] * ev[2]).sqrt();
@@ -745,7 +731,7 @@ fn dilate_borders(
             continue;
         }
 
-        let mut vr = vertices[r].pos();
+        let mut vr = positions[r];
         let n = &mut dilate_offsets[r];
 
         if n[3] > 0.0 {
@@ -757,7 +743,7 @@ fn dilate_borders(
             vr[0] += nx * ns;
             vr[1] += ny * ns;
             vr[2] += nz * ns;
-            vertices[r].set_pos(vr);
+            positions[r] = vr;
             *n = [0.0; 4];
 
             // expand group bounds to accommodate the offset vertex
@@ -768,7 +754,7 @@ fn dilate_borders(
         }
 
         // copy dilated positions back to all referencing wedges from the canonical copy updated above; no-op for vertices that weren't dilated
-        vertices[*i as usize].set_pos(vr);
+        positions[*i as usize] = vr;
     }
 }
 
@@ -830,36 +816,40 @@ pub fn clod_default_config_rt(max_triangles: usize) -> ClodConfig {
 
 // build cluster LOD hierarchy, calling output callback as new clusters and groups are generated
 // output callback gets called for each group in sequence; returned value gets saved for clusters emitted from this group (ClodCluster::refined)
-// the callback also gets the mesh vertices, which only differ from the input when using ClodConfig::simplify_dilate_borders
-pub fn clod_build<V, const ATTR_COUNT: usize>(
+// the callback also gets the vertex positions, which only differ from the input when using ClodConfig::simplify_dilate_borders
+pub fn clod_build<P, A, const ATTR_COUNT: usize>(
     config: &ClodConfig,
-    mesh: &ClodMesh<V, ATTR_COUNT>,
-    mut output_callback: impl FnMut(ClodGroup, &[ClodCluster], &[V]) -> i32,
+    mesh: &ClodMesh<P, A, ATTR_COUNT>,
+    mut output_callback: impl FnMut(ClodGroup, &[ClodCluster], &[[f32; 3]]) -> i32,
 ) where
-    V: VertexMut + Vertex<ATTR_COUNT> + Clone,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
+    A: VertexAttribSource<[f32; ATTR_COUNT]> + ?Sized,
 {
     assert!((mesh.attribute_protect_mask as u64) < (1 << ATTR_COUNT));
 
-    // note: vertices are only copied if their positions need to be updated
-    let mut vertices = Cow::Borrowed(mesh.vertices);
+    let vertex_count = mesh.positions.vertex_count();
+    assert!(mesh.attributes.vertex_count() == vertex_count);
 
-    let mut locks = vec![SimplificationVertexFlags::empty(); vertices.len()];
+    // note: positions are copied as they might need to be updated
+    let mut positions: Vec<_> = (0..vertex_count).map(|i| mesh.positions.at(i)).collect();
+
+    let mut locks = vec![SimplificationVertexFlags::empty(); vertex_count];
 
     // for cluster connectivity, we need a position-only remap that maps vertices with the same position to the same index
-    let mut remap = vec![0u32; vertices.len()];
-    generate_position_remap(&mut remap, &vertices);
+    let mut remap = vec![0u32; vertex_count];
+    generate_position_remap(&mut remap, &positions);
 
     // set up protect bits on UV seams for permissive mode
     if mesh.attribute_protect_mask != 0 {
-        for i in 0..vertices.len() {
+        for i in 0..vertex_count {
             let r = remap[i] as usize; // canonical vertex with the same position
 
             if r == i {
                 continue;
             }
 
-            let ia = Vertex::<ATTR_COUNT>::attrs(&vertices[i]);
-            let ra = Vertex::<ATTR_COUNT>::attrs(&vertices[r]);
+            let ia = mesh.attributes.at(i);
+            let ra = mesh.attributes.at(r);
 
             for j in 0..ATTR_COUNT {
                 if (mesh.attribute_protect_mask & (1 << j)) != 0 && ia[j] != ra[j] {
@@ -872,7 +862,7 @@ pub fn clod_build<V, const ATTR_COUNT: usize>(
     let mut dilate_offsets = vec![
         [0.0; 4];
         if config.simplify_dilate_borders {
-            vertices.len()
+            vertex_count
         } else {
             0
         }
@@ -883,11 +873,18 @@ pub fn clod_build<V, const ATTR_COUNT: usize>(
     // initial clusterization splits the original mesh
     let mut cluster_indices = Vec::new();
     let mut clusters = Vec::new();
-    clusterize(&mut clusters, &mut cluster_indices, config, &vertices, mesh.indices, -1);
+    clusterize(
+        &mut clusters,
+        &mut cluster_indices,
+        config,
+        &positions,
+        mesh.indices,
+        -1,
+    );
 
     // compute initial precise bounds; subsequent bounds will be using group-merged bounds
     for cluster in &mut clusters {
-        cluster.bounds = bounds_compute(&vertices, cluster.indices(&cluster_indices), 0.0);
+        cluster.bounds = bounds_compute(&positions, cluster.indices(&cluster_indices), 0.0);
     }
 
     let mut pending = Vec::with_capacity(clusters.len());
@@ -900,7 +897,7 @@ pub fn clod_build<V, const ATTR_COUNT: usize>(
 
     // merge and simplify clusters until we can't merge anymore
     while clusters.len() > 1 {
-        let group_offsets = partition(&mut clusters, config, &vertices, &cluster_indices, &remap);
+        let group_offsets = partition(&mut clusters, config, &positions, &cluster_indices, &remap);
 
         pending.clear();
         pending_indices.clear();
@@ -935,7 +932,7 @@ pub fn clod_build<V, const ATTR_COUNT: usize>(
                 &mut simplified,
                 config,
                 mesh,
-                &vertices,
+                &positions,
                 &merged,
                 &locks,
                 target_size,
@@ -945,7 +942,7 @@ pub fn clod_build<V, const ATTR_COUNT: usize>(
                 bounds.error = f32::MAX; // terminal group, won't simplify further
                 output_group(
                     config,
-                    &vertices,
+                    &positions,
                     group,
                     &cluster_indices,
                     bounds,
@@ -962,7 +959,7 @@ pub fn clod_build<V, const ATTR_COUNT: usize>(
             // output the new group with all clusters; the resulting id will be recorded in new clusters as ClodCluster::refined
             let refined = output_group(
                 config,
-                &vertices,
+                &positions,
                 group,
                 &cluster_indices,
                 bounds,
@@ -973,7 +970,7 @@ pub fn clod_build<V, const ATTR_COUNT: usize>(
             // now that we've output the group with the original clusters, we need to dilate simplified clusters if requested
             if config.simplify_dilate_borders {
                 dilate_borders(
-                    vertices.to_mut(),
+                    &mut positions,
                     &merged,
                     &simplified,
                     &locks,
@@ -990,7 +987,7 @@ pub fn clod_build<V, const ATTR_COUNT: usize>(
                 &mut pending,
                 &mut pending_indices,
                 config,
-                &vertices,
+                &positions,
                 &simplified,
                 refined,
             );
@@ -1014,7 +1011,7 @@ pub fn clod_build<V, const ATTR_COUNT: usize>(
 
         output_group(
             config,
-            &vertices,
+            &positions,
             &clusters,
             &cluster_indices,
             bounds,
@@ -1079,7 +1076,7 @@ pub fn clod_build_hierarchy(
         // build the tree going up one level at a time, using spatial grouping of centers as a proxy for locality
         while row.len() > 1 {
             let count = row.len();
-            spatial_cluster_points(&mut order[..count], &row, node_width);
+            spatial_cluster_points(&mut order[..count], &from_slice(&row, |n| n.bounds.center), node_width);
 
             for (node, i) in nodes[offset..].iter_mut().zip(&order[..count]) {
                 *node = row[*i as usize];

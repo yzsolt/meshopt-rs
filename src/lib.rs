@@ -26,8 +26,6 @@ pub mod vertex;
 
 use std::ops::{Range, Sub, SubAssign};
 
-use crate::vertex::Vertex;
-
 pub const INVALID_INDEX: u32 = u32::MAX;
 
 /// A stream of value groups which are meant to be used together (e.g. 3 floats representing a vertex position).
@@ -139,6 +137,10 @@ impl Vector3 {
         Self { x, y, z }
     }
 
+    pub fn pos(&self) -> [f32; 3] {
+        [self.x, self.y, self.z]
+    }
+
     pub fn length_squared(&self) -> f32 {
         self.x * self.x + self.y * self.y + self.z * self.z
     }
@@ -185,11 +187,5 @@ impl Sub for Vector3 {
             y: self.y - rhs.y,
             z: self.z - rhs.z,
         }
-    }
-}
-
-impl Vertex for Vector3 {
-    fn pos(&self) -> [f32; 3] {
-        [self.x, self.y, self.z]
     }
 }

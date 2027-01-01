@@ -47,21 +47,6 @@ impl TryFrom<u8> for VertexEncodingVersion {
     }
 }
 
-pub trait Vertex<const ATTR_COUNT: usize = 0> {
-    fn pos(&self) -> [f32; 3];
-
-    fn attrs(&self) -> [f32; ATTR_COUNT] {
-        [0f32; ATTR_COUNT]
-    }
-}
-
-impl Vertex for [f32; 3] {
-    #[inline]
-    fn pos(&self) -> [f32; 3] {
-        *self
-    }
-}
-
 pub(crate) fn calc_pos_extents(vertices: impl Iterator<Item = [f32; 3]>) -> ([f32; 3], f32) {
     let mut minv = [f32::MAX; 3];
     let mut maxv = [-f32::MAX; 3];

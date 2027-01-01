@@ -40,39 +40,6 @@ struct DemoVertex {
     t: [f32; 2],
 }
 
-impl Vertex<3> for DemoVertex {
-    fn pos(&self) -> [f32; 3] {
-        self.p
-    }
-
-    fn attrs(&self) -> [f32; 3] {
-        self.n
-    }
-}
-
-// includes all attributes, for the clustered LOD demo
-impl Vertex<5> for DemoVertex {
-    fn pos(&self) -> [f32; 3] {
-        self.p
-    }
-
-    fn attrs(&self) -> [f32; 5] {
-        [self.n[0], self.n[1], self.n[2], self.t[0], self.t[1]]
-    }
-}
-
-impl Vertex<0> for DemoVertex {
-    fn pos(&self) -> [f32; 3] {
-        self.p
-    }
-}
-
-impl clusterlod::VertexMut for DemoVertex {
-    fn set_pos(&mut self, pos: [f32; 3]) {
-        self.p = pos;
-    }
-}
-
 #[derive(Clone, Default)]
 struct Mesh {
     vertices: Vec<DemoVertex>,
@@ -255,7 +222,12 @@ fn optimize(mesh: &Mesh, fifo: bool) {
     // reorder indices for overdraw, balancing overdraw and vertex cache efficiency
     const THRESHOLD: f32 = 1.01; // allow up to 1% worse ACMR to get more reordering opportunities for overdraw
     let indices_copy = copy.indices.clone();
-    optimize_overdraw(&mut copy.indices, &indices_copy, &copy.vertices, THRESHOLD);
+    optimize_overdraw(
+        &mut copy.indices,
+        &indices_copy,
+        &from_slice(&copy.vertices, |v| v.p),
+        THRESHOLD,
+    );
 
     // vertex fetch optimization should go last as it depends on the final index order
     optimize_vertex_fetch(&mut copy.vertices, &mut copy.indices, &mesh.vertices);
@@ -264,7 +236,7 @@ fn optimize(mesh: &Mesh, fifo: bool) {
 
     let vcs = analyze_vertex_cache(&copy.indices, copy.vertices.len(), 16, 0, 0);
     let vfs = analyze_vertex_fetch(&copy.indices, copy.vertices.len(), std::mem::size_of::<DemoVertex>());
-    let os = analyze_overdraw(&copy.indices, &copy.vertices);
+    let os = analyze_overdraw(&copy.indices, &from_slice(&copy.vertices, |v| v.p));
 
     let vcs_nv = analyze_vertex_cache(&copy.indices, copy.vertices.len(), 32, 32, 32);
     let vcs_amd = analyze_vertex_cache(&copy.indices, copy.vertices.len(), 14, 64, 128);
@@ -1104,7 +1076,7 @@ fn simplify_mesh_complete(mesh: &Mesh) {
         let indices_copy = lod.clone();
         optimize_vertex_cache(lod, &indices_copy, mesh.vertices.len());
         let indices_copy = lod.clone();
-        optimize_overdraw(lod, &indices_copy, &mesh.vertices, 1.0);
+        optimize_overdraw(lod, &indices_copy, &from_slice(&mesh.vertices, |v| v.p), 1.0);
     }
 
     // concatenate all LODs into one IB
@@ -1233,7 +1205,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
 
     // generate position remap; we'll use that to partition clusters using position-only adjacency
     let mut remap = vec![0u32; mesh.vertices.len()];
-    generate_position_remap(&mut remap, &mesh.vertices);
+    generate_position_remap(&mut remap, &from_slice(&mesh.vertices, |v| v.p));
 
     // partition clusters in groups; each group will be simplified separately and the boundaries between groups will be preserved
     let mut cluster_indices = Vec::with_capacity(mesh.indices.len());
@@ -1256,7 +1228,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
         &mut partition,
         &cluster_indices,
         &cluster_sizes,
-        Some(&mesh.vertices),
+        Some(&from_slice(&mesh.vertices, |v| v.p)),
         mesh.vertices.len(),
         TARGET_GROUP_SIZE,
     );
@@ -1681,7 +1653,7 @@ fn spatial_sort_mesh(mesh: &Mesh) {
     let start = Instant::now();
 
     let mut remap = vec![0; mesh.vertices.len()];
-    spatial_sort_remap(&mut remap, &mesh.vertices);
+    spatial_sort_remap(&mut remap, &from_slice(&mesh.vertices, |v| v.p));
 
     let duration = start.elapsed();
 
@@ -1707,7 +1679,7 @@ fn spatial_sort_mesh_triangles(mesh: &Mesh) {
 
     let start = Instant::now();
 
-    spatial_sort_triangles(&mut copy.indices, &mesh.indices, &copy.vertices);
+    spatial_sort_triangles(&mut copy.indices, &mesh.indices, &from_slice(&copy.vertices, |v| v.p));
 
     let duration = start.elapsed();
 
@@ -1950,7 +1922,7 @@ fn spatial_cluster_mesh_points(mesh: &Mesh, cluster_size: usize) {
     let start = Instant::now();
 
     let mut index = vec![0u32; mesh.vertices.len()];
-    spatial_cluster_points(&mut index, &mesh.vertices, cluster_size);
+    spatial_cluster_points(&mut index, &from_slice(&mesh.vertices, |v| v.p), cluster_size);
 
     let duration = start.elapsed();
 
@@ -1998,9 +1970,12 @@ fn reindex_fuzzy(mesh: &Mesh) {
 
     let middle = Instant::now();
 
-    let uf = generate_vertex_remap_custom(&mut remap, Some(&mesh.indices), &mesh.vertices, |lhs, rhs| {
-        reindex_compare(&mesh.vertices, lhs, rhs)
-    });
+    let uf = generate_vertex_remap_custom(
+        &mut remap,
+        Some(&mesh.indices),
+        &from_slice(&mesh.vertices, |v| v.p),
+        |lhs, rhs| reindex_compare(&mesh.vertices, lhs, rhs),
+    );
 
     let end = Instant::now();
 
@@ -2021,7 +1996,7 @@ fn reindex_fuzzy(mesh: &Mesh) {
 fn coverage(mesh: &Mesh) {
     let start = Instant::now();
 
-    let cs = analyze_coverage(&mesh.indices, &mesh.vertices);
+    let cs = analyze_coverage(&mesh.indices, &from_slice(&mesh.vertices, |v| v.p));
 
     let duration = start.elapsed();
 
@@ -2164,10 +2139,11 @@ fn normals(mesh: &Mesh, smoothing: f32) {
 #[cfg(feature = "experimental")]
 fn remesh_mesh(mesh: &Mesh, resolution: usize, options: RemeshOptions) {
     let start = Instant::now();
-    let capacity = remesh::<DemoVertex>(None, &mesh.indices, &mesh.vertices, resolution, options);
+    let positions = from_slice(&mesh.vertices, |v| v.p);
+    let capacity = remesh(None, &mesh.indices, &positions, resolution, options);
     let middle = Instant::now();
     let mut triangles = vec![[0.0; 3]; capacity * 3];
-    let count = remesh(Some(&mut triangles), &mesh.indices, &mesh.vertices, resolution, options);
+    let count = remesh(Some(&mut triangles), &mesh.indices, &positions, resolution, options);
     let end = Instant::now();
 
     assert!(count <= capacity);

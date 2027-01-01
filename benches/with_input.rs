@@ -12,7 +12,7 @@ use meshopt_rs::overdraw::optimize_overdraw;
 use meshopt_rs::stripify::{stripify, stripify_bound};
 use meshopt_rs::vertex::cache::{optimize_vertex_cache, optimize_vertex_cache_fifo, optimize_vertex_cache_strip};
 use meshopt_rs::vertex::fetch::{optimize_vertex_fetch, optimize_vertex_fetch_remap};
-use meshopt_rs::vertex::{Vertex, from_slice};
+use meshopt_rs::vertex::from_slice;
 
 use std::fmt::Debug;
 use std::path::Path;
@@ -23,12 +23,6 @@ struct BenchVertex {
     p: [f32; 3],
     n: [f32; 3],
     t: [f32; 2],
-}
-
-impl Vertex for BenchVertex {
-    fn pos(&self) -> [f32; 3] {
-        self.p
-    }
 }
 
 #[derive(Clone, Default)]
@@ -135,7 +129,14 @@ fn with_input(c: &mut Criterion) {
         const TRESHOLD: f32 = 3.0; // Use worst-case ACMR threshold so that overdraw optimizer can sort *all* triangles
         let mut result = vec![0; mesh.indices.len()];
 
-        b.iter(|| optimize_overdraw(&mut result, &mesh.indices, &mesh.vertices, TRESHOLD));
+        b.iter(|| {
+            optimize_overdraw(
+                &mut result,
+                &mesh.indices,
+                &from_slice(&mesh.vertices, |v| v.p),
+                TRESHOLD,
+            )
+        });
     });
 
     c.bench_with_input(

@@ -2,8 +2,6 @@
 
 use crate::INVALID_INDEX;
 
-use super::Vertex;
-
 #[derive(Default)]
 pub struct VertexFetchStatistics {
     pub bytes_fetched: u32,
@@ -101,7 +99,7 @@ pub fn optimize_vertex_fetch_remap(destination: &mut [u32], indices: &[u32]) -> 
 /// * `destination`: must contain enough space for the resulting vertex buffer (`vertices.len()` elements)
 pub fn optimize_vertex_fetch<V>(destination: &mut [V], indices: &mut [u32], vertices: &[V]) -> usize
 where
-    V: Vertex + Copy,
+    V: Copy,
 {
     // build vertex remap table
     let mut vertex_remap = vec![INVALID_INDEX; vertices.len()];

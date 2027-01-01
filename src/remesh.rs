@@ -5,7 +5,7 @@
 // Michael Garland and Paul S. Heckbert. Surface simplification using quadric error metrics. 1997
 
 use crate::INVALID_INDEX;
-use crate::vertex::Vertex;
+use crate::vertex::VertexAttribSource;
 
 use bitflags::bitflags;
 
@@ -250,15 +250,15 @@ impl Voxel {
     }
 }
 
-fn measure_grid<V>(vertices: &[V], resolution: usize) -> (f32, [f32; 3])
+fn measure_grid<P>(positions: &P, resolution: usize) -> (f32, [f32; 3])
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     let mut minv = [f32::MAX; 3];
     let mut maxv = [-f32::MAX; 3];
 
-    for vertex in vertices {
-        let v = vertex.pos();
+    for i in 0..positions.vertex_count() {
+        let v = positions.at(i);
 
         for j in 0..3 {
             let vj = v[j];
@@ -304,22 +304,22 @@ where
 
 /// Accumulates positions into `voxels` (and their row offsets) if specified, tags occupied voxels in `grid` otherwise
 #[allow(clippy::too_many_arguments)]
-fn voxelize<V>(
+fn voxelize<P>(
     grid: &mut [u8],
     mut voxels: Option<(&[u32], &mut [Voxel])>,
     indices: &[u32],
-    vertices: &[V],
+    positions: &P,
     resolution: usize,
     scale: f32,
     offset: [f32; 3],
     options: RemeshOptions,
 ) where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     for abc in indices.as_chunks::<3>().0 {
-        let va = vertices[abc[0] as usize].pos();
-        let vb = vertices[abc[1] as usize].pos();
-        let vc = vertices[abc[2] as usize].pos();
+        let va = positions.at(abc[0] as usize);
+        let vb = positions.at(abc[1] as usize);
+        let vc = positions.at(abc[2] as usize);
 
         let (ex, ey, ez) = (vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]);
         let (fx, fy, fz) = (vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]);
@@ -814,26 +814,26 @@ bitflags! {
 ///
 /// * `destination`: can be `None`; when it's not `None`, it must contain enough space for the resulting triangle buffer (number of triangles * 3 elements)
 /// * `resolution`: the dimension of the internal voxel grid and should be in the range `4..=256`
-pub fn remesh<V>(
+pub fn remesh<P>(
     destination: Option<&mut [[f32; 3]]>,
     indices: &[u32],
-    vertices: &[V],
+    positions: &P,
     resolution: usize,
     options: RemeshOptions,
 ) -> usize
 where
-    V: Vertex,
+    P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
     assert!((4..=256).contains(&resolution));
 
     // measure voxel grid to compute position => voxel mapping
-    let (scale, offset) = measure_grid(vertices, resolution);
+    let (scale, offset) = measure_grid(positions, resolution);
 
     // rasterize triangles into the voxel grid: in the first pass, this simply tags occupied voxels
     let mut grid = vec![0u8; resolution * resolution * resolution];
 
-    voxelize(&mut grid, None, indices, vertices, resolution, scale, offset, options);
+    voxelize(&mut grid, None, indices, positions, resolution, scale, offset, options);
 
     // compute row offsets for occupied voxels; also stores INVALID_INDEX for empty rows to accelerate further processing
     let mut rowmap = vec![0u32; resolution * resolution];
@@ -876,7 +876,7 @@ where
             &mut grid,
             Some((&rowmap, &mut voxels)),
             indices,
-            vertices,
+            positions,
             resolution,
             scale,
             offset,
@@ -971,7 +971,7 @@ mod test {
     fn test_remesh_degenerate() {
         let options = RemeshOptions::RemeshSolve;
 
-        assert_eq!(remesh::<[f32; 3]>(None, &[], &[], 4, options), 0);
+        assert_eq!(remesh::<[[f32; 3]; 0]>(None, &[], &[], 4, options), 0);
         assert_eq!(remesh(None, &[0, 0, 0], &[[1.0, 2.0, 3.0]], 4, options), 0);
 
         // non-finite positions are handled safely
