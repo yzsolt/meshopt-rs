@@ -54,7 +54,8 @@ impl Hasher for VertexHasher {
     }
 
     fn finish(&self) -> u64 {
-        self.state as u64
+        // `HashMap` picks the bucket using the low bits, and filters entries by the top 7 bits, so both have to be filled
+        ((self.state as u64) << 32) | self.state as u64
     }
 }
 
