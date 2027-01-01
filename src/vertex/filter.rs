@@ -4,48 +4,62 @@
 //!
 //! Mainly useful in combination with the `EXT_meshopt_compression` glTF extension.
 
+#[cfg(any(
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"),
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+mod simd;
+
 use crate::{
     quantize::{quantize_snorm, quantize_unorm},
     util::zero_inverse,
 };
 
-macro_rules! decode_filter_oct_scalar_impl {
-    ($dest:ty, $signed_dest:ty, $data:expr) => {
-        const MAX: f32 = ((1 << (std::mem::size_of::<$dest>() * 8 - 1)) - 1) as f32;
+macro_rules! impl_decode_filter_oct_scalar {
+    ($name:ident, $dest:ty, $signed_dest:ty) => {
+        #[allow(dead_code)] // only used by tests if SIMD is available
+        fn $name(data: &mut [[$dest; 4]]) {
+            const MAX: f32 = ((1 << (std::mem::size_of::<$dest>() * 8 - 1)) - 1) as f32;
 
-        for v in $data {
-            // convert x and y to floats and reconstruct z; this assumes zf encodes 1.0 at the same bit count
-            let (mut x, mut y, mut z) = (
-                v[0] as $signed_dest as f32,
-                v[1] as $signed_dest as f32,
-                v[2] as $signed_dest as f32,
-            );
+            for v in data {
+                // convert x and y to floats and reconstruct z; this assumes zf encodes 1.0 at the same bit count
+                let (mut x, mut y, mut z) = (
+                    v[0] as $signed_dest as f32,
+                    v[1] as $signed_dest as f32,
+                    v[2] as $signed_dest as f32,
+                );
 
-            z = z - x.abs() - y.abs();
+                z = z - x.abs() - y.abs();
 
-            // fixup octahedral coordinates for z<0
-            let t = z.min(0.0);
+                // fixup octahedral coordinates for z<0
+                let t = z.min(0.0);
 
-            x += if x >= 0.0 { t } else { -t };
-            y += if y >= 0.0 { t } else { -t };
+                x += if x >= 0.0 { t } else { -t };
+                y += if y >= 0.0 { t } else { -t };
 
-            // compute normal length & scale
-            let l = (x * x + y * y + z * z).sqrt();
-            let s = MAX / l;
+                // compute normal length & scale
+                let l = (x * x + y * y + z * z).sqrt();
+                let s = MAX / l;
 
-            // rounded signed float->int
-            let xf = (x * s + if x >= 0.0 { 0.5 } else { -0.5 }) as i32;
-            let yf = (y * s + if y >= 0.0 { 0.5 } else { -0.5 }) as i32;
-            let zf = (z * s + if z >= 0.0 { 0.5 } else { -0.5 }) as i32;
+                // rounded signed float->int
+                let xf = (x * s + if x >= 0.0 { 0.5 } else { -0.5 }) as i32;
+                let yf = (y * s + if y >= 0.0 { 0.5 } else { -0.5 }) as i32;
+                let zf = (z * s + if z >= 0.0 { 0.5 } else { -0.5 }) as i32;
 
-            v[0] = xf as $dest;
-            v[1] = yf as $dest;
-            v[2] = zf as $dest;
+                v[0] = xf as $dest;
+                v[1] = yf as $dest;
+                v[2] = zf as $dest;
+            }
         }
     };
 }
 
-fn decode_filter_quat_scalar<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
+impl_decode_filter_oct_scalar!(decode_filter_oct_scalar_8, u8, i8);
+impl_decode_filter_oct_scalar!(decode_filter_oct_scalar_16, u16, i16);
+
+#[allow(dead_code)] // only used by tests if SIMD is available
+fn decode_filter_quat_scalar(data: &mut [[u16; 4]]) {
     let scale = 32767.0 / 2.0f32.sqrt();
 
     for q in data {
@@ -83,7 +97,7 @@ fn decode_filter_quat_scalar<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
     }
 }
 
-fn decode_filter_exp_scalar<'a>(data: impl Iterator<Item = &'a mut u32>) {
+fn decode_filter_exp_scalar(data: &mut [u32]) {
     for v in data {
         // decode mantissa and exponent
         let m = (*v << 8) as i32 >> 8;
@@ -97,84 +111,112 @@ fn decode_filter_exp_scalar<'a>(data: impl Iterator<Item = &'a mut u32>) {
     }
 }
 
-macro_rules! decode_filter_color_scalar_impl {
-    ($dest:ty, $signed_dest:ty, $data:expr) => {
-        const MAX: f32 = ((1 << (std::mem::size_of::<$dest>() * 8)) - 1) as f32;
+macro_rules! impl_decode_filter_color_scalar {
+    ($name:ident, $dest:ty, $signed_dest:ty) => {
+        #[allow(dead_code)] // only used by tests if SIMD is available
+        fn $name(data: &mut [[$dest; 4]]) {
+            const MAX: f32 = ((1 << (std::mem::size_of::<$dest>() * 8)) - 1) as f32;
 
-        for v in $data {
-            // recover scale from alpha high bit
-            let mut as_ = v[3] as i32;
-            as_ |= as_ >> 1;
-            as_ |= as_ >> 2;
-            as_ |= as_ >> 4;
-            as_ |= as_ >> 8; // noop for 8-bit
+            for v in data {
+                // recover scale from alpha high bit
+                let mut as_ = v[3] as i32;
+                as_ |= as_ >> 1;
+                as_ |= as_ >> 2;
+                as_ |= as_ >> 4;
+                as_ |= as_ >> 8; // noop for 8-bit
 
-            // convert to RGB in fixed point (co/cg are sign extended)
-            let (y, co, cg) = (v[0] as i32, v[1] as $signed_dest as i32, v[2] as $signed_dest as i32);
+                // convert to RGB in fixed point (co/cg are sign extended)
+                let (y, co, cg) = (
+                    v[0] as i32,
+                    v[1] as $signed_dest as i32,
+                    v[2] as $signed_dest as i32,
+                );
 
-            let r = y + co - cg;
-            let g = y + cg;
-            let b = y - co - cg;
+                let r = y + co - cg;
+                let g = y + cg;
+                let b = y - co - cg;
 
-            // expand alpha by one bit to match other components
-            let mut a = v[3] as i32;
-            a = ((a << 1) & as_) | (a & 1);
+                // expand alpha by one bit to match other components
+                let mut a = v[3] as i32;
+                a = ((a << 1) & as_) | (a & 1);
 
-            // compute scaling factor
-            let ss = MAX / as_ as f32;
+                // compute scaling factor
+                let ss = MAX / as_ as f32;
 
-            // rounded float->int
-            let rf = (r as f32 * ss + 0.5) as i32;
-            let gf = (g as f32 * ss + 0.5) as i32;
-            let bf = (b as f32 * ss + 0.5) as i32;
-            let af = (a as f32 * ss + 0.5) as i32;
+                // rounded float->int
+                let rf = (r as f32 * ss + 0.5) as i32;
+                let gf = (g as f32 * ss + 0.5) as i32;
+                let bf = (b as f32 * ss + 0.5) as i32;
+                let af = (a as f32 * ss + 0.5) as i32;
 
-            v[0] = rf as $dest;
-            v[1] = gf as $dest;
-            v[2] = bf as $dest;
-            v[3] = af as $dest;
+                v[0] = rf as $dest;
+                v[1] = gf as $dest;
+                v[2] = bf as $dest;
+                v[3] = af as $dest;
+            }
         }
+    };
+}
+
+impl_decode_filter_color_scalar!(decode_filter_color_scalar_8, u8, i8);
+impl_decode_filter_color_scalar!(decode_filter_color_scalar_16, u16, i16);
+
+/// Calls the SIMD variant of a filter if it's available, and the scalar one otherwise.
+macro_rules! decode_filter {
+    ($simd:ident, $scalar:ident, $data:expr) => {
+        #[cfg(any(
+            all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"),
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        ))]
+        simd::$simd($data);
+        #[cfg(not(any(
+            all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"),
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        $scalar($data);
     };
 }
 
 /// Decodes octahedral encoding of a unit vector with K-bit signed X/Y as an input; Z must store 1.0.
 ///
 /// Each component is stored as an 8-bit normalized integer. W is preserved as is.
-pub fn decode_filter_oct_8<'a>(data: impl Iterator<Item = &'a mut [u8; 4]>) {
-    decode_filter_oct_scalar_impl!(u8, i8, data);
+pub fn decode_filter_oct_8(data: &mut [[u8; 4]]) {
+    decode_filter!(decode_filter_oct_simd_8, decode_filter_oct_scalar_8, data);
 }
 
 /// Decodes octahedral encoding of a unit vector with K-bit signed X/Y as an input; Z must store 1.0.
 ///
 /// Each component is stored as a 16-bit normalized integer. W is preserved as is.
-pub fn decode_filter_oct_16<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
-    decode_filter_oct_scalar_impl!(u16, i16, data);
+pub fn decode_filter_oct_16(data: &mut [[u16; 4]]) {
+    decode_filter!(decode_filter_oct_simd_16, decode_filter_oct_scalar_16, data);
 }
 
 /// Decodes 3-component quaternion encoding with K-bit component encoding and a 2-bit component index indicating which component to reconstruct.
-pub fn decode_filter_quat<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
-    decode_filter_quat_scalar(data);
+pub fn decode_filter_quat(data: &mut [[u16; 4]]) {
+    decode_filter!(decode_filter_quat_simd, decode_filter_quat_scalar, data);
 }
 
 /// Decodes exponential encoding of floating-point data with 8-bit exponent and 24-bit integer mantissa as 2^E*M.
 ///
 /// Each 32-bit component is decoded in isolation.
-pub fn decode_filter_exp<'a>(data: impl Iterator<Item = &'a mut u32>) {
+pub fn decode_filter_exp(data: &mut [u32]) {
     decode_filter_exp_scalar(data);
 }
 
 /// Decodes RGBA colors from YCoCg (+A) color encoding where RGB is converted to YCoCg space with K-bit component encoding, and A is stored using K-1 bits.
 ///
 /// Each component is stored as an 8-bit normalized integer.
-pub fn decode_filter_color_8<'a>(data: impl Iterator<Item = &'a mut [u8; 4]>) {
-    decode_filter_color_scalar_impl!(u8, i8, data);
+pub fn decode_filter_color_8(data: &mut [[u8; 4]]) {
+    decode_filter!(decode_filter_color_simd_8, decode_filter_color_scalar_8, data);
 }
 
 /// Decodes RGBA colors from YCoCg (+A) color encoding where RGB is converted to YCoCg space with K-bit component encoding, and A is stored using K-1 bits.
 ///
 /// Each component is stored as a 16-bit normalized integer.
-pub fn decode_filter_color_16<'a>(data: impl Iterator<Item = &'a mut [u16; 4]>) {
-    decode_filter_color_scalar_impl!(u16, i16, data);
+pub fn decode_filter_color_16(data: &mut [[u16; 4]]) {
+    decode_filter!(decode_filter_color_simd_16, decode_filter_color_scalar_16, data);
 }
 
 macro_rules! encode_filter_oct_scalar_impl {
@@ -458,13 +500,13 @@ mod test {
         // Aligned by 4
         let mut full = [[0; 4]; 4];
         full.copy_from_slice(&DATA);
-        decode_filter_oct_8(full.iter_mut());
+        decode_filter_oct_8(&mut full);
         assert_eq!(full, EXPECTED);
 
         // Tail processing for unaligned data
         let mut tail = [[0; 4]; 3];
         tail.copy_from_slice(&DATA[0..3]);
-        decode_filter_oct_8(tail.iter_mut());
+        decode_filter_oct_8(&mut tail);
         assert_eq!(tail, &EXPECTED[0..tail.len()]);
     }
 
@@ -487,13 +529,13 @@ mod test {
         // Aligned by 4
         let mut full = [[0; 4]; 4];
         full.copy_from_slice(&DATA);
-        decode_filter_oct_16(full.iter_mut());
+        decode_filter_oct_16(&mut full);
         assert_eq!(full, EXPECTED);
 
         // Tail processing for unaligned data
         let mut tail = [[0; 4]; 3];
         tail.copy_from_slice(&DATA[0..3]);
-        decode_filter_oct_16(tail.iter_mut());
+        decode_filter_oct_16(&mut tail);
         assert_eq!(tail, &EXPECTED[0..tail.len()]);
     }
 
@@ -515,13 +557,13 @@ mod test {
 
         // Aligned by 4
         let mut full = DATA;
-        decode_filter_quat(full.iter_mut());
+        decode_filter_quat(&mut full);
         assert_eq!(full, EXPECTED);
 
         // Tail processing for unaligned data
         let mut tail = [[0; 4]; 3];
         tail.copy_from_slice(&DATA[0..3]);
-        decode_filter_quat(tail.iter_mut());
+        decode_filter_quat(&mut tail);
         assert_eq!(tail, &EXPECTED[0..tail.len()]);
     }
 
@@ -532,13 +574,13 @@ mod test {
 
         // Aligned by 4
         let mut full = DATA;
-        decode_filter_exp(full.iter_mut());
+        decode_filter_exp(&mut full);
         assert_eq!(full, EXPECTED);
 
         // Tail processing for unaligned data
         let mut tail = [0; 3];
         tail.copy_from_slice(&DATA[0..3]);
-        decode_filter_exp(tail.iter_mut());
+        decode_filter_exp(&mut tail);
         assert_eq!(tail, &EXPECTED[0..tail.len()]);
     }
 
@@ -564,7 +606,7 @@ mod test {
         assert_eq!(encoded, *EXPECTED.iter().flatten().copied().collect::<Vec<_>>());
 
         let mut decoded = encoded;
-        decode_filter_oct_8(decoded.as_chunks_mut::<4>().0.iter_mut());
+        decode_filter_oct_8(decoded.as_chunks_mut::<4>().0);
 
         for (dat, dec) in DATA.iter().flatten().zip(decoded) {
             assert!((dec as i8 as f32 / 127.0 - dat).abs() < 1e-2);
@@ -593,7 +635,7 @@ mod test {
         assert_eq!(encoded, *EXPECTED.iter().flatten().copied().collect::<Vec<_>>());
 
         let mut decoded = encoded;
-        decode_filter_oct_16(decoded.as_chunks_mut::<4>().0.iter_mut());
+        decode_filter_oct_16(decoded.as_chunks_mut::<4>().0);
 
         for (dat, dec) in DATA.iter().flatten().zip(decoded) {
             assert!((dec as i16 as f32 / 32767.0 - dat).abs() < 1e-3);
@@ -622,7 +664,7 @@ mod test {
         assert_eq!(encoded, *EXPECTED.iter().flatten().copied().collect::<Vec<_>>());
 
         let mut decoded = encoded;
-        decode_filter_quat(decoded.as_chunks_mut::<4>().0.iter_mut());
+        decode_filter_quat(decoded.as_chunks_mut::<4>().0);
 
         for (dat, dec) in DATA.iter().zip(decoded.as_chunks::<4>().0) {
             let dx = dec[0] as f32 / 32767.0;
@@ -644,7 +686,7 @@ mod test {
         encode_filter_quat(encoded.iter_mut(), 16, DATA.iter());
 
         let mut decoded = encoded;
-        decode_filter_quat(decoded.iter_mut());
+        decode_filter_quat(&mut decoded);
 
         for (dat, dec) in DATA.iter().zip(decoded) {
             let dp: f32 = dat.iter().zip(dec).map(|(a, b)| a * (b as i16 as f32 / 32767.0)).sum();
@@ -679,13 +721,13 @@ mod test {
         assert_eq!(encoded3, EXPECTED3);
 
         let mut decoded1 = encoded1;
-        decode_filter_exp(decoded1.iter_mut().flatten());
+        decode_filter_exp(decoded1.as_flattened_mut());
 
         let mut decoded2 = encoded2;
-        decode_filter_exp(decoded2.iter_mut().flatten());
+        decode_filter_exp(decoded2.as_flattened_mut());
 
         let mut decoded3 = encoded3;
-        decode_filter_exp(decoded3.iter_mut().flatten());
+        decode_filter_exp(decoded3.as_flattened_mut());
 
         for (i, data) in DATA[0].iter().enumerate() {
             assert!((f32::from_bits(decoded1[0][i]) - *data).abs() < 1e-3);
@@ -705,7 +747,7 @@ mod test {
         assert_eq!(encoded, EXPECTED);
 
         let mut decoded = encoded;
-        decode_filter_exp(decoded.iter_mut().flatten());
+        decode_filter_exp(decoded.as_flattened_mut());
 
         assert!(decoded.iter().flatten().all(|d| f32::from_bits(*d) == 0.0));
     }
@@ -732,7 +774,7 @@ mod test {
         assert_eq!(encoded, EXPECTED);
 
         let mut decoded = encoded;
-        decode_filter_exp(decoded.iter_mut().flatten());
+        decode_filter_exp(decoded.as_flattened_mut());
 
         assert_eq!(
             decoded.map(|v| v.map(f32::from_bits)),
@@ -760,7 +802,7 @@ mod test {
         assert_eq!(encoded2, EXPECTED2);
 
         for mut decoded in [encoded1, encoded2] {
-            decode_filter_exp(decoded.iter_mut().flatten());
+            decode_filter_exp(decoded.as_flattened_mut());
 
             let decoded = decoded.map(|v| v.map(f32::from_bits));
 
@@ -786,7 +828,7 @@ mod test {
         assert_eq!(encoded, EXPECTED);
 
         let mut decoded = encoded;
-        decode_filter_exp(decoded.iter_mut().flatten());
+        decode_filter_exp(decoded.as_flattened_mut());
 
         for (decoded, data) in decoded.iter().flatten().zip(DATA.iter().flatten()) {
             assert!((f32::from_bits(*decoded) - *data).abs() < 1e-3);
@@ -815,7 +857,7 @@ mod test {
         assert_eq!(encoded, EXPECTED);
 
         let mut decoded = encoded;
-        decode_filter_color_8(decoded.iter_mut());
+        decode_filter_color_8(&mut decoded);
 
         for (dat, dec) in DATA.iter().flatten().zip(decoded.iter().flatten()) {
             assert!((*dec as f32 / 255.0 - dat).abs() < 1e-2);
@@ -847,7 +889,7 @@ mod test {
         assert_eq!(encoded, EXPECTED);
 
         let mut decoded = encoded;
-        decode_filter_color_16(decoded.iter_mut());
+        decode_filter_color_16(&mut decoded);
 
         for (dat, dec) in DATA.iter().flatten().zip(decoded.iter().flatten()) {
             assert!((*dec as f32 / 65535.0 - dat).abs() < 1e-3);
@@ -855,5 +897,115 @@ mod test {
 
         // ensure grayscale is preserved
         assert!(decoded[3][0] == decoded[3][1] && decoded[3][0] == decoded[3][2]);
+    }
+
+    fn random_vectors(count: usize) -> Vec<[f32; 4]> {
+        let mut state = 1u32;
+        let mut random = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) as f32 / 65535.0 * 2.0 - 1.0
+        };
+
+        (0..count)
+            .map(|_| {
+                let v = [random(), random(), random(), random()];
+                let length = v.iter().map(|c| c * c).sum::<f32>().sqrt();
+                v.map(|c| c * zero_inverse(length))
+            })
+            .collect()
+    }
+
+    // The fast and the scalar decoders can round differently
+    macro_rules! assert_decoded_near {
+        ($fast:expr, $scalar:expr, $type:ty) => {
+            for (f, s) in $fast.as_flattened().iter().zip($scalar.as_flattened()) {
+                assert!((*f as $type as i32 - *s as $type as i32).abs() <= 1, "{f} {s}");
+            }
+        };
+    }
+
+    // Covers every tail size
+    const RANDOM_COUNTS: std::ops::Range<usize> = 400..404;
+
+    #[test]
+    fn test_decode_filter_oct_scalar() {
+        for count in RANDOM_COUNTS {
+            // only xyz has to be a unit vector, w is preserved
+            let data = random_vectors(count).into_iter().map(|v| {
+                let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                let s = zero_inverse(length);
+                [v[0] * s, v[1] * s, v[2] * s, v[3]]
+            });
+            let data: Vec<_> = data.collect();
+
+            for bits in [4, 8] {
+                let mut fast = vec![[0u8; 4]; count];
+                encode_filter_oct_8(fast.iter_mut(), bits, data.iter());
+                let mut scalar = fast.clone();
+
+                decode_filter_oct_8(&mut fast);
+                decode_filter_oct_scalar_8(&mut scalar);
+
+                assert_decoded_near!(fast, scalar, i8);
+            }
+
+            for bits in [8, 12, 16] {
+                let mut fast = vec![[0u16; 4]; count];
+                encode_filter_oct_16(fast.iter_mut(), bits, data.iter());
+                let mut scalar = fast.clone();
+
+                decode_filter_oct_16(&mut fast);
+                decode_filter_oct_scalar_16(&mut scalar);
+
+                assert_decoded_near!(fast, scalar, i16);
+            }
+        }
+    }
+
+    #[test]
+    fn test_decode_filter_quat_scalar() {
+        for count in RANDOM_COUNTS {
+            let data = random_vectors(count);
+
+            for bits in [8, 12, 16] {
+                let mut fast = vec![[0u16; 4]; count];
+                encode_filter_quat(fast.iter_mut(), bits, data.iter());
+                let mut scalar = fast.clone();
+
+                decode_filter_quat(&mut fast);
+                decode_filter_quat_scalar(&mut scalar);
+
+                assert_decoded_near!(fast, scalar, i16);
+            }
+        }
+    }
+
+    #[test]
+    fn test_decode_filter_color_scalar() {
+        for count in RANDOM_COUNTS {
+            let data: Vec<_> = random_vectors(count).iter().map(|v| v.map(f32::abs)).collect();
+
+            for bits in [4, 8] {
+                let mut fast = vec![[0u8; 4]; count];
+                encode_filter_color_8(fast.iter_mut(), bits, data.iter());
+                let mut scalar = fast.clone();
+
+                decode_filter_color_8(&mut fast);
+                decode_filter_color_scalar_8(&mut scalar);
+
+                assert_decoded_near!(fast, scalar, u8);
+            }
+
+            for bits in [8, 12, 16] {
+                let mut fast = vec![[0u16; 4]; count];
+                encode_filter_color_16(fast.iter_mut(), bits, data.iter());
+                let mut scalar = fast.clone();
+
+                decode_filter_color_16(&mut fast);
+                decode_filter_color_scalar_16(&mut scalar);
+
+                assert_decoded_near!(fast, scalar, u16);
+            }
+        }
     }
 }

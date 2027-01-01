@@ -126,27 +126,27 @@ fn bench_filters(count: usize, best: &mut FilterScores, verbose: bool) {
     for _ in 0..50 {
         let t0 = Instant::now();
 
-        decode_filter_oct_8(d4.iter_mut());
+        decode_filter_oct_8(&mut d4);
 
         let t1 = Instant::now();
 
-        decode_filter_oct_16(d8.iter_mut());
+        decode_filter_oct_16(&mut d8);
 
         let t2 = Instant::now();
 
-        decode_filter_quat(d8.iter_mut());
+        decode_filter_quat(&mut d8);
 
         let t3 = Instant::now();
 
-        decode_filter_color_8(d4.iter_mut());
+        decode_filter_color_8(&mut d4);
 
         let t4 = Instant::now();
 
-        decode_filter_color_16(d8.iter_mut());
+        decode_filter_color_16(&mut d8);
 
         let t5 = Instant::now();
 
-        decode_filter_exp(d32.iter_mut());
+        decode_filter_exp(&mut d32);
 
         let t6 = Instant::now();
 

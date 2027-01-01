@@ -11,7 +11,7 @@ If you want to use the original C++ implementation from Rust, check out the [mes
 ## Features
 
 All core `meshoptimizer` v1.3 features are supported, except:
-- [SIMD support](https://github.com/yzsolt/meshopt-rs/issues/1), except for vertex buffer decoding
+- [SIMD support](https://github.com/yzsolt/meshopt-rs/issues/1), except for vertex buffer decoding and filtering
 - [WASM support](https://github.com/yzsolt/meshopt-rs/issues/2)
 - `gltfpack`: support is not planned currently
 
@@ -21,7 +21,7 @@ Experimental features (hidden behind `MESHOPTIMIZER_EXPERIMENTAL` in the origina
 
 Depends on the algorithm: some are in the same ballpark as the original, most are slightly (10-20%) and a few are much (50-100%) slower than the original implementation. Only a small amount of performance work has been done so far. Ideally all algorithms should reach at least 90-95% of the original implementation's performance.
 
-Also note that SIMD is only used by vertex buffer decoding so far (NEON, SSSE3 and WASM SIMD). It is [currently missing](https://github.com/yzsolt/meshopt-rs/issues/1) from the vertex filters and meshlet decoding.
+Also note that SIMD is only used by vertex buffer decoding and filtering so far (NEON, SSE and WASM SIMD). It is [currently missing](https://github.com/yzsolt/meshopt-rs/issues/1) from meshlet decoding.
 
 ## Contributing
 
