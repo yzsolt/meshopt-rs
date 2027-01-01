@@ -946,8 +946,8 @@ pub fn encode_vertex_buffer_bound(vertex_count: usize, vertex_size: usize) -> us
     let vertex_block_count = vertex_count.div_ceil(vertex_block_size);
 
     let vertex_block_control_size = vertex_size / 4;
-    let vertex_block_header_size = (vertex_block_size / BYTE_GROUP_SIZE).div_ceil(4);
-    let vertex_block_data_size = vertex_block_size;
+    let vertex_byte_header_size = (vertex_block_size / BYTE_GROUP_SIZE).div_ceil(4);
+    let vertex_byte_data_size = vertex_block_size;
 
     let tail_size = vertex_size + (vertex_size / 4);
     let tail_size_min = TAIL_MIN_SIZE_V0.max(TAIL_MIN_SIZE_V1);
@@ -955,8 +955,7 @@ pub fn encode_vertex_buffer_bound(vertex_count: usize, vertex_size: usize) -> us
     assert!(tail_size_pad >= BYTE_GROUP_DECODE_LIMIT);
 
     1 + vertex_block_count
-        * vertex_size
-        * (vertex_block_control_size + vertex_block_header_size + vertex_block_data_size)
+        * (vertex_block_control_size + vertex_size * (vertex_byte_header_size + vertex_byte_data_size))
         + tail_size_pad
 }
 
