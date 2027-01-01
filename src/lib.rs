@@ -16,6 +16,8 @@ pub mod opacity_map;
 pub mod overdraw;
 pub mod partition;
 pub mod quantize;
+#[cfg(feature = "experimental")]
+pub mod remesh;
 pub mod simplify;
 pub mod spatial_order;
 pub mod stripify;

@@ -13,6 +13,8 @@ use meshopt_rs::meshlet::utils::*;
 use meshopt_rs::overdraw::*;
 use meshopt_rs::partition::*;
 use meshopt_rs::quantize::*;
+#[cfg(feature = "experimental")]
+use meshopt_rs::remesh::*;
 use meshopt_rs::simplify::*;
 use meshopt_rs::spatial_order::*;
 use meshopt_rs::stripify::*;
@@ -2104,6 +2106,28 @@ fn tangents(mesh: &Mesh) {
     );
 }
 
+#[cfg(feature = "experimental")]
+fn remesh_mesh(mesh: &Mesh, name: char, resolution: usize, options: RemeshOptions) {
+    let start = Instant::now();
+    let capacity = remesh::<DemoVertex>(None, &mesh.indices, &mesh.vertices, resolution, options);
+    let middle = Instant::now();
+    let mut triangles = vec![[0.0; 3]; capacity * 3];
+    let count = remesh(Some(&mut triangles), &mesh.indices, &mesh.vertices, resolution, options);
+    let end = Instant::now();
+
+    assert!(count <= capacity);
+
+    println!(
+        "Remesh{}  : {} triangles => {} triangles in {:.2} msec (count {:.2} msec, compute {:.2} msec)",
+        name,
+        mesh.indices.len() / 3,
+        count,
+        (end - start).as_micros() as f64 / 1000.0,
+        (middle - start).as_micros() as f64 / 1000.0,
+        (end - middle).as_micros() as f64 / 1000.0
+    );
+}
+
 fn process(mesh: &Mesh) {
     optimize(mesh, false);
     optimize(mesh, /* fifo= */ true);
@@ -2177,17 +2201,23 @@ fn process(mesh: &Mesh) {
     coverage(mesh);
 
     #[cfg(feature = "experimental")]
-    tangents(mesh);
+    {
+        tangents(mesh);
+
+        remesh_mesh(mesh, ' ', 128, RemeshOptions::empty());
+        remesh_mesh(mesh, 'T', 128, RemeshOptions::RemeshThicken);
+    }
 }
 
 #[cfg(feature = "experimental")]
 fn process_dev(mesh: &Mesh) {
-    encode_meshlets_dxr(mesh, 128, /* min_exp= */ -14, /* level= */ 3);
+    remesh_mesh(mesh, ' ', 128, RemeshOptions::empty());
+    remesh_mesh(mesh, 'T', 128, RemeshOptions::RemeshThicken);
 }
 
 #[cfg(not(feature = "experimental"))]
 fn process_dev(_mesh: &Mesh) {
-    println!("Position exponent computation needs the `experimental` feature");
+    println!("Remeshing needs the `experimental` feature");
 }
 
 fn process_nanite(mesh: &Mesh) {
