@@ -2,8 +2,10 @@ pub mod buffer;
 pub mod cache;
 pub mod fetch;
 pub mod filter;
+mod key;
 mod source;
 
+pub use key::VertexKey;
 pub use source::{
     FromCells, FromFn, FromSlice, VertexAttribSource, VertexAttribSourceMut, from_cells, from_fn, from_slice,
 };

@@ -1,6 +1,5 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
-use meshopt_rs::Stream;
 use meshopt_rs::cluster::{Meshlet, build_meshlets, build_meshlets_bound, compute_meshlet_bounds};
 use meshopt_rs::index::IndexEncodingVersion;
 use meshopt_rs::index::buffer::{decode_index_buffer, encode_index_buffer, encode_index_buffer_bound};
@@ -79,7 +78,7 @@ impl Mesh {
 
         let mut result = Mesh::default();
 
-        let total_vertices = generate_vertex_remap(&mut remap, None, &Stream::from_slice(&vertices));
+        let total_vertices = generate_vertex_remap(&mut remap, None, &from_slice(&vertices, |v| (v.p, v.n, v.t)));
 
         result.indices = remap;
 
@@ -243,9 +242,9 @@ fn with_input(c: &mut Criterion) {
         &copy,
         |b, mesh| {
             let mut shadow_indices = vec![0; mesh.indices.len()];
-            let position_stream = Stream::from_slice_with_subset(&mesh.vertices, 0..std::mem::size_of::<f32>() * 3);
+            let positions = from_slice(&mesh.vertices, |v| v.p);
 
-            b.iter(|| generate_shadow_index_buffer(&mut shadow_indices, &mesh.indices, &position_stream));
+            b.iter(|| generate_shadow_index_buffer(&mut shadow_indices, &mesh.indices, &positions));
         },
     );
 

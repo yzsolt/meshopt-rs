@@ -69,7 +69,7 @@ Upstream's raw pointer + stride parameters are replaced by one abstraction where
 
 Required sources are generic (`positions: &P`), optional ones are `Option<&dyn VertexAttribSource<_>>`, so that `None` doesn't need a type annotation.
 
-The `index::generator` functions that compare vertices bitwise use `Stream` (`src/lib.rs`) instead: untyped bytes with a stride and a per-element byte subset; the `_multi` variants take several streams. Don't add new uses of it elsewhere.
+Functions that compare vertices bitwise (`generate_vertex_remap`, `generate_shadow_index_buffer`, `filter_index_buffer`) take a source of `VertexKey`s (`src/vertex/key.rs`): numbers, arrays and tuples of them, or `&[u8]` for runtime layouts. Upstream's `Multi` variants aren't needed, as a tuple key can combine several attributes, even from separate buffers (`from_fn(n, |i| (positions[i], uvs[i]))`).
 
 Conventions shared by the public API:
 
