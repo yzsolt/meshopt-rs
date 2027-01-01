@@ -934,6 +934,7 @@ impl Quadric {
         g: &[QuadricGrad; ATTR_COUNT],
         v: &Vector3,
         va: &[f32; ATTR_COUNT],
+        clamped: bool,
     ) -> f32 {
         let mut r = self.eval(v);
 
@@ -945,7 +946,14 @@ impl Quadric {
         }
 
         // note: unlike position error, we do not normalize by self.w to retain edge scaling as described in [Quadric::from_attributes]
-        r.abs()
+        // we do support clamping, with the error limited to the cumulative weight (= area), which makes perceptual error map to position error more closely
+        let e = r.abs();
+
+        if clamped {
+            if e < self.w { e } else { self.w }
+        } else {
+            e
+        }
     }
 }
 
@@ -1592,6 +1600,7 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
     vertex_kind: &[VertexKind],
     loop_: &[u32],
     loopback: &[u32],
+    clamped: bool,
 ) {
     for c in collapses {
         let i0 = c.v0;
@@ -1610,12 +1619,14 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                 &attribute_gradients[i0 as usize],
                 &vertex_positions[i1 as usize],
                 &vertex_attributes[i1 as usize],
+                clamped,
             );
             ej += if bidi {
                 attribute_quadrics[i1 as usize].error_grad(
                     &attribute_gradients[i1 as usize],
                     &vertex_positions[i0 as usize],
                     &vertex_attributes[i0 as usize],
+                    clamped,
                 )
             } else {
                 0.0
@@ -1643,12 +1654,14 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                     &attribute_gradients[s0 as usize],
                     &vertex_positions[s1 as usize],
                     &vertex_attributes[s1 as usize],
+                    clamped,
                 );
                 ej += if bidi {
                     attribute_quadrics[s1 as usize].error_grad(
                         &attribute_gradients[s1 as usize],
                         &vertex_positions[s0 as usize],
                         &vertex_attributes[s0 as usize],
+                        clamped,
                     )
                 } else {
                     0.0
@@ -1665,6 +1678,7 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                             &attribute_gradients[v as usize],
                             &vertex_positions[t as usize],
                             &vertex_attributes[t as usize],
+                            clamped,
                         );
                         v = wedge[v as usize];
                     }
@@ -1682,6 +1696,7 @@ fn rank_edge_collapses<const ATTR_COUNT: usize>(
                             &attribute_gradients[v as usize],
                             &vertex_positions[t as usize],
                             &vertex_attributes[t as usize],
+                            clamped,
                         );
                         v = wedge[v as usize];
                     }
@@ -2628,7 +2643,7 @@ bitflags! {
         /// Produce more regular triangle sizes and shapes during simplification, at some cost to geometric and attribute quality.
         const SimplifyRegularize = 1 << 4;
 
-        /// Experimental: Allow collapses across attribute discontinuities, except for vertices that are tagged with [`SimplificationVertexFlags::SimplifyVertexProtect`] in `vertex_lock`.
+        /// Allow collapses across attribute discontinuities, except for vertices that are tagged with [`SimplificationVertexFlags::SimplifyVertexProtect`] in `vertex_lock`.
         const SimplifyPermissive = 1 << 5;
 
         /// Produce more regular triangle sizes and shapes during simplification, at a small cost to geometric and attribute quality.
@@ -2636,6 +2651,9 @@ bitflags! {
 
         /// Experimental: Try to preserve fold lines between opposite-facing triangles, at a small performance cost.
         const SimplifyPreserveFolds = 1 << 7;
+
+        /// Experimental: Clamp attribute error to match position error scale and avoid extreme error values in areas with high attribute variance.
+        const SimplifyErrorClamped = 1 << 8;
     }
 }
 
@@ -3035,6 +3053,7 @@ where
             &vertex_kind,
             &loop_,
             &loopback,
+            options.contains(SimplificationOptions::SimplifyErrorClamped),
         );
 
         sort_edge_collapses(&mut collapse_order, &edge_collapses[0..edge_collapse_count]);

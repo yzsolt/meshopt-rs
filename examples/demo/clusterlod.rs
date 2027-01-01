@@ -55,6 +55,9 @@ pub struct ClodConfig {
     // limit error by edge length, aiming to remove subpixel triangles even if the attribute error is high
     pub simplify_error_edge_limit: f32,
 
+    // clamp attribute error to match position error scale and avoid overly conservative LOD selection
+    pub simplify_error_clamped: bool,
+
     // use permissive simplification instead of regular simplification (make sure to use attribute_protect_mask if this is set!)
     pub simplify_permissive: bool,
 
@@ -457,6 +460,10 @@ where
     let mut lod = vec![0u32; indices.len()];
 
     let mut options = SimplificationOptions::SimplifySparse | SimplificationOptions::SimplifyErrorAbsolute;
+    options.set(
+        SimplificationOptions::SimplifyErrorClamped,
+        config.simplify_error_clamped,
+    );
     options.set(SimplificationOptions::SimplifyPermissive, config.simplify_permissive);
     options.set(SimplificationOptions::SimplifyRegularize, config.simplify_regularize);
     options.set(
@@ -596,6 +603,7 @@ pub fn clod_default_config(max_triangles: usize) -> ClodConfig {
         simplify_threshold: 0.85,
         simplify_error_merge_previous: 1.0,
         simplify_error_factor_sloppy: 2.0,
+        simplify_error_clamped: true,
         simplify_permissive: true,
         simplify_fallback_permissive: false, // note: by default we run in permissive mode, but it's also possible to disable that and use it only as a fallback
         simplify_fallback_sloppy: true,
