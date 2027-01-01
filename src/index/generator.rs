@@ -452,18 +452,12 @@ pub fn generate_shadow_index_buffer_multi(destination: &mut [u32], indices: &[u3
     })
 }
 
-fn build_position_remap(indices: &[u32], vertices: &Stream) -> Vec<u32> {
+fn build_position_remap(vertices: &Stream) -> Vec<u32> {
     let mut table = HashMap::with_capacity_and_hasher(vertices.len(), BuildVertexHasher::default());
-    let mut remap = vec![INVALID_INDEX; vertices.len()];
+    let mut remap = vec![0u32; vertices.len()];
 
-    for index in indices.iter() {
-        remap[*index as usize] = match table.entry(vertices.get(*index as usize)) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                entry.insert(*index);
-                *index
-            }
-        };
+    for (index, r) in remap.iter_mut().enumerate() {
+        *r = *table.entry(vertices.get(index)).or_insert(index as u32);
     }
 
     remap
@@ -491,7 +485,7 @@ pub fn generate_tessellation_index_buffer(destination: &mut [u32], indices: &[u3
     const NEXT: [usize; 3] = [1, 2, 0];
 
     // build position remap: for each vertex, which other (canonical) vertex does it map to?
-    let remap = build_position_remap(indices, vertices);
+    let remap = build_position_remap(vertices);
 
     // build edge set; this stores all triangle edges but we can look these up by any other wedge
     let mut edge_table = HashMap::with_capacity_and_hasher(indices.len(), BuildNoopHasher::default());
@@ -502,7 +496,9 @@ pub fn generate_tessellation_index_buffer(destination: &mut [u32], indices: &[u3
             let i1 = i[NEXT[e]];
             assert!((i0 as usize) < vertices.len() && (i1 as usize) < vertices.len());
 
-            edge_table.insert(Edge((remap[i0 as usize], remap[i1 as usize])), Edge((i0, i1)));
+            edge_table
+                .entry(Edge((remap[i0 as usize], remap[i1 as usize])))
+                .or_insert(Edge((i0, i1)));
         }
     }
 
@@ -716,7 +712,7 @@ pub fn generate_adjacency_index_buffer(destination: &mut [u32], indices: &[u32],
     const NEXT: [usize; 4] = [1, 2, 0, 1];
 
     // build position remap: for each vertex, which other (canonical) vertex does it map to?
-    let remap = build_position_remap(indices, vertices);
+    let remap = build_position_remap(vertices);
 
     // build edge set; this stores all triangle edges but we can look these up by any other wedge
     let mut edge_vertex_table = HashMap::with_capacity_and_hasher(indices.len(), BuildNoopHasher::default());
@@ -792,6 +788,52 @@ mod test {
             4, 3,
             3, 5,
             2, 1, 3,
+        ];
+
+        assert_eq!(tessib, expected);
+    }
+
+    #[test]
+    fn test_tesselation_duplicate() {
+        // 0 1/4
+        // 2/5 3
+        const VB: [[f32; 3]; 6] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        // the first two triangles have the same positions, and use the duplicate vertices first
+        const IB: [u32; 9] = [5, 4, 3, 2, 1, 3, 0, 1, 2];
+
+        let mut tessib = [0u32; 36];
+        generate_tessellation_index_buffer(&mut tessib, &IB, &Stream::from_slice(&VB));
+
+        // dominant vertices are the first ones in the vertex buffer, opposing edges are the first ones in the index buffer
+        #[rustfmt::skip]
+        let expected = [
+            // patch 0
+            5, 4, 3,
+            2, 1,
+            4, 3,
+            3, 5,
+            2, 1, 3,
+
+            // patch 1
+            2, 1, 3,
+            2, 1,
+            1, 3,
+            3, 2,
+            2, 1, 3,
+
+            // patch 2
+            0, 1, 2,
+            0, 1,
+            4, 5,
+            2, 0,
+            0, 1, 2,
         ];
 
         assert_eq!(tessib, expected);
