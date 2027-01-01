@@ -1246,6 +1246,90 @@ fn fill_edge_quadrics(
     }
 }
 
+fn opposite_vertex(adjacency: &EdgeAdjacency, a: usize, b: usize, remap: &[u32], wedge: &[u32]) -> Option<usize> {
+    let mut v = a;
+    let mut r = INVALID_INDEX;
+
+    loop {
+        let edges = &adjacency.data[adjacency.offsets[v] as usize..adjacency.offsets[v + 1] as usize];
+
+        for edge in edges {
+            if remap[edge.next as usize] == remap[b] {
+                r = if r == INVALID_INDEX { edge.prev } else { a as u32 };
+            }
+        }
+
+        v = wedge[v] as usize;
+
+        if v == a {
+            break;
+        }
+    }
+
+    // we only return the opposite vertex if it's unique
+    if r == a as u32 || r == INVALID_INDEX {
+        None
+    } else {
+        Some(r as usize)
+    }
+}
+
+fn fill_fold_quadrics(
+    vertex_quadrics: &mut [Quadric],
+    adjacency: &EdgeAdjacency,
+    vertex_positions: &[Vector3],
+    remap: &[u32],
+    wedge: &[u32],
+) {
+    for i0 in 0..vertex_positions.len() {
+        for edge in &adjacency.data[adjacency.offsets[i0] as usize..adjacency.offsets[i0 + 1] as usize] {
+            let i1 = edge.next as usize;
+            let i2 = edge.prev as usize;
+
+            // since we only process paired edges each edge should occur twice; skip redundant edges
+            if remap[i1] > remap[i0] {
+                continue;
+            }
+
+            let Some(i3) = opposite_vertex(adjacency, i1, i0, remap, wedge) else {
+                continue;
+            };
+
+            let [v0, v1, v2, v3] = [i0, i1, i2, i3].map(|i| vertex_positions[i]);
+
+            let p10 = Vector3::new(v1.x - v0.x, v1.y - v0.y, v1.z - v0.z);
+            let p20 = Vector3::new(v2.x - v0.x, v2.y - v0.y, v2.z - v0.z);
+            let p30 = Vector3::new(v3.x - v0.x, v3.y - v0.y, v3.z - v0.z);
+
+            let normal = Vector3::new(
+                p10.y * p20.z - p10.z * p20.y,
+                p10.z * p20.x - p10.x * p20.z,
+                p10.x * p20.y - p10.y * p20.x,
+            );
+            let opposite = Vector3::new(
+                p30.y * p10.z - p30.z * p10.y,
+                p30.z * p10.x - p30.x * p10.z,
+                p30.x * p10.y - p30.y * p10.x,
+            );
+            let nl = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+            let ol = (opposite.x * opposite.x + opposite.y * opposite.y + opposite.z * opposite.z).sqrt();
+
+            // identify folds by checking dihedral angle against a somewhat arbitrary ~30 degree cutoff
+            if normal.x * opposite.x + normal.y * opposite.y + normal.z * opposite.z >= -0.85 * nl * ol {
+                continue;
+            }
+
+            // use both triangles for symmetry since we won't visit this edge again
+            let mut q = Quadric::from_triangle_edge(&v0, &v1, &v2, 1.0);
+            let qo = Quadric::from_triangle_edge(&v0, &v1, &v3, 1.0);
+            q += qo;
+
+            vertex_quadrics[remap[i0] as usize] += q;
+            vertex_quadrics[remap[i1] as usize] += q;
+        }
+    }
+}
+
 fn add_grads<const ATTR_COUNT: usize>(g: &mut [QuadricGrad; ATTR_COUNT], r: &[QuadricGrad; ATTR_COUNT]) {
     for (gg, rr) in g.iter_mut().zip(r.iter()) {
         *gg += *rr;
@@ -2568,6 +2652,9 @@ bitflags! {
 
         /// Produce more regular triangle sizes and shapes during simplification, at a small cost to geometric and attribute quality.
         const SimplifyRegularizeLight = 1 << 6;
+
+        /// Experimental: Try to preserve fold lines between opposite-facing triangles, at a small performance cost.
+        const SimplifyPreserveFolds = 1 << 7;
     }
 }
 
@@ -2875,6 +2962,10 @@ where
         &loop_,
         &loopback,
     );
+
+    if options.contains(SimplificationOptions::SimplifyPreserveFolds) {
+        fill_fold_quadrics(&mut vertex_quadrics, &adjacency, &vertex_positions, &remap, &wedge);
+    }
 
     if ATTR_COUNT > 0 {
         fill_attribute_quadrics::<ATTR_COUNT>(
@@ -4834,5 +4925,44 @@ mod test {
             // locking guarantees exact result
             assert_eq!(vb[3].0, UPDATE_VB[3]);
         }
+    }
+
+    #[test]
+    fn test_simplify_folds() {
+        #[rustfmt::skip]
+        let vb = vb_from_slice(&[
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 2.0, 1.0, 0.0,
+        ]);
+
+        // 0 1 2
+        // 3 4 5 + flipped versions
+        #[rustfmt::skip]
+        const IB: [u32; 24] = [
+            0, 1, 3, 3, 1, 4, 1, 2, 4, 4, 2, 5,
+            0, 3, 1, 3, 4, 1, 1, 4, 2, 4, 5, 2,
+        ];
+
+        let mut result = [0; 24];
+
+        // without fold preservation, the errors for all collapses are close to zero because there are no open edges to prevent this
+        assert_eq!(
+            simplify(&mut result, &IB, &vb, 0, 1e-3, SimplificationOptions::empty(), None),
+            0
+        );
+        assert_eq!(
+            simplify(
+                &mut result,
+                &IB,
+                &vb,
+                0,
+                1e-3,
+                SimplificationOptions::SimplifyPreserveFolds,
+                None
+            ),
+            12
+        );
+
+        assert_eq!(result[..12], [0, 2, 3, 3, 2, 5, 0, 3, 2, 3, 5, 2]);
     }
 }

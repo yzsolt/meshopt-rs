@@ -2151,7 +2151,7 @@ fn normals(mesh: &Mesh, smoothing: f32) {
 }
 
 #[cfg(feature = "experimental")]
-fn remesh_mesh(mesh: &Mesh, name: char, resolution: usize, options: RemeshOptions) {
+fn remesh_mesh(mesh: &Mesh, resolution: usize, options: RemeshOptions) {
     let start = Instant::now();
     let capacity = remesh::<DemoVertex>(None, &mesh.indices, &mesh.vertices, resolution, options);
     let middle = Instant::now();
@@ -2162,8 +2162,8 @@ fn remesh_mesh(mesh: &Mesh, name: char, resolution: usize, options: RemeshOption
     assert!(count <= capacity);
 
     println!(
-        "Remesh{}  : {} triangles => {} triangles in {:.2} msec (count {:.2} msec, compute {:.2} msec)",
-        name,
+        "Remesh{:3}: {} triangles => {} triangles in {:.2} msec (count {:.2} msec, compute {:.2} msec)",
+        resolution,
         mesh.indices.len() / 3,
         count,
         (end - start).as_micros() as f64 / 1000.0,
@@ -2249,15 +2249,14 @@ fn process(mesh: &Mesh) {
         tangents(mesh);
         normals(mesh, 1.5);
 
-        remesh_mesh(mesh, ' ', 128, RemeshOptions::empty());
-        remesh_mesh(mesh, 'T', 128, RemeshOptions::RemeshThicken);
+        remesh_mesh(mesh, 128, RemeshOptions::empty());
+        remesh_mesh(mesh, 128, RemeshOptions::RemeshSolve);
     }
 }
 
 #[cfg(feature = "experimental")]
 fn process_dev(mesh: &Mesh) {
-    remesh_mesh(mesh, ' ', 128, RemeshOptions::empty());
-    remesh_mesh(mesh, 'T', 128, RemeshOptions::RemeshThicken);
+    remesh_mesh(mesh, 160, RemeshOptions::RemeshSolve);
 }
 
 #[cfg(not(feature = "experimental"))]

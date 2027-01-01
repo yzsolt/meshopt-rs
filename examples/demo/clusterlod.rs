@@ -65,6 +65,9 @@ pub struct ClodConfig {
     // use regularization during simplification to make triangle density more uniform, at some cost to overall triangle count; recommended for deformable objects
     pub simplify_regularize: bool,
 
+    // try to preserve fold lines between opposite-facing triangles during simplification, at a small performance cost
+    pub simplify_preserve_folds: bool,
+
     // should ClodCluster::bounds be computed based on the geometry of each cluster
     pub optimize_bounds: bool,
 
@@ -456,6 +459,10 @@ where
     let mut options = SimplificationOptions::SimplifySparse | SimplificationOptions::SimplifyErrorAbsolute;
     options.set(SimplificationOptions::SimplifyPermissive, config.simplify_permissive);
     options.set(SimplificationOptions::SimplifyRegularize, config.simplify_regularize);
+    options.set(
+        SimplificationOptions::SimplifyPreserveFolds,
+        config.simplify_preserve_folds,
+    );
 
     let size = simplify_with_attributes::<V, ATTR_COUNT>(
         &mut lod,
