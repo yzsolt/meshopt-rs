@@ -79,4 +79,7 @@ Conventions shared by the public API:
 
 The codec binary formats must stay compatible with upstream. The tests check encoders and decoders against fixed byte arrays, so a mismatch there means the port is wrong, not the test data. The version is stored in the low nibble of the header byte; `VertexEncodingVersion::V1` is the default as in upstream, which needs v0.23+ to decode.
 
-Upstream hash tables are replaced by `HashMap`s using `BuildNoopHasher` (`src/hash.rs`), which passes a `u32` through unchanged: key types do the actual hashing in their `Hash` impl and must call `write_u32`.
+Upstream hash tables are replaced in two ways (`src/hash.rs`). Key types do the actual hashing in their `Hash` impl and must call `write_u32` for the `Noop` hashers, which pass a `u32` through unchanged:
+
+- `hash_lookup` is a port of upstream's `hashLookup`, for tables that only store indices. It's faster for most vertex lookups.
+- `HashMap`s using `BuildNoopHasher` everywhere else, where the flat table isn't faster or values have to be stored too.

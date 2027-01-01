@@ -5,13 +5,13 @@
 // Matthias Teschner, Bruno Heidelberger, Matthias Mueller, Danat Pomeranets, Markus Gross. Optimized Spatial Hashing for Collision Detection of Deformable Objects. 2003
 // Cecil Hastings Jr. Approximations for digital computers. 1955
 
-use crate::hash::BuildNoopHasher;
+use crate::INVALID_INDEX;
+use crate::hash::{NoopHasher, hash_buckets, hash_lookup};
 use crate::util::zero_inverse;
 use crate::vertex::{VertexAttribSource, from_fn};
 
 use bitflags::bitflags;
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, Default)]
@@ -177,10 +177,16 @@ fn build_vertex_remap<V, const ATTR_COUNT: usize>(remap: &mut [u32], vertices: &
 where
     V: VertexAttribSource<VertexKey<ATTR_COUNT>>,
 {
-    let mut vertex_table = HashMap::with_capacity_and_hasher(vertices.vertex_count(), BuildNoopHasher::default());
+    let mut vertex_table = vec![INVALID_INDEX; hash_buckets(vertices.vertex_count())];
 
     for (i, remap) in remap.iter_mut().enumerate() {
-        *remap = *vertex_table.entry(vertices.at(i)).or_insert(i as u32);
+        let entry = hash_lookup::<NoopHasher, _>(&mut vertex_table, &vertices.at(i), |i| vertices.at(i as usize));
+
+        if *entry == INVALID_INDEX {
+            *entry = i as u32;
+        }
+
+        *remap = *entry;
     }
 }
 

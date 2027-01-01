@@ -13,7 +13,7 @@ use bitflags::bitflags;
 
 use crate::INVALID_INDEX;
 use crate::Vector3;
-use crate::hash::BuildNoopHasher;
+use crate::hash::{BuildNoopHasher, NoopHasher, hash_buckets, hash_lookup};
 use crate::util::zero_inverse;
 use crate::vertex::{VertexAttribSource, VertexAttribSourceMut, calc_pos_extents, from_fn};
 
@@ -153,21 +153,22 @@ fn build_position_remap<P>(
 ) where
     P: VertexAttribSource<[f32; 3]> + ?Sized,
 {
-    let mut table = HashMap::with_capacity_and_hasher(vertex_count, BuildNoopHasher::default());
+    let mut table = vec![INVALID_INDEX; hash_buckets(vertex_count)];
 
     // build forward remap: for each vertex, which other (canonical) vertex does it map to?
     // we use position equivalence for this, and remap vertices to other existing vertices
     for index in 0..vertex_count {
-        let ri = sparse_remap.map_or(index, |remap| remap[index] as usize);
-        let vp = positions.at(ri);
-
-        remap[index] = match table.entry(hash::VertexPosition(vp)) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                entry.insert(index as u32);
-                index as u32
-            }
+        let lookup = |index: usize| {
+            let ri = sparse_remap.map_or(index, |remap| remap[index] as usize);
+            hash::VertexPosition(positions.at(ri))
         };
+        let entry = hash_lookup::<NoopHasher, _>(&mut table, &lookup(index), |i| lookup(i as usize));
+
+        if *entry == INVALID_INDEX {
+            *entry = index as u32;
+        }
+
+        remap[index] = *entry;
     }
 
     let Some(wedge) = wedge else {
@@ -2395,43 +2396,34 @@ fn count_triangles(vertex_ids: &[VertexId], indices: &[u32]) -> usize {
     result
 }
 
-fn fill_vertex_cells(
-    table: &mut HashMap<VertexId, u32, BuildNoopHasher>,
-    vertex_cells: &mut [u32],
-    vertex_ids: &[VertexId],
-) -> usize {
+fn fill_vertex_cells(table: &mut [u32], vertex_cells: &mut [u32], vertex_ids: &[VertexId]) -> usize {
     let mut result: usize = 0;
 
     for i in 0..vertex_ids.len() {
-        vertex_cells[i] = match table.entry(vertex_ids[i]) {
-            Entry::Occupied(entry) => vertex_cells[*entry.get() as usize],
-            Entry::Vacant(entry) => {
-                entry.insert(i as u32);
-                result += 1;
-                result as u32 - 1
-            }
-        };
+        let entry = hash_lookup::<NoopHasher, _>(table, &vertex_ids[i], |i| vertex_ids[i as usize]);
+
+        if *entry == INVALID_INDEX {
+            *entry = i as u32;
+            vertex_cells[i] = result as u32;
+            result += 1;
+        } else {
+            vertex_cells[i] = vertex_cells[*entry as usize];
+        }
     }
 
     result
 }
 
-fn count_vertex_cells(table: &mut HashMap<VertexId, u32, BuildNoopHasher>, vertex_ids: &[VertexId]) -> usize {
-    table.clear();
+fn count_vertex_cells(table: &mut [u32], vertex_ids: &[VertexId]) -> usize {
+    table.fill(INVALID_INDEX);
 
     let mut result = 0;
 
     for id in vertex_ids {
-        result += match table.entry(*id) {
-            Entry::Occupied(mut entry) => {
-                *entry.get_mut() = id.0;
-                0
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(id.0);
-                1
-            }
-        };
+        let entry = hash_lookup::<NoopHasher, _>(table, id, VertexId);
+
+        result += (*entry == INVALID_INDEX) as usize;
+        *entry = id.0;
     }
 
     result
@@ -3363,7 +3355,7 @@ where
     }
 
     // build vertex->cell association by mapping all vertices with the same quantized position to the same cell
-    let mut table = HashMap::with_capacity_and_hasher(vertex_count, BuildNoopHasher::default());
+    let mut table = vec![INVALID_INDEX; hash_buckets(vertex_count)];
 
     let mut vertex_cells = vec![0; vertex_count];
 
@@ -3499,7 +3491,7 @@ where
 
     let mut vertex_ids = vec![VertexId::default(); vertex_count];
 
-    let mut table = HashMap::with_capacity_and_hasher(vertex_count, BuildNoopHasher::default());
+    let mut table = vec![INVALID_INDEX; hash_buckets(vertex_count)];
 
     const INTERPOLATION_PASSES: i32 = 5;
 
@@ -3583,7 +3575,7 @@ where
     let mut vertex_cells = vec![0; vertex_count];
 
     compute_vertex_ids(&mut vertex_ids, &vertex_positions, None, min_grid);
-    table.clear();
+    table.fill(INVALID_INDEX);
     let cell_count = fill_vertex_cells(&mut table, &mut vertex_cells, &vertex_ids);
 
     // accumulate points into a reservoir for each target cell
