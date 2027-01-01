@@ -27,7 +27,9 @@ impl Hasher for VertexHasher {
 
         let mut h = self.state;
 
-        for k4 in bytes.as_chunks().0 {
+        let (chunks, tail) = bytes.as_chunks();
+
+        for k4 in chunks {
             let mut k = u32::from_ne_bytes(*k4);
 
             k = k.wrapping_mul(M);
@@ -36,6 +38,12 @@ impl Hasher for VertexHasher {
 
             h = h.wrapping_mul(M);
             h ^= k;
+        }
+
+        if !tail.is_empty() {
+            h ^= tail[0] as u32 | ((tail[tail.len() / 2] as u32) << 8) | ((tail[tail.len() - 1] as u32) << 16);
+            h = h.wrapping_mul(M);
+            h ^= h >> R;
         }
 
         self.state = h;
