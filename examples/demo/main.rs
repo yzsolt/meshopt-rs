@@ -442,7 +442,7 @@ fn encode_meshlets(mesh: &Mesh, max_vertices: usize, max_triangles: usize, reord
         &mut meshlet_vertices,
         &mut meshlet_triangles,
         &mesh.indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
         max_vertices,
         max_triangles,
         0.0,
@@ -591,7 +591,7 @@ fn encode_meshlets_dxr(mesh: &Mesh, max_triangles: usize, min_exp: i32, level: u
         &mut meshlet_vertices,
         &mut meshlet_triangles,
         &shadow_indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
         max_vertices,
         min_triangles,
         max_triangles,
@@ -1219,7 +1219,7 @@ fn simplify_mesh_clusters(mesh: &Mesh, threshold: f32) {
         &mut meshlet_vertices,
         &mut meshlet_triangles,
         &mesh.indices,
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
         MAX_VERTICES,
         MAX_TRIANGLES,
         0.0,
@@ -1481,7 +1481,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
             &mut meshlet_vertices,
             &mut meshlet_triangles,
             &mesh.indices,
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
             MAX_VERTICES,
             min_triangles,
             max_triangles,
@@ -1494,7 +1494,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
             &mut meshlet_vertices,
             &mut meshlet_triangles,
             &mesh.indices,
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
             MAX_VERTICES,
             min_triangles,
             max_triangles,
@@ -1507,7 +1507,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
             &mut meshlet_vertices,
             &mut meshlet_triangles,
             &mesh.indices,
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
             MAX_VERTICES,
             max_triangles,
             CONE_WEIGHT,
@@ -1623,7 +1623,7 @@ fn meshlets(mesh: &Mesh, scan: bool, uniform: bool, flex: bool, spatial: bool) {
         let bounds = compute_meshlet_bounds(
             m.vertices(&meshlet_vertices),
             m.triangles(&meshlet_triangles),
-            &mesh.vertices,
+            &from_slice(&mesh.vertices, |v| v.p),
         );
 
         *radius = bounds.radius as f64;
@@ -2052,7 +2052,9 @@ fn tangents(mesh: &Mesh) {
     generate_tangents(
         &mut tangents,
         Some(&mesh.indices),
-        &mesh.vertices,
+        &from_slice(&mesh.vertices, |v| v.p),
+        &from_slice(&mesh.vertices, |v| v.n),
+        &from_slice(&mesh.vertices, |v| v.t),
         TangentOptions::empty(),
     );
 
@@ -2115,7 +2117,13 @@ fn normals(mesh: &Mesh, smoothing: f32) {
     let start = Instant::now();
 
     let crease = 1.0; // 1 rad ~= 60 deg
-    generate_normals(&mut normals, Some(&mesh.indices), &mesh.vertices, crease, smoothing);
+    generate_normals(
+        &mut normals,
+        Some(&mesh.indices),
+        &from_slice(&mesh.vertices, |v| v.p),
+        crease,
+        smoothing,
+    );
 
     let middle = Instant::now();
 

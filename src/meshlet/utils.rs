@@ -2,7 +2,7 @@
 
 use crate::quantize::quantize_snorm;
 use crate::util::zero_inverse;
-use crate::vertex::Vertex;
+use crate::vertex::VertexSource;
 
 const UNUSED: i16 = -1;
 
@@ -39,13 +39,13 @@ pub struct Bounds {
 }
 
 fn compute_bounding_sphere<Point>(
-    points: &[Point],
+    points: &Point,
     radii: Option<&[f32]>,
     axis_count: usize,
     indices: Option<&[u32]>,
 ) -> [f32; 4]
 where
-    Point: Vertex,
+    Point: VertexSource<[f32; 3]> + ?Sized,
 {
     #[rustfmt::skip]
     const AXES: [[f32; 3]; 7] = [
@@ -61,7 +61,7 @@ where
         [0.57735026, 0.57735026, -0.57735026],
     ];
 
-    let count = indices.map_or(points.len(), |indices| indices.len());
+    let count = indices.map_or(points.vertex_count(), |indices| indices.len());
 
     assert!(count > 0);
     assert!(axis_count <= AXES.len());
@@ -77,7 +77,7 @@ where
 
     for i in 0..count {
         let v = index_at(i);
-        let p = points[v].pos();
+        let p = points.vertex(v);
         let r = radius_at(v);
 
         for axis in 0..axis_count {
@@ -103,8 +103,8 @@ where
     let mut paxisdr = 0.0;
 
     for axis in 0..axis_count {
-        let p1 = points[pmin[axis]].pos();
-        let p2 = points[pmax[axis]].pos();
+        let p1 = points.vertex(pmin[axis]);
+        let p2 = points.vertex(pmax[axis]);
         let r1 = radius_at(pmin[axis]);
         let r2 = radius_at(pmax[axis]);
 
@@ -119,8 +119,8 @@ where
     }
 
     // use the longest segment as the initial sphere diameter
-    let p1 = points[pmin[paxis]].pos();
-    let p2 = points[pmax[paxis]].pos();
+    let p1 = points.vertex(pmin[paxis]);
+    let p2 = points.vertex(pmax[paxis]);
     let r1 = radius_at(pmin[paxis]);
     let r2 = radius_at(pmax[paxis]);
 
@@ -143,7 +143,7 @@ where
     // iteratively adjust the sphere up until all points fit
     for i in 0..count {
         let v = index_at(i);
-        let p = points[v].pos();
+        let p = points.vertex(v);
         let r = radius_at(v);
 
         let d2 = (p[0] - center[0]) * (p[0] - center[0])
@@ -170,15 +170,15 @@ struct Plane {
     d: f32,
 }
 
-impl Vertex for Plane {
-    fn pos(&self) -> [f32; 3] {
-        self.n
+impl From<Plane> for [f32; 3] {
+    fn from(plane: Plane) -> Self {
+        plane.n
     }
 }
 
-fn compute_cluster_bounds_inner<V>(indices: &[u32], corners: &[u32], vertices: &[V]) -> Bounds
+fn compute_cluster_bounds_inner<P>(indices: &[u32], corners: &[u32], positions: &P) -> Bounds
 where
-    V: Vertex,
+    P: VertexSource<[f32; 3]> + ?Sized,
 {
     // compute triangle normals (.d completes plane equation)
     let mut normals = [Plane::default(); MESHLET_MAX_TRIANGLES];
@@ -187,9 +187,9 @@ where
     for abc in indices.chunks_exact(3) {
         let (a, b, c) = (abc[0] as usize, abc[1] as usize, abc[2] as usize);
 
-        let p0 = vertices[a].pos();
-        let p1 = vertices[b].pos();
-        let p2 = vertices[c].pos();
+        let p0 = positions.vertex(a);
+        let p1 = positions.vertex(b);
+        let p2 = positions.vertex(c);
 
         let p10 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let p20 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
@@ -225,7 +225,7 @@ where
     }
 
     // compute cluster bounding sphere; we'll use the center to determine normal cone apex as well
-    let psphere = compute_bounding_sphere(vertices, None, 7, Some(corners));
+    let psphere = compute_bounding_sphere(positions, None, 7, Some(corners));
 
     let center = [psphere[0], psphere[1], psphere[2]];
 
@@ -343,13 +343,15 @@ where
 /// # Arguments
 ///
 /// * `indices`: should have at most 256 unique vertex indices, `indices.len() / 3` must not exceed implementation limits (<= 512)
-/// * `vertices`: should specify all vertices in the entire mesh, not cluster or meshlet
-pub fn compute_cluster_bounds<V>(indices: &[u32], vertices: &[V]) -> Bounds
+/// * `positions`: should specify all vertices in the entire mesh, not cluster or meshlet
+pub fn compute_cluster_bounds<P>(indices: &[u32], positions: &P) -> Bounds
 where
-    V: Vertex,
+    P: VertexSource<[f32; 3]> + ?Sized,
 {
     assert!(indices.len().is_multiple_of(3));
     assert!(indices.len() / 3 <= MESHLET_MAX_TRIANGLES);
+
+    let vertex_count = positions.vertex_count();
 
     let mut cache = [u32::MAX; 512];
 
@@ -357,7 +359,7 @@ where
     let mut corner_count = 0;
 
     for v in indices {
-        assert!((*v as usize) < vertices.len());
+        assert!((*v as usize) < vertex_count);
 
         let c = &mut cache[*v as usize & 511];
 
@@ -367,20 +369,22 @@ where
         *c = *v;
     }
 
-    compute_cluster_bounds_inner(indices, &corners[0..corner_count], vertices)
+    compute_cluster_bounds_inner(indices, &corners[0..corner_count], positions)
 }
 
 /// Creates bounding volumes that can be used for frustum, backface and occlusion culling.
 ///
 /// Same as [compute_cluster_bounds] but with meshlets as input.
-pub fn compute_meshlet_bounds<V>(meshlet_vertices: &[u32], meshlet_triangles: &[u8], vertices: &[V]) -> Bounds
+pub fn compute_meshlet_bounds<P>(meshlet_vertices: &[u32], meshlet_triangles: &[u8], positions: &P) -> Bounds
 where
-    V: Vertex,
+    P: VertexSource<[f32; 3]> + ?Sized,
 {
     assert!(meshlet_triangles.len().is_multiple_of(3));
 
     let triangle_count = meshlet_triangles.len() / 3;
     assert!(triangle_count <= MESHLET_MAX_TRIANGLES);
+
+    let vertex_count = positions.vertex_count();
 
     let mut indices = [0u32; MESHLET_MAX_TRIANGLES * 3];
     let mut corner_count = 0;
@@ -388,7 +392,7 @@ where
     for (i, t) in meshlet_triangles.iter().enumerate() {
         let t = *t as usize;
         let index = meshlet_vertices[t];
-        assert!((index as usize) < vertices.len());
+        assert!((index as usize) < vertex_count);
 
         indices[i] = index;
 
@@ -399,7 +403,7 @@ where
     compute_cluster_bounds_inner(
         &indices[0..meshlet_triangles.len()],
         &meshlet_vertices[0..corner_count],
-        vertices,
+        positions,
     )
 }
 
@@ -409,15 +413,15 @@ where
 ///
 /// * `positions`: sphere centers (or points, if `radii` is `None`)
 /// * `radii`: when it's not `None`, it should have a non-negative radius for each element of `positions`
-pub fn compute_sphere_bounds<V>(positions: &[V], radii: Option<&[f32]>) -> Bounds
+pub fn compute_sphere_bounds<P>(positions: &P, radii: Option<&[f32]>) -> Bounds
 where
-    V: Vertex,
+    P: VertexSource<[f32; 3]> + ?Sized,
 {
-    assert!(radii.is_none_or(|radii| radii.len() == positions.len()));
+    assert!(radii.is_none_or(|radii| radii.len() == positions.vertex_count()));
 
     let mut bounds = Bounds::default();
 
-    if positions.is_empty() {
+    if positions.vertex_count() == 0 {
         return bounds;
     }
 
@@ -718,7 +722,7 @@ mod test {
         let ib1 = [0, 1, 2];
 
         // all of the bounds below are degenerate as they use 0 triangles, one topology-degenerate triangle and one position-degenerate triangle respectively
-        let bounds0 = compute_cluster_bounds::<[f32; 3]>(&[], &[]);
+        let bounds0 = compute_cluster_bounds::<[[f32; 3]; 0]>(&[], &[]);
         let boundsd = compute_cluster_bounds(&ibd, &vbd);
         let bounds1 = compute_cluster_bounds(&ib1, &vbd);
 

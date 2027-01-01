@@ -10,9 +10,9 @@ use meshopt_rs::index::generator::{
 use meshopt_rs::index::sequence::{decode_index_sequence, encode_index_sequence, encode_index_sequence_bound};
 use meshopt_rs::overdraw::optimize_overdraw;
 use meshopt_rs::stripify::{stripify, stripify_bound};
-use meshopt_rs::vertex::Vertex;
 use meshopt_rs::vertex::cache::{optimize_vertex_cache, optimize_vertex_cache_fifo, optimize_vertex_cache_strip};
 use meshopt_rs::vertex::fetch::{optimize_vertex_fetch, optimize_vertex_fetch_remap};
+use meshopt_rs::vertex::{Vertex, from_slice};
 
 use std::fmt::Debug;
 use std::path::Path;
@@ -193,7 +193,7 @@ fn with_input(c: &mut Criterion) {
                 &mut meshlet_vertices,
                 &mut meshlet_triangles,
                 &mesh.indices,
-                &mesh.vertices,
+                &from_slice(&mesh.vertices, |v| v.p),
                 MAX_VERTICES,
                 MAX_TRIANGLES,
                 CONE_WEIGHT,
@@ -219,7 +219,7 @@ fn with_input(c: &mut Criterion) {
                 &mut meshlet_vertices,
                 &mut meshlet_triangles,
                 &mesh.indices,
-                &mesh.vertices,
+                &from_slice(&mesh.vertices, |v| v.p),
                 MAX_VERTICES,
                 MAX_TRIANGLES,
                 CONE_WEIGHT,
@@ -230,7 +230,7 @@ fn with_input(c: &mut Criterion) {
                     compute_meshlet_bounds(
                         meshlet.vertices(&meshlet_vertices),
                         meshlet.triangles(&meshlet_triangles),
-                        &mesh.vertices,
+                        &from_slice(&mesh.vertices, |v| v.p),
                     );
                 }
             });

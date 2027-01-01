@@ -19,7 +19,7 @@ use meshopt_rs::{
         SimplificationOptions, SimplificationVertexFlags, simplify_scale, simplify_sloppy, simplify_with_attributes,
     },
     spatial_order::{spatial_cluster_points, spatial_sort_remap},
-    vertex::{Vertex, VertexMut},
+    vertex::{Vertex, VertexMut, from_slice},
 };
 
 use std::borrow::Cow;
@@ -184,7 +184,7 @@ impl Cluster {
 }
 
 fn bounds_compute(vertices: &[impl Vertex], indices: &[u32], error: f32) -> ClodBounds {
-    let bounds = compute_cluster_bounds(indices, vertices);
+    let bounds = compute_cluster_bounds(indices, &from_slice(vertices, |v| v.pos()));
 
     ClodBounds {
         center: bounds.center,
@@ -229,7 +229,7 @@ fn clusterize(
             &mut meshlet_vertices,
             &mut meshlet_triangles,
             indices,
-            vertices,
+            &from_slice(vertices, |v| v.pos()),
             config.max_vertices,
             config.min_triangles,
             config.max_triangles,
@@ -241,7 +241,7 @@ fn clusterize(
             &mut meshlet_vertices,
             &mut meshlet_triangles,
             indices,
-            vertices,
+            &from_slice(vertices, |v| v.pos()),
             config.max_vertices,
             config.min_triangles,
             config.max_triangles,

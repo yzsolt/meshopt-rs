@@ -2,6 +2,9 @@ pub mod buffer;
 pub mod cache;
 pub mod fetch;
 pub mod filter;
+mod source;
+
+pub use source::{VertexSource, from_fn, from_slice};
 
 #[derive(Debug)]
 pub enum DecodeError {
