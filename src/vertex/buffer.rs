@@ -2,7 +2,7 @@
 
 use crate::util::{as_bytes, as_mut_bytes, read_byte, write_byte, write_exact};
 
-use std::io::{Read, Write};
+use std::io::Read;
 
 use super::{DecodeError, VertexEncodingVersion};
 
@@ -517,84 +517,50 @@ fn encode_vertex_block(
     Some(written_sum)
 }
 
-fn decode_bytes_group<W>(data: &mut &[u8], buffer: &mut W, bits: u32)
-where
-    W: Write,
-{
-    let mut byte = 0;
+/// Decodes values for 1, 2 and 4 bits, and returns the number of bytes used
+fn decode_bytes_group_bits<const BITS: u32>(
+    data: &[u8; BYTE_GROUP_DECODE_LIMIT],
+    buffer: &mut [u8; BYTE_GROUP_SIZE],
+) -> usize {
+    let sentinel = ((1u32 << BITS) - 1) as u8;
 
-    let read = |data: &mut &[u8], byte: &mut u8| {
-        *byte = read_byte(data);
-    };
+    // fixed size values are followed by a byte for each sentinel; BYTE_GROUP_DECODE_LIMIT covers the worst case
+    let mut data_var = BITS as usize * 2;
 
-    let mut next = |bits, data_var: &mut &[u8], byte: &mut u8| {
-        let enc = *byte >> (8 - bits);
-        *byte <<= bits;
+    for (i, values) in buffer.chunks_exact_mut(8 / BITS as usize).enumerate() {
+        let mut byte = data[i];
 
-        write_byte(
-            buffer,
-            if enc == (1 << bits) as u8 - 1 {
-                read_byte(data_var)
-            } else {
-                enc
-            },
-        );
-    };
+        // 1-bit values are reversed from the order in other groups
+        if BITS == 1 {
+            byte = byte.reverse_bits();
+        }
 
-    let mut buf = [0; BYTE_GROUP_SIZE];
+        for v in values {
+            let enc = byte >> (8 - BITS);
+            byte <<= BITS;
 
+            // note: this is branchless, as sentinels are hard to predict
+            let encv = data[data_var];
+            *v = if enc == sentinel { encv } else { enc };
+            data_var += (enc == sentinel) as usize;
+        }
+    }
+
+    data_var
+}
+
+fn decode_bytes_group(data: &[u8; BYTE_GROUP_DECODE_LIMIT], buffer: &mut [u8; BYTE_GROUP_SIZE], bits: u32) -> usize {
     match bits {
         0 => {
-            buffer.write_all(&[0; BYTE_GROUP_SIZE]).unwrap();
+            buffer.fill(0);
+            0
         }
-        1 => {
-            let data_var = &mut &data[2..];
-
-            // 2 groups with 8 1-bit values in each byte (reversed from the order in other groups)
-            for _ in 0..2 {
-                read(data, &mut byte);
-                byte = (((byte as u64).wrapping_mul(0x80200802) & 0x0884422110).wrapping_mul(0x0101010101) >> 32) as u8;
-                next(1, data_var, &mut byte);
-                next(1, data_var, &mut byte);
-                next(1, data_var, &mut byte);
-                next(1, data_var, &mut byte);
-                next(1, data_var, &mut byte);
-                next(1, data_var, &mut byte);
-                next(1, data_var, &mut byte);
-                next(1, data_var, &mut byte);
-            }
-
-            *data = data_var;
-        }
-        2 => {
-            let data_var = &mut &data[4..];
-
-            // 4 groups with 4 2-bit values in each byte
-            for _ in 0..4 {
-                read(data, &mut byte);
-                next(2, data_var, &mut byte);
-                next(2, data_var, &mut byte);
-                next(2, data_var, &mut byte);
-                next(2, data_var, &mut byte);
-            }
-
-            *data = data_var;
-        }
-        4 => {
-            let data_var = &mut &data[8..];
-
-            // 8 groups with 2 4-bit values in each byte
-            for _ in 0..8 {
-                read(data, &mut byte);
-                next(4, data_var, &mut byte);
-                next(4, data_var, &mut byte);
-            }
-
-            *data = data_var;
-        }
+        1 => decode_bytes_group_bits::<1>(data, buffer),
+        2 => decode_bytes_group_bits::<2>(data, buffer),
+        4 => decode_bytes_group_bits::<4>(data, buffer),
         8 => {
-            data.read_exact(&mut buf).unwrap();
-            buffer.write_all(&buf).unwrap();
+            buffer.copy_from_slice(&data[..BYTE_GROUP_SIZE]);
+            BYTE_GROUP_SIZE
         }
         _ => unreachable!("unexpected bit length"),
     }
@@ -613,16 +579,15 @@ fn decode_bytes(data: &mut &[u8], buffer: &mut [u8], bits: &[u32]) -> Result<(),
     let (header, after_header) = data.split_at(header_size);
     *data = after_header;
 
-    for i in (0..buffer.len()).step_by(BYTE_GROUP_SIZE) {
-        if data.len() < BYTE_GROUP_DECODE_LIMIT {
+    for (i, group) in buffer.as_chunks_mut::<BYTE_GROUP_SIZE>().0.iter_mut().enumerate() {
+        let Some(group_data) = data.first_chunk::<BYTE_GROUP_DECODE_LIMIT>() else {
             return Err(DecodeError::UnexpectedEof);
-        }
+        };
 
-        let header_offset = i / BYTE_GROUP_SIZE;
-        let bitsk = (header[header_offset / 4] >> ((header_offset % 4) * 2)) & 3;
+        let bitsk = (header[i / 4] >> ((i % 4) * 2)) & 3;
 
-        let mut b = &mut buffer[i..];
-        decode_bytes_group(data, &mut b, bits[bitsk as usize]);
+        let size = decode_bytes_group(group_data, group, bits[bitsk as usize]);
+        *data = &data[size..];
     }
 
     Ok(())
@@ -645,17 +610,21 @@ macro_rules! impl_decode_deltas1 {
             let last_vertex = &mut last_vertex;
 
             for k in (0..4).step_by(SIZE) {
-                let mut vertex_offset = k;
-
                 let mut p = <$type>::from(last_vertex[0]);
                 for j in 1..SIZE {
                     p |= ((last_vertex[j] as usize) << (8 * j)) as $type;
                 }
 
-                for i in 0..vertex_count {
-                    let mut v = <$type>::from(buffer[i]);
+                let planes: [&[u8]; SIZE] = std::array::from_fn(|j| &buffer[vertex_count * j..][..vertex_count]);
+
+                for (i, t) in transposed[k..]
+                    .chunks_mut(vertex_size)
+                    .take(vertex_count)
+                    .enumerate()
+                {
+                    let mut v = <$type>::from(planes[0][i]);
                     for j in 1..SIZE {
-                        v |= ((buffer[i + vertex_count * j] as usize) << (8 * j)) as $type;
+                        v |= ((planes[j][i] as usize) << (8 * j)) as $type;
                     }
 
                     v = if XOR {
@@ -664,13 +633,9 @@ macro_rules! impl_decode_deltas1 {
                         unzigzag!($type, v).wrapping_add(p)
                     };
 
-                    for j in 0..SIZE {
-                        transposed[vertex_offset + j] = (v >> (j * 8)) as u8;
-                    }
+                    t[..SIZE].copy_from_slice(&v.to_le_bytes());
 
                     p = v;
-
-                    vertex_offset += vertex_size;
                 }
 
                 *buffer = &buffer[vertex_count * SIZE..];
@@ -684,6 +649,7 @@ impl_decode_deltas1!(decode_deltas1_u8, u8);
 impl_decode_deltas1!(decode_deltas1_u16, u16);
 impl_decode_deltas1!(decode_deltas1_u32, u32);
 
+#[allow(clippy::too_many_arguments)]
 fn decode_vertex_block(
     data: &mut &[u8],
     vertex_data: &mut [u8],
@@ -692,11 +658,11 @@ fn decode_vertex_block(
     last_vertex: &mut [u8; 256],
     channels: &[u8],
     version: u8,
+    transposed: &mut [u8; VERTEX_BLOCK_SIZE_BYTES],
 ) -> Result<(), DecodeError> {
     assert!((1..=VERTEX_BLOCK_MAX_SIZE).contains(&vertex_count));
 
     let mut buffer = [0; VERTEX_BLOCK_MAX_SIZE * 4];
-    let mut transposed = [0; VERTEX_BLOCK_SIZE_BYTES];
 
     let vertex_count_aligned = (vertex_count + BYTE_GROUP_SIZE - 1) & !(BYTE_GROUP_SIZE - 1);
 
@@ -1029,6 +995,7 @@ pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], mut buffer: &[u8
 
     let vertex_block_size = get_vertex_block_size(vertex_size);
 
+    let mut transposed = [0; VERTEX_BLOCK_SIZE_BYTES];
     let mut vertex_offset = 0;
 
     while vertex_offset < vertex_count {
@@ -1046,6 +1013,7 @@ pub fn decode_vertex_buffer<Vertex>(destination: &mut [Vertex], mut buffer: &[u8
             &mut last_vertex,
             channels,
             version,
+            &mut transposed,
         )?;
 
         vertex_offset += block_size;
