@@ -76,6 +76,12 @@ impl Vertex<0> for DemoVertex {
     }
 }
 
+impl VertexMut for DemoVertex {
+    fn set_pos(&mut self, pos: [f32; 3]) {
+        self.p = pos;
+    }
+}
+
 #[derive(Clone, Default)]
 struct Mesh {
     vertices: Vec<DemoVertex>,

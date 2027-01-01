@@ -19,8 +19,10 @@ use meshopt_rs::{
         SimplificationOptions, SimplificationVertexFlags, simplify_scale, simplify_sloppy, simplify_with_attributes,
     },
     spatial_order::{spatial_cluster_points, spatial_sort_remap},
-    vertex::Vertex,
+    vertex::{Vertex, VertexMut},
 };
+
+use std::borrow::Cow;
 
 #[derive(Clone, Default)]
 pub struct ClodConfig {
@@ -70,6 +72,10 @@ pub struct ClodConfig {
 
     // try to preserve fold lines between opposite-facing triangles during simplification, at a small performance cost
     pub simplify_preserve_folds: bool,
+
+    // dilate open borders for each cluster to try to mitigate area loss; most useful for foliage, should not be enabled everywhere
+    // note: ClodMesh::vertices isn't changed; the output callback gets the dilated vertices, and should copy positions for each cluster as they will be overwritten by simplified clusters
+    pub simplify_dilate_borders: bool,
 
     // should ClodCluster::bounds be computed based on the geometry of each cluster
     pub optimize_bounds: bool,
@@ -271,16 +277,13 @@ fn clusterize(config: &ClodConfig, vertices: &[impl Vertex], indices: &[u32]) ->
     clusters
 }
 
-fn partition<V, const ATTR_COUNT: usize>(
+fn partition(
     config: &ClodConfig,
-    mesh: &ClodMesh<V, ATTR_COUNT>,
+    vertices: &[impl Vertex],
     clusters: &[Cluster],
     pending: &[i32],
     remap: &[u32],
-) -> Vec<Vec<i32>>
-where
-    V: Vertex,
-{
+) -> Vec<Vec<i32>> {
     if pending.len() <= config.partition_size {
         return vec![pending.to_vec()];
     }
@@ -307,7 +310,7 @@ where
         &mut cluster_part,
         &cluster_indices,
         &cluster_counts,
-        config.partition_spatial.then_some(mesh.vertices),
+        config.partition_spatial.then_some(vertices),
         remap.len(),
         config.partition_size,
     );
@@ -445,6 +448,7 @@ fn simplify_fallback(
 fn simplify<V, const ATTR_COUNT: usize>(
     config: &ClodConfig,
     mesh: &ClodMesh<V, ATTR_COUNT>,
+    vertices: &[V],
     indices: &[u32],
     locks: &[SimplificationVertexFlags],
     target_count: usize,
@@ -474,7 +478,7 @@ where
     let size = simplify_with_attributes::<V, ATTR_COUNT>(
         &mut lod,
         indices,
-        mesh.vertices,
+        vertices,
         &mesh.attribute_weights,
         Some(locks),
         target_count,
@@ -489,7 +493,7 @@ where
         let size = simplify_with_attributes::<V, ATTR_COUNT>(
             &mut lod,
             indices,
-            mesh.vertices,
+            vertices,
             &mesh.attribute_weights,
             Some(locks),
             target_count,
@@ -502,7 +506,7 @@ where
 
     // while it's possible to call simplify_sloppy directly, it doesn't support sparsity or absolute error, so we need to do some extra work
     if lod.len() > target_count && config.simplify_fallback_sloppy {
-        lod = simplify_fallback(mesh.vertices, indices, locks, target_count, error);
+        lod = simplify_fallback(vertices, indices, locks, target_count, error);
         *error *= config.simplify_error_factor_sloppy; // scale error up to account for appearance degradation
     }
 
@@ -511,9 +515,9 @@ where
         let mut max_edge_sq = 0f32;
 
         for abc in indices.chunks_exact(3) {
-            let va = Vertex::<0>::pos(&mesh.vertices[abc[0] as usize]);
-            let vb = Vertex::<0>::pos(&mesh.vertices[abc[1] as usize]);
-            let vc = Vertex::<0>::pos(&mesh.vertices[abc[2] as usize]);
+            let va = Vertex::<0>::pos(&vertices[abc[0] as usize]);
+            let vb = Vertex::<0>::pos(&vertices[abc[1] as usize]);
+            let vc = Vertex::<0>::pos(&vertices[abc[2] as usize]);
 
             // compute squared edge lengths
             let eab = (va[0] - vb[0]) * (va[0] - vb[0])
@@ -540,15 +544,18 @@ where
     lod
 }
 
-fn output_group(
+fn output_group<V>(
     config: &ClodConfig,
-    vertices: &[impl Vertex],
+    vertices: &[V],
     clusters: &[Cluster],
     group: &[i32],
     simplified: ClodBounds,
     depth: usize,
-    output_callback: &mut impl FnMut(ClodGroup, &[ClodCluster]) -> i32,
-) -> i32 {
+    output_callback: &mut impl FnMut(ClodGroup, &[ClodCluster], &[V]) -> i32,
+) -> i32
+where
+    V: Vertex,
+{
     let group_clusters: Vec<_> = group
         .iter()
         .map(|g| {
@@ -567,7 +574,178 @@ fn output_group(
         })
         .collect();
 
-    output_callback(ClodGroup { depth, simplified }, &group_clusters)
+    output_callback(ClodGroup { depth, simplified }, &group_clusters, vertices)
+}
+
+fn edge_lookup(table: &[u64], key: u64) -> usize {
+    let mask = table.len() - 1;
+    let mut h = (key.wrapping_mul(0x9E3779B97F4A7C15) >> 32) as usize & mask;
+
+    while table[h] != u64::MAX && table[h] != key {
+        h = (h + 1) & mask;
+    }
+
+    h
+}
+
+fn boundary_area(
+    vertices: &[impl Vertex],
+    indices: &[u32],
+    locks: &[SimplificationVertexFlags],
+    remap: &[u32],
+    table: &mut [u64],
+) -> f32 {
+    table.fill(u64::MAX);
+
+    for abc in indices.as_chunks::<3>().0 {
+        for e in 0..3 {
+            let a = remap[abc[e] as usize];
+            let b = remap[abc[(e + 1) % 3] as usize];
+            let id = ((a as u64) << 32) | b as u64;
+
+            table[edge_lookup(table, id)] = id;
+        }
+    }
+
+    let mut area = 0.0;
+
+    for abc in indices.as_chunks::<3>().0 {
+        let mut border = false;
+
+        for e in 0..3 {
+            let a = remap[abc[e] as usize];
+            let b = remap[abc[(e + 1) % 3] as usize];
+            let id = ((b as u64) << 32) | a as u64;
+
+            // we only track border triangles - at least one edge should be unlocked and open (the reverse edge does not exist)
+            border |= !(locks[a as usize] & locks[b as usize]).contains(SimplificationVertexFlags::SimplifyVertexLock)
+                && table[edge_lookup(table, id)] == u64::MAX;
+        }
+
+        if !border {
+            continue;
+        }
+
+        let [va, vb, vc] = abc.map(|i| vertices[i as usize].pos());
+
+        let ab = [vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]];
+        let ac = [vc[0] - va[0], vc[1] - va[1], vc[2] - va[2]];
+        let nt = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+
+        area += (nt[0] * nt[0] + nt[1] * nt[1] + nt[2] * nt[2]).sqrt() * 0.5;
+    }
+
+    area
+}
+
+fn dilate_borders(
+    vertices: &mut [impl VertexMut],
+    merged: &[u32],
+    simplified: &[u32],
+    locks: &[SimplificationVertexFlags],
+    remap: &[u32],
+    dilate_offsets: &mut [[f32; 4]],
+) {
+    // hash table is sized to be able to track all edges
+    let mut table_size = 16;
+    while table_size < merged.len() + merged.len() / 2 {
+        table_size *= 2;
+    }
+
+    let mut edge_table = vec![0u64; table_size];
+
+    let old_area = boundary_area(vertices, merged, locks, remap, &mut edge_table);
+    if old_area == 0.0 {
+        return;
+    }
+
+    // limit expansion to cases of moderate area shrinkage; it may be unsafe to dilate otherwise
+    let new_area = boundary_area(vertices, simplified, locks, remap, &mut edge_table);
+    if new_area >= old_area || new_area < old_area / 4.0 {
+        return;
+    }
+
+    let mut perimeter = 0.0;
+
+    for abc in simplified.as_chunks::<3>().0 {
+        for e in 0..3 {
+            let a = remap[abc[e] as usize] as usize;
+            let b = remap[abc[(e + 1) % 3] as usize] as usize;
+            let id = ((b as u64) << 32) | a as u64;
+
+            // the border check must match the one in boundary_area (we also rely on table being filled by boundary_area to avoid extra work)
+            if (locks[a] & locks[b]).contains(SimplificationVertexFlags::SimplifyVertexLock)
+                || edge_table[edge_lookup(&edge_table, id)] != u64::MAX
+            {
+                continue;
+            }
+
+            let va = vertices[abc[e] as usize].pos();
+            let vb = vertices[abc[(e + 1) % 3] as usize].pos();
+            let vc = vertices[abc[(e + 2) % 3] as usize].pos();
+
+            let ev = [vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]];
+            let el = (ev[0] * ev[0] + ev[1] * ev[1] + ev[2] * ev[2]).sqrt();
+
+            // compute edge normal by projecting C onto AB
+            let cv = [va[0] - vc[0], va[1] - vc[1], va[2] - vc[2]];
+            let cp = (cv[0] * ev[0] + cv[1] * ev[1] + cv[2] * ev[2]) / if el > 0.0 { el * el } else { 1.0 };
+            let nv = [cv[0] - ev[0] * cp, cv[1] - ev[1] * cp, cv[2] - ev[2] * cp];
+            let nl = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt();
+
+            // accumulate edge normals weighted by edge length; we will renormalize by perimeter before applying
+            let ns = if nl > 0.0 { el / nl } else { 0.0 };
+
+            for r in [a, b] {
+                if !locks[r].contains(SimplificationVertexFlags::SimplifyVertexLock) {
+                    let offset = &mut dilate_offsets[r];
+
+                    offset[0] += nv[0] * ns;
+                    offset[1] += nv[1] * ns;
+                    offset[2] += nv[2] * ns;
+                    offset[3] += el;
+                }
+            }
+
+            perimeter += el;
+        }
+    }
+
+    let distance = if perimeter > 0.0 {
+        (old_area - new_area) / perimeter
+    } else {
+        0.0
+    };
+
+    for i in simplified {
+        let r = remap[*i as usize] as usize;
+        if locks[r].contains(SimplificationVertexFlags::SimplifyVertexLock) {
+            continue;
+        }
+
+        let mut vr = vertices[r].pos();
+        let n = &mut dilate_offsets[r];
+
+        if n[3] > 0.0 {
+            // we average the normals and then divide by length twice: once to normalize, and once to extend the offset into a miter
+            let (nx, ny, nz) = (n[0] / n[3], n[1] / n[3], n[2] / n[3]);
+            let nn = nx * nx + ny * ny + nz * nz;
+            let ns = distance / if nn > 0.15 { nn } else { 0.15 };
+
+            vr[0] += nx * ns;
+            vr[1] += ny * ns;
+            vr[2] += nz * ns;
+            vertices[r].set_pos(vr);
+            *n = [0.0; 4];
+        }
+
+        // copy dilated positions back to all referencing wedges from the canonical copy updated above; no-op for vertices that weren't dilated
+        vertices[*i as usize].set_pos(vr);
+    }
 }
 
 fn merge_nodes(nodes: &[ClodNode], offset: usize, count: usize) -> ClodNode {
@@ -630,24 +808,26 @@ pub fn clod_default_config_rt(max_triangles: usize) -> ClodConfig {
 
 // build cluster LOD hierarchy, calling output callback as new clusters and groups are generated
 // output callback gets called for each group in sequence; returned value gets saved for clusters emitted from this group (ClodCluster::refined)
+// the callback also gets the mesh vertices, which only differ from the input when using ClodConfig::simplify_dilate_borders
 // returns the total number of clusters produced
 pub fn clod_build<V, const ATTR_COUNT: usize>(
     config: &ClodConfig,
     mesh: &ClodMesh<V, ATTR_COUNT>,
-    mut output_callback: impl FnMut(ClodGroup, &[ClodCluster]) -> i32,
+    mut output_callback: impl FnMut(ClodGroup, &[ClodCluster], &[V]) -> i32,
 ) -> usize
 where
-    V: Vertex + Vertex<ATTR_COUNT>,
+    V: VertexMut + Vertex<ATTR_COUNT> + Clone,
 {
     assert!((mesh.attribute_protect_mask as u64) < (1 << ATTR_COUNT));
 
-    let vertices = mesh.vertices;
+    // note: vertices are only copied if their positions need to be updated
+    let mut vertices = Cow::Borrowed(mesh.vertices);
 
     let mut locks = vec![SimplificationVertexFlags::empty(); vertices.len()];
 
     // for cluster connectivity, we need a position-only remap that maps vertices with the same position to the same index
     let mut remap = vec![0u32; vertices.len()];
-    generate_position_remap(&mut remap, vertices);
+    generate_position_remap(&mut remap, &vertices);
 
     // set up protect bits on UV seams for permissive mode
     if mesh.attribute_protect_mask != 0 {
@@ -669,12 +849,21 @@ where
         }
     }
 
+    let mut dilate_offsets = vec![
+        [0.0; 4];
+        if config.simplify_dilate_borders {
+            vertices.len()
+        } else {
+            0
+        }
+    ];
+
     // initial clusterization splits the original mesh
-    let mut clusters = clusterize(config, vertices, mesh.indices);
+    let mut clusters = clusterize(config, &vertices, mesh.indices);
 
     // compute initial precise bounds; subsequent bounds will be using group-merged bounds
     for cluster in &mut clusters {
-        cluster.bounds = bounds_compute(vertices, &cluster.indices, 0.0);
+        cluster.bounds = bounds_compute(&vertices, &cluster.indices, 0.0);
     }
 
     let mut pending: Vec<_> = (0..clusters.len() as i32).collect();
@@ -683,7 +872,7 @@ where
 
     // merge and simplify clusters until we can't merge anymore
     while pending.len() > 1 {
-        let groups = partition(config, mesh, &clusters, &pending, &remap);
+        let groups = partition(config, &vertices, &clusters, &pending, &remap);
 
         pending.clear();
 
@@ -704,10 +893,10 @@ where
             let mut bounds = merge_groups(&clusters, group);
 
             let mut error = 0.0;
-            let simplified = simplify(config, mesh, &merged, &locks, target_size, &mut error);
+            let simplified = simplify(config, mesh, &vertices, &merged, &locks, target_size, &mut error);
             if simplified.len() as f32 > merged.len() as f32 * config.simplify_threshold {
                 bounds.error = f32::MAX; // terminal group, won't simplify further
-                output_group(config, vertices, &clusters, group, bounds, depth, &mut output_callback);
+                output_group(config, &vertices, &clusters, group, bounds, depth, &mut output_callback);
                 continue; // simplification is stuck; abandon the merge
             }
 
@@ -716,14 +905,26 @@ where
                 + error * config.simplify_error_merge_additive;
 
             // output the new group with all clusters; the resulting id will be recorded in new clusters as ClodCluster::refined
-            let refined = output_group(config, vertices, &clusters, group, bounds, depth, &mut output_callback);
+            let refined = output_group(config, &vertices, &clusters, group, bounds, depth, &mut output_callback);
+
+            // now that we've output the group with the original clusters, we need to dilate simplified clusters if requested
+            if config.simplify_dilate_borders {
+                dilate_borders(
+                    vertices.to_mut(),
+                    &merged,
+                    &simplified,
+                    &locks,
+                    &remap,
+                    &mut dilate_offsets,
+                );
+            }
 
             // discard clusters from the group - they won't be used anymore
             for g in group {
                 clusters[*g as usize].indices = Vec::new();
             }
 
-            for mut cluster in clusterize(config, vertices, &simplified) {
+            for mut cluster in clusterize(config, &vertices, &simplified) {
                 cluster.refined = refined;
 
                 // update cluster group bounds to the group-merged bounds; this ensures that we compute the group bounds for whatever group this cluster will be part of conservatively
@@ -746,7 +947,7 @@ where
 
         output_group(
             config,
-            vertices,
+            &vertices,
             &clusters,
             &pending,
             bounds,

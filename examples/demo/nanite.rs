@@ -146,7 +146,7 @@ pub fn nanite(vertices: &[DemoVertex], indices: &[u32]) {
     let znear = 1e-2;
     let proj = 1.0 / (fovy * PI / 180.0 * 0.5).tan();
 
-    clod_build(&config, &mesh, |group, clusters| {
+    clod_build(&config, &mesh, |group, clusters, _| {
         if stats.len() <= group.depth {
             stats.push(Stats::default());
         }
